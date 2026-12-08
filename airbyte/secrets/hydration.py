@@ -1,6 +1,7 @@
 # Copyright (c) 2025 Airbyte, Inc., all rights reserved.
 """Secret hydration for Airbyte connectors."""
 
+import math
 from collections.abc import Iterator
 from copy import deepcopy
 from functools import lru_cache
@@ -11,47 +12,264 @@ import yaml
 
 from airbyte.constants import AIRBYTE_OFFLINE_MODE, SECRETS_HYDRATION_PREFIX
 from airbyte.exceptions import PyAirbyteInternalError
+from airbyte.secrets.base import SecretString
 from airbyte.secrets.util import get_secret
 
 
 GLOBAL_MASK_KEYS_URL = "https://connectors.airbyte.com/files/registries/v0/specs_secrets_mask.yaml"
 
 
+def _resolve_schema_ref(
+    schema: dict[str, Any],
+    root_schema: dict[str, Any],
+    *,
+    _seen: frozenset[str] = frozenset(),
+) -> dict[str, Any]:
+    """Resolve local JSON Pointer `$ref` entries against `root_schema`."""
+    ref = schema.get("$ref")
+    if not isinstance(ref, str) or not ref.startswith("#/") or ref in _seen:
+        return schema
+
+    target: object = root_schema
+    for part in ref[2:].split("/"):
+        unescaped = part.replace("~1", "/").replace("~0", "~")
+        if isinstance(target, dict) and unescaped in target:
+            target = target[unescaped]
+        else:
+            return schema
+
+    if isinstance(target, dict):
+        return _resolve_schema_ref(target, root_schema, _seen=_seen | {ref})
+
+    return schema
+
+
+def _branch_matches_config(
+    branch: dict[str, Any],
+    config: dict[str, Any],
+    root_schema: dict[str, Any],
+) -> bool:
+    """Return True if `const` / single-value `enum` discriminators in `branch` match `config`."""
+    resolved = _resolve_schema_ref(branch, root_schema)
+    props = resolved.get("properties")
+    if not isinstance(props, dict):
+        return True
+
+    for prop_name, prop_schema in props.items():
+        if prop_name not in config or not isinstance(prop_schema, dict):
+            continue
+        prop_resolved = _resolve_schema_ref(prop_schema, root_schema)
+        if "const" in prop_resolved and config[prop_name] != prop_resolved["const"]:
+            return False
+        enum_vals = prop_resolved.get("enum")
+        if (
+            isinstance(enum_vals, list)
+            and len(enum_vals) == 1
+            and config[prop_name] != enum_vals[0]
+        ):
+            return False
+
+    return True
+
+
+def _get_property_schema(
+    key: str,
+    config: dict[str, Any],
+    schema: dict[str, Any] | None,
+    root_schema: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Find the JSON subschema for `key` within `schema`."""
+    if not isinstance(schema, dict) or root_schema is None:
+        return None
+
+    resolved = _resolve_schema_ref(schema, root_schema)
+
+    properties = resolved.get("properties")
+    if isinstance(properties, dict) and isinstance(properties.get(key), dict):
+        return _resolve_schema_ref(properties[key], root_schema)
+
+    for combiner in ("allOf", "oneOf", "anyOf"):
+        branches = resolved.get(combiner)
+        if not isinstance(branches, list):
+            continue
+        matching_branches = [
+            b
+            for b in branches
+            if isinstance(b, dict) and _branch_matches_config(b, config, root_schema)
+        ]
+        # Prefer branches matching discriminator fields, then fall back to all branches.
+        for candidate_group in (matching_branches, branches):
+            for branch in candidate_group:
+                if not isinstance(branch, dict):
+                    continue
+                sub = _get_property_schema(key, config, branch, root_schema)
+                if sub is not None:
+                    return sub
+
+    additional = resolved.get("additionalProperties")
+    if isinstance(additional, dict):
+        return _resolve_schema_ref(additional, root_schema)
+
+    return None
+
+
+def _extract_schema_types(
+    resolved: dict[str, Any],
+    root_schema: dict[str, Any] | None,
+) -> list[str]:
+    """Extract declared JSON Schema scalar types from a resolved field schema."""
+    raw_type = resolved.get("type")
+    if isinstance(raw_type, str):
+        return [raw_type]
+    if isinstance(raw_type, list):
+        return [t for t in raw_type if isinstance(t, str)]
+    if raw_type is not None:
+        return []
+
+    union_types: list[str] = []
+    for combiner in ("anyOf", "oneOf"):
+        branches = resolved.get(combiner)
+        if not isinstance(branches, list):
+            continue
+        for branch in branches:
+            if not isinstance(branch, dict):
+                continue
+            b_resolved = (
+                _resolve_schema_ref(branch, root_schema) if root_schema is not None else branch
+            )
+            b_type = b_resolved.get("type")
+            if isinstance(b_type, str):
+                union_types.append(b_type)
+
+    return union_types
+
+
+def _try_parse_scalar(
+    stripped: str,
+    schema_types: list[str],
+) -> int | float | bool | None:
+    """Parse a stripped secret string according to `schema_types`, or return None."""
+    result: int | float | bool | None = None
+    if "integer" in schema_types:
+        try:
+            result = int(stripped)
+        except ValueError:
+            result = None
+    elif "number" in schema_types:
+        try:
+            parsed = float(stripped)
+            result = parsed if math.isfinite(parsed) else None
+        except ValueError:
+            result = None
+    elif "boolean" in schema_types:
+        lowered = stripped.lower()
+        if lowered == "true":
+            result = True
+        elif lowered == "false":
+            result = False
+
+    return result
+
+
+def _cast_secret_value(
+    value: SecretString,
+    field_schema: dict[str, Any] | None,
+    root_schema: dict[str, Any] | None,
+) -> SecretString | int | float | bool:
+    """Cast a resolved secret string to the scalar type declared in `field_schema`.
+
+    If `field_schema` is absent, declares `string`, or casting fails, the original
+    `SecretString` is returned unchanged so downstream validation reports any mismatch.
+    """
+    if not isinstance(field_schema, dict):
+        return value
+
+    resolved = (
+        _resolve_schema_ref(field_schema, root_schema)
+        if root_schema is not None
+        else field_schema
+    )
+    schema_types = _extract_schema_types(resolved, root_schema)
+    if not schema_types or "string" in schema_types:
+        return value
+
+    parsed = _try_parse_scalar(str(value).strip(), schema_types)
+    return value if parsed is None else parsed
+
+
+def _contains_secret_values(value: object) -> bool:
+    """Return True if `value` contains any `secret_reference::` string or `SecretString`."""
+    if isinstance(value, SecretString):
+        return True
+    if isinstance(value, str):
+        return value.startswith(SECRETS_HYDRATION_PREFIX)
+    if isinstance(value, dict):
+        return any(_contains_secret_values(v) for v in value.values())
+    if isinstance(value, list):
+        return any(_contains_secret_values(v) for v in value)
+    return False
+
+
 def _hydrate_recursive(
     config: dict,
+    schema: dict[str, Any] | None = None,
+    root_schema: dict[str, Any] | None = None,
 ) -> None:
     """Recursively hydrate secrets in the given configuration dictionary.
 
     Args:
         config (dict): The configuration dictionary to hydrate.
+        schema (dict | None): Optional JSON schema for the current config level.
+        root_schema (dict | None): Optional root JSON schema for `$ref` resolution.
     """
     for key, value in config.items():
+        field_schema = _get_property_schema(key, config, schema, root_schema)
         if isinstance(value, dict):
-            _hydrate_recursive(value)
+            _hydrate_recursive(value, schema=field_schema, root_schema=root_schema)
         elif isinstance(value, list):
-            for item in value:
+            items_schema: dict[str, Any] | None = None
+            if isinstance(field_schema, dict) and isinstance(field_schema.get("items"), dict):
+                items_schema = (
+                    _resolve_schema_ref(field_schema["items"], root_schema)
+                    if root_schema is not None
+                    else field_schema["items"]
+                )
+            for idx, item in enumerate(value):
                 if isinstance(item, dict):
-                    _hydrate_recursive(item)
+                    _hydrate_recursive(item, schema=items_schema, root_schema=root_schema)
+                elif isinstance(item, str) and item.startswith(SECRETS_HYDRATION_PREFIX):
+                    resolved_secret = get_secret(item)
+                    value[idx] = _cast_secret_value(resolved_secret, items_schema, root_schema)
+                elif isinstance(item, SecretString):
+                    value[idx] = _cast_secret_value(item, items_schema, root_schema)
         elif isinstance(value, str) and value.startswith(SECRETS_HYDRATION_PREFIX):
             # Assuming the value is a secret reference
-            config[key] = get_secret(value)  # Replace with actual secret fetching logic
+            resolved_secret = get_secret(value)
+            config[key] = _cast_secret_value(resolved_secret, field_schema, root_schema)
+        elif isinstance(value, SecretString):
+            config[key] = _cast_secret_value(value, field_schema, root_schema)
 
 
 def hydrate_secrets(
     config: dict,
+    spec_json_schema: dict[str, Any] | None = None,
 ) -> dict:
     """Hydrate secrets in the given configuration dictionary.
 
     A new dictionary is created with secrets resolved, leaving the original unchanged.
+    When `spec_json_schema` is provided, resolved secrets targeting non-string scalar
+    fields (such as `integer`, `number`, or `boolean`) are cast to the schema's type.
 
     Args:
         config (dict): The configuration dictionary to hydrate.
+        spec_json_schema (dict | None): Optional connector `connectionSpecification`
+            JSON schema used to cast resolved secrets to their expected types.
 
     Returns:
         dict: The hydrated configuration dictionary with secrets resolved.
     """
     result: dict = deepcopy(config)
-    _hydrate_recursive(result)
+    _hydrate_recursive(result, schema=spec_json_schema, root_schema=spec_json_schema)
     return result
 
 
