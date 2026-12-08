@@ -72,21 +72,22 @@ def _branch_matches_config(
     return True
 
 
-def _get_property_schema(
+def _get_property_schemas(
     key: str,
     config: dict[str, Any],
     schema: dict[str, Any] | None,
     root_schema: dict[str, Any] | None,
-) -> dict[str, Any] | None:
-    """Find the JSON subschema for `key` within `schema`."""
+) -> list[dict[str, Any]]:
+    """Find all applicable JSON subschemas for `key` within `schema`."""
     if not isinstance(schema, dict) or root_schema is None:
-        return None
+        return []
 
     resolved = _resolve_schema_ref(schema, root_schema)
+    found: list[dict[str, Any]] = []
 
     properties = resolved.get("properties")
     if isinstance(properties, dict) and isinstance(properties.get(key), dict):
-        return _resolve_schema_ref(properties[key], root_schema)
+        found.append(_resolve_schema_ref(properties[key], root_schema))
 
     for combiner in ("allOf", "oneOf", "anyOf"):
         branches = resolved.get(combiner)
@@ -97,20 +98,17 @@ def _get_property_schema(
             for b in branches
             if isinstance(b, dict) and _branch_matches_config(b, config, root_schema)
         ]
-        # Prefer branches matching discriminator fields, then fall back to all branches.
-        for candidate_group in (matching_branches, branches):
-            for branch in candidate_group:
-                if not isinstance(branch, dict):
-                    continue
-                sub = _get_property_schema(key, config, branch, root_schema)
-                if sub is not None:
-                    return sub
+        candidates = matching_branches or branches
+        for branch in candidates:
+            if isinstance(branch, dict):
+                found.extend(_get_property_schemas(key, config, branch, root_schema))
 
-    additional = resolved.get("additionalProperties")
-    if isinstance(additional, dict):
-        return _resolve_schema_ref(additional, root_schema)
+    if not found:
+        additional = resolved.get("additionalProperties")
+        if isinstance(additional, dict):
+            found.append(_resolve_schema_ref(additional, root_schema))
 
-    return None
+    return found
 
 
 def _extract_schema_types(
@@ -118,16 +116,14 @@ def _extract_schema_types(
     root_schema: dict[str, Any] | None,
 ) -> list[str]:
     """Extract declared JSON Schema scalar types from a resolved field schema."""
+    schema_types: list[str] = []
     raw_type = resolved.get("type")
     if isinstance(raw_type, str):
-        return [raw_type]
-    if isinstance(raw_type, list):
-        return [t for t in raw_type if isinstance(t, str)]
-    if raw_type is not None:
-        return []
+        schema_types.append(raw_type)
+    elif isinstance(raw_type, list):
+        schema_types.extend(t for t in raw_type if isinstance(t, str))
 
-    union_types: list[str] = []
-    for combiner in ("anyOf", "oneOf"):
+    for combiner in ("allOf", "anyOf", "oneOf"):
         branches = resolved.get(combiner)
         if not isinstance(branches, list):
             continue
@@ -137,59 +133,79 @@ def _extract_schema_types(
             b_resolved = (
                 _resolve_schema_ref(branch, root_schema) if root_schema is not None else branch
             )
-            b_type = b_resolved.get("type")
-            if isinstance(b_type, str):
-                union_types.append(b_type)
+            schema_types.extend(_extract_schema_types(b_resolved, root_schema))
 
-    return union_types
+    return schema_types
+
+
+def _try_parse_int(stripped: str) -> int | None:
+    """Parse an integer string or return None."""
+    try:
+        return int(stripped)
+    except ValueError:
+        return None
+
+
+def _try_parse_number(stripped: str) -> int | float | None:
+    """Parse a JSON number preserving integer precision before falling back to float."""
+    int_val = _try_parse_int(stripped)
+    if int_val is not None:
+        return int_val
+    try:
+        parsed = float(stripped)
+    except ValueError:
+        return None
+    return parsed if math.isfinite(parsed) else None
 
 
 def _try_parse_scalar(
     stripped: str,
     schema_types: list[str],
 ) -> int | float | bool | None:
-    """Parse a stripped secret string according to `schema_types`, or return None."""
-    result: int | float | bool | None = None
+    """Try each allowed scalar type in `schema_types` before falling back to None."""
     if "integer" in schema_types:
-        try:
-            result = int(stripped)
-        except ValueError:
-            result = None
-    elif "number" in schema_types:
-        try:
-            parsed = float(stripped)
-            result = parsed if math.isfinite(parsed) else None
-        except ValueError:
-            result = None
-    elif "boolean" in schema_types:
+        int_val = _try_parse_int(stripped)
+        if int_val is not None:
+            return int_val
+
+    if "number" in schema_types:
+        num_val = _try_parse_number(stripped)
+        if num_val is not None:
+            return num_val
+
+    if "boolean" in schema_types:
         lowered = stripped.lower()
         if lowered == "true":
-            result = True
-        elif lowered == "false":
-            result = False
+            return True
+        if lowered == "false":
+            return False
 
-    return result
+    return None
 
 
 def _cast_secret_value(
     value: SecretString,
-    field_schema: dict[str, Any] | None,
+    field_schemas: list[dict[str, Any]],
     root_schema: dict[str, Any] | None,
 ) -> SecretString | int | float | bool:
-    """Cast a resolved secret string to the scalar type declared in `field_schema`.
+    """Cast a resolved secret string to the scalar type declared in `field_schemas`.
 
-    If `field_schema` is absent, declares `string`, or casting fails, the original
-    `SecretString` is returned unchanged so downstream validation reports any mismatch.
+    If no schema is present, any applicable schema allows `string`, or casting fails,
+    the original `SecretString` is returned unchanged so downstream validation reports
+    any mismatch.
     """
-    if not isinstance(field_schema, dict):
+    if not field_schemas:
         return value
 
-    resolved = (
-        _resolve_schema_ref(field_schema, root_schema)
-        if root_schema is not None
-        else field_schema
-    )
-    schema_types = _extract_schema_types(resolved, root_schema)
+    schema_types: list[str] = []
+    for field_schema in field_schemas:
+        resolved = (
+            _resolve_schema_ref(field_schema, root_schema)
+            if root_schema is not None
+            else field_schema
+        )
+        schema_types.extend(_extract_schema_types(resolved, root_schema))
+
     if not schema_types or "string" in schema_types:
         return value
 
@@ -210,6 +226,79 @@ def _contains_secret_values(value: object) -> bool:
     return False
 
 
+def _collect_secret_paths(
+    value: object,
+    prefix: tuple[str | int, ...] = (),
+) -> set[tuple[str | int, ...]]:
+    """Collect paths to all `secret_reference::` and `SecretString` leaves."""
+    if isinstance(value, SecretString) or (
+        isinstance(value, str) and value.startswith(SECRETS_HYDRATION_PREFIX)
+    ):
+        return {prefix}
+    paths: set[tuple[str | int, ...]] = set()
+    if isinstance(value, dict):
+        for key, item in value.items():
+            paths.update(_collect_secret_paths(item, (*prefix, key)))
+    elif isinstance(value, list):
+        for idx, item in enumerate(value):
+            paths.update(_collect_secret_paths(item, (*prefix, idx)))
+    return paths
+
+
+def _redact_secret_paths(
+    value: object,
+    secret_paths: set[tuple[str | int, ...]],
+    prefix: tuple[str | int, ...] = (),
+) -> object:
+    """Return a copy of `value` with all secret paths replaced by `'****'`."""
+    if prefix in secret_paths:
+        return "****"
+    if isinstance(value, dict):
+        return {
+            key: _redact_secret_paths(item, secret_paths, (*prefix, key))
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [
+            _redact_secret_paths(item, secret_paths, (*prefix, idx))
+            for idx, item in enumerate(value)
+        ]
+    return value
+
+
+def _get_items_schemas(
+    field_schemas: list[dict[str, Any]],
+    root_schema: dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+    """Extract `items` subschemas from `field_schemas`."""
+    items_schemas: list[dict[str, Any]] = []
+    for field_schema in field_schemas:
+        items = field_schema.get("items")
+        if isinstance(items, dict):
+            items_schemas.append(
+                _resolve_schema_ref(items, root_schema) if root_schema is not None else items
+            )
+    return items_schemas
+
+
+def _hydrate_list(
+    items: list[Any],
+    items_schemas: list[dict[str, Any]],
+    root_schema: dict[str, Any] | None,
+) -> None:
+    """Hydrate and cast secret entries inside a list."""
+    item_schema = {"anyOf": items_schemas} if len(items_schemas) > 1 else (
+        items_schemas[0] if items_schemas else None
+    )
+    for idx, item in enumerate(items):
+        if isinstance(item, dict):
+            _hydrate_recursive(item, schema=item_schema, root_schema=root_schema)
+        elif isinstance(item, str) and item.startswith(SECRETS_HYDRATION_PREFIX):
+            items[idx] = _cast_secret_value(get_secret(item), items_schemas, root_schema)
+        elif isinstance(item, SecretString):
+            items[idx] = _cast_secret_value(item, items_schemas, root_schema)
+
+
 def _hydrate_recursive(
     config: dict,
     schema: dict[str, Any] | None = None,
@@ -217,37 +306,32 @@ def _hydrate_recursive(
 ) -> None:
     """Recursively hydrate secrets in the given configuration dictionary.
 
-    Args:
-        config (dict): The configuration dictionary to hydrate.
-        schema (dict | None): Optional JSON schema for the current config level.
-        root_schema (dict | None): Optional root JSON schema for `$ref` resolution.
+    Resolves direct `secret_reference::` values before matching schema branches so
+    discriminator fields work regardless of dictionary key order.
     """
+    # Pass 1: resolve direct secret references so discriminator values are available.
+    secret_keys: set[str] = set()
     for key, value in config.items():
-        field_schema = _get_property_schema(key, config, schema, root_schema)
-        if isinstance(value, dict):
-            _hydrate_recursive(value, schema=field_schema, root_schema=root_schema)
-        elif isinstance(value, list):
-            items_schema: dict[str, Any] | None = None
-            if isinstance(field_schema, dict) and isinstance(field_schema.get("items"), dict):
-                items_schema = (
-                    _resolve_schema_ref(field_schema["items"], root_schema)
-                    if root_schema is not None
-                    else field_schema["items"]
-                )
-            for idx, item in enumerate(value):
-                if isinstance(item, dict):
-                    _hydrate_recursive(item, schema=items_schema, root_schema=root_schema)
-                elif isinstance(item, str) and item.startswith(SECRETS_HYDRATION_PREFIX):
-                    resolved_secret = get_secret(item)
-                    value[idx] = _cast_secret_value(resolved_secret, items_schema, root_schema)
-                elif isinstance(item, SecretString):
-                    value[idx] = _cast_secret_value(item, items_schema, root_schema)
-        elif isinstance(value, str) and value.startswith(SECRETS_HYDRATION_PREFIX):
-            # Assuming the value is a secret reference
-            resolved_secret = get_secret(value)
-            config[key] = _cast_secret_value(resolved_secret, field_schema, root_schema)
+        if isinstance(value, str) and value.startswith(SECRETS_HYDRATION_PREFIX):
+            config[key] = get_secret(value)
+            secret_keys.add(key)
         elif isinstance(value, SecretString):
-            config[key] = _cast_secret_value(value, field_schema, root_schema)
+            secret_keys.add(key)
+
+    # Pass 2: match schema branches using resolved discriminators, then cast & recurse.
+    for key, value in config.items():
+        field_schemas = _get_property_schemas(key, config, schema, root_schema)
+        if isinstance(value, dict):
+            nested_schema = (
+                {"anyOf": field_schemas}
+                if len(field_schemas) > 1
+                else (field_schemas[0] if field_schemas else None)
+            )
+            _hydrate_recursive(value, schema=nested_schema, root_schema=root_schema)
+        elif isinstance(value, list):
+            _hydrate_list(value, _get_items_schemas(field_schemas, root_schema), root_schema)
+        elif key in secret_keys and isinstance(value, SecretString):
+            config[key] = _cast_secret_value(value, field_schemas, root_schema)
 
 
 def hydrate_secrets(

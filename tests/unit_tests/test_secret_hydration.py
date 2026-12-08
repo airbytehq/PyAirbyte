@@ -229,3 +229,97 @@ def test_connector_validation_fails_on_invalid_numeric_secret(
             },
             validate=True,
         )
+
+
+def test_connector_validation_redacts_cast_numeric_secret_on_range_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cast numeric secrets failing schema constraints are redacted from error diagnostics."""
+    monkeypatch.setenv("SECRET_OUT_OF_RANGE_PORT", "99999")
+    spec = {
+        "type": "object",
+        "properties": {
+            "port": {"type": "integer", "minimum": 1, "maximum": 65535},
+        },
+        "required": ["port"],
+    }
+    connector = _DummyConnector(spec)
+    with pytest.raises(exc.AirbyteConnectorValidationFailedError) as exc_info:
+        connector.set_config({"port": "secret_reference::SECRET_OUT_OF_RANGE_PORT"}, validate=True)
+
+    rendered = str(exc_info.value)
+    assert "99999" not in rendered
+    assert exc_info.value.__cause__ is None
+
+
+def test_hydrate_secrets_allof_union_lists_precision_fallback_and_discriminator_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Handles allOf, list types in unions, int precision on number, fallback, & key order."""
+    monkeypatch.setenv("S_INT", "5432")
+    monkeypatch.setenv("S_BIG_INT", "9007199254740993")
+    monkeypatch.setenv("S_FLOAT", "30.5")
+    monkeypatch.setenv("S_LEADING_ZERO", "00123")
+    monkeypatch.setenv("S_MODE_STR", "STR")
+
+    schema: dict[str, Any] = {
+        "type": "object",
+        "properties": {
+            "allof_int": {"allOf": [{"type": "integer"}, {"minimum": 1}]},
+            "union_list_str": {"anyOf": [{"type": ["string", "null"]}, {"type": "integer"}]},
+            "big_number": {"type": "number"},
+            "int_or_num": {"type": ["integer", "number"]},
+            "ambiguous_oneof": {
+                "oneOf": [
+                    {"properties": {"val": {"type": "integer", "maximum": 10}}},
+                    {"properties": {"val": {"type": "string"}}},
+                ],
+            },
+            "ordered_oneof": {
+                "oneOf": [
+                    {
+                        "properties": {
+                            "mode": {"const": "INT"},
+                            "val": {"type": "integer"},
+                        },
+                    },
+                    {
+                        "properties": {
+                            "mode": {"const": "STR"},
+                            "val": {"type": "string"},
+                        },
+                    },
+                ],
+            },
+        },
+    }
+
+    config = {
+        "allof_int": "secret_reference::S_INT",
+        "union_list_str": "secret_reference::S_LEADING_ZERO",
+        "big_number": "secret_reference::S_BIG_INT",
+        "int_or_num": "secret_reference::S_FLOAT",
+        "ambiguous_oneof": {"val": "secret_reference::S_INT"},
+        # Dependent secret appears BEFORE discriminator secret in dict order.
+        "ordered_oneof": {
+            "val": "secret_reference::S_INT",
+            "mode": "secret_reference::S_MODE_STR",
+        },
+    }
+
+    hydrated = hydrate_secrets(config, spec_json_schema=schema)
+
+    assert hydrated["allof_int"] == 5432
+    assert type(hydrated["allof_int"]) is int
+    assert hydrated["union_list_str"] == "00123"
+    assert isinstance(hydrated["union_list_str"], SecretString)
+    assert hydrated["big_number"] == 9007199254740993
+    assert type(hydrated["big_number"]) is int
+    assert hydrated["int_or_num"] == pytest.approx(30.5)
+    assert type(hydrated["int_or_num"]) is float
+    # Preserves string when one applicable oneOf branch allows string.
+    assert hydrated["ambiguous_oneof"]["val"] == "5432"
+    assert isinstance(hydrated["ambiguous_oneof"]["val"], SecretString)
+    # Discriminator resolved first regardless of key order -> STR branch keeps SecretString.
+    assert hydrated["ordered_oneof"]["val"] == "5432"
+    assert isinstance(hydrated["ordered_oneof"]["val"], SecretString)
