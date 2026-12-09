@@ -39,6 +39,12 @@ Environment variables:
   `example.com:8443` also allows `example.com` on any port.
 - `AIRBYTE_MCP_HTTP_HOST`: Host interface to bind for the HTTP server. Defaults
   to `0.0.0.0`.
+- `AIRBYTE_MCP_RATE_LIMIT_ENABLED`: Rate limit authenticated tool calls and tool
+  listings against a shared budget. Defaults to on; set to `0` to disable.
+- `AIRBYTE_MCP_RATE_LIMIT_REQUESTS_PER_MINUTE`: Sustained requests per verified
+  principal per server process. Defaults to 120.
+- `AIRBYTE_MCP_RATE_LIMIT_BURST_CAPACITY`: Requests allowed in an immediate burst
+  per principal. Defaults to 20. The two numeric settings take positive integers.
 - `AIRBYTE_MCP_LOG_FORMAT`: log output format, case-insensitive. Valid values:
   - `text` (default; also used when unset or blank): leaves the existing
     console logging untouched. Root loggers use the handler `airbyte_cdk`
@@ -167,6 +173,7 @@ from airbyte.mcp._logging import (
     configure_logging,
     resolve_log_format,
 )
+from airbyte.mcp._rate_limiting import build_tool_rate_limiter
 from airbyte.mcp._telemetry import McpRequestTelemetryMiddleware
 from airbyte.mcp._transport_security import (
     HTTP_HOST_ENV,
@@ -299,6 +306,8 @@ def main() -> None:
     check_unsupported_env_vars()
     app.instructions = build_mcp_server_instructions(hosted=True)
     install(app)
+    if rate_limiter := build_tool_rate_limiter():
+        app.middleware.insert(0, rate_limiter)
     if log_format == "json":
         apply_json_logger_overrides()
 

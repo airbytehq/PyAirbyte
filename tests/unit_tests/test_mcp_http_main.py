@@ -219,6 +219,40 @@ def test_main_sets_hosted_instructions(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "list_organizations" in instructions
 
 
+@pytest.mark.parametrize("enabled", [True, False])
+def test_main_installs_rate_limiter_before_identity(
+    monkeypatch: pytest.MonkeyPatch, enabled: bool
+) -> None:
+    from airbyte.mcp._rate_limiting import (
+        RATE_LIMIT_ENABLED_ENV,
+        ToolRateLimitMiddleware,
+    )
+    from airbyte.mcp._user_identity import AirbyteUserMiddleware
+
+    monkeypatch.delenv(RATE_LIMIT_ENABLED_ENV, raising=False)
+    if not enabled:
+        monkeypatch.setenv(RATE_LIMIT_ENABLED_ENV, "0")
+    monkeypatch.setattr(http_main.app, "instructions", http_main.app.instructions)
+    monkeypatch.setattr(http_main.app, "middleware", list(http_main.app.middleware))
+    monkeypatch.setattr(http_main, "set_hosted_mcp_mode", lambda: None)
+    monkeypatch.setattr("airbyte.mcp._otel.install", lambda app: None)
+    monkeypatch.setattr(http_main, "run_mcp_http_server", lambda app, **kwargs: None)
+
+    assert not any(
+        isinstance(mw, ToolRateLimitMiddleware) for mw in http_main.app.middleware
+    )
+    http_main.main()
+    if enabled:
+        assert isinstance(http_main.app.middleware[0], ToolRateLimitMiddleware)
+        assert any(
+            isinstance(mw, AirbyteUserMiddleware) for mw in http_main.app.middleware[1:]
+        )
+    else:
+        assert not any(
+            isinstance(mw, ToolRateLimitMiddleware) for mw in http_main.app.middleware
+        )
+
+
 def test_stdio_instructions_keep_local_guidance() -> None:
     from airbyte.mcp import server
 

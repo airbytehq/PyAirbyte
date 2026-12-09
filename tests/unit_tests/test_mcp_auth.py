@@ -190,6 +190,7 @@ def test_http_main_delegates_http_serving_to_fastmcp_extensions(
     )
     monkeypatch.setattr(http_main, "wrap_if_enabled", lambda app: app)
     monkeypatch.delenv(http_main.MCP_SERVER_URL_ENV, raising=False)
+    monkeypatch.setenv("AIRBYTE_MCP_RATE_LIMIT_ENABLED", "0")
 
     def capture_run(app: object, **kwargs: object) -> None:
         assert app is fake_app
