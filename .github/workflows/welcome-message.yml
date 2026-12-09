@@ -22,26 +22,23 @@ jobs:
     name: PR Welcome Message
     permissions:
       contents: read
-      issues: write
       pull-requests: write
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
-
-      - name: Resolve workflow variables
-        id: vars
-        uses: aaronsteers/resolve-ci-vars-action@2e56afab0344bbe03c047dfa39bae559d0291472 # v0.1.6
+        with:
+          persist-credentials: false
 
       - name: Render template
         id: template
         uses: chuhlomin/render-template@807354a04d9300c9c2ac177c0aa41556c92b3f75 # v1.10
         with:
           # Use a different template for internal vs forks (community)
-          template: ${{ steps.vars.outputs.pr-source-repo-is-fork == 'true' && '.github/pr-welcome-community.md' || '.github/pr-welcome-internal.md' }}
+          template: ${{ github.event.pull_request.head.repo.fork && '.github/pr-welcome-community.md' || '.github/pr-welcome-internal.md' }}
           vars: |
-            repo_name: ${{ steps.vars.outputs.pr-source-repo-name-full }}
-            branch_name: ${{ steps.vars.outputs.pr-source-git-branch }}
+            repo_name: ${{ toJSON(github.event.pull_request.head.repo.full_name) }}
+            head_sha: ${{ toJSON(github.event.pull_request.head.sha) }}
 
       - name: Create comment
         uses: peter-evans/create-or-update-comment@e8674b075228eee787fea43ef493e45ece1004c9 # v5.0.0
