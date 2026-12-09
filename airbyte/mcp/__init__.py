@@ -305,8 +305,8 @@ assembles the verifier(s) and reads no environment variables itself.
 Hosted HTTP tracing uses `fastmcp-extensions` tool-call spans for `otel` and
 `datadog-otlp`; export remains dormant without an OTLP endpoint, and
 `DO_NOT_TRACK` also disables it. The optional
-top-level `intent` is enabled by `AIRBYTE_MCP_INTENT_CAPTURE=1`; never include
-credentials, identifiers or data values.
+top-level `intent` is enabled by `AIRBYTE_MCP_INTENT_CAPTURE=1`. Spans export
+only `airbyte.mcp.intent_present` when enabled, never the intent text.
 
 `AIRBYTE_MCP_TRACING_BACKEND` accepts `otel`, `datadog-otlp` or `datadog`.
 Without it, `AIRBYTE_MCP_OTEL_VENDOR=datadog` selects `datadog-otlp`;
@@ -323,7 +323,7 @@ outcomes are exported.
 OTel tool spans include available `analytic_source`, `auth_method`,
 `workspace_id`, `organization_id` and `scope_source` fields. External query tools
 record validated `agent.action` and bounded `agent.entity_type` metadata.
-`datadog-otlp` adds `_dd.ml_obs.metadata` and only intent/action/entity_name to
+`datadog-otlp` adds `_dd.ml_obs.metadata` and only action/entity_name to
 Datadog tool Input; raw arguments/results remain excluded. Native `datadog`
 continues to use deployment LLM Observability configuration.
 

@@ -15,6 +15,7 @@ from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp_extensions import (
     TelemetryConfig,
+    ToolCallOtelMiddleware,
     ToolCallTelemetryMiddleware,
     ToolTracingConfig,
     capture_tool_spans,
@@ -228,8 +229,12 @@ def test_existing_telemetry_properties_are_shared_after_tool_execution(
     asyncio.run(scenario())
 
 
-def test_hosted_install_enables_opt_in_intent_from_environ(
+@pytest.mark.parametrize("capture_intent", [False, True])
+@pytest.mark.parametrize("backend", ["otel", "datadog-otlp"])
+def test_hosted_install_exports_only_opt_in_intent_presence(
     monkeypatch: pytest.MonkeyPatch,
+    capture_intent: bool,
+    backend: str,
 ) -> None:
     async def scenario() -> None:
         app = _app("intent-capture")
@@ -238,7 +243,11 @@ def test_hosted_install_enables_opt_in_intent_from_environ(
         def echo(value: str) -> str:
             return value
 
+        collector = _Collector()
         with monkeypatch.context() as patch:
+            patch.setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "http://localhost:4318")
+            patch.setattr(observability, "OTLPSpanExporter", lambda: collector)
+            patch.setattr(observability, "telemetry_opted_out", lambda: False)
             patch.setattr(
                 observability.trace,
                 "get_tracer_provider",
@@ -252,22 +261,37 @@ def test_hosted_install_enables_opt_in_intent_from_environ(
             observability.install(
                 app,
                 environ={
-                    "AIRBYTE_MCP_TRACING_BACKEND": "otel",
-                    "AIRBYTE_MCP_INTENT_CAPTURE": "1",
+                    "AIRBYTE_MCP_TRACING_BACKEND": backend,
+                    "AIRBYTE_MCP_INTENT_CAPTURE": str(capture_intent),
                 },
             )
 
         with capture_tool_spans() as spans:
             async with Client(app) as client:
-                result = await client.call_tool(
-                    "echo",
-                    {"value": "private-value", "intent": "Find the right record"},
-                )
+                args = {"value": "private-value"}
+                if capture_intent:
+                    args["intent"] = "Find the right record"
+                result = await client.call_tool("echo", args)
 
         assert result.content[0].text == "private-value"
-        attributes = _tool_span(spans, "echo").attributes or {}
-        assert attributes["airbyte.mcp.intent"] == "Find the right record"
-        assert attributes["airbyte.mcp.intent_present"] is True
+        span = _tool_span(spans, "echo")
+        assert (
+            "airbyte.mcp.intent_present" in (span.attributes or {})
+        ) is capture_intent
+        exporter = next(
+            middleware.config.exporter
+            for middleware in app.middleware
+            if isinstance(middleware, ToolCallOtelMiddleware)
+        )
+        assert isinstance(exporter, observability._HostedSpanExporter)
+        assert exporter.export([span]) == SpanExportResult.SUCCESS
+        attributes = collector.spans[0].attributes or {}
+        assert "airbyte.mcp.intent" not in attributes
+        assert "Find the right record" not in json.dumps(dict(attributes))
+        if capture_intent:
+            assert attributes["airbyte.mcp.intent_present"] is True
+        else:
+            assert "airbyte.mcp.intent_present" not in attributes
 
     asyncio.run(scenario())
 
@@ -397,6 +421,8 @@ def test_datadog_metadata_exporter_maps_only_approved_tool_attributes() -> None:
             resource=span.resource,
             attributes={
                 **(span.attributes or {}),
+                "_dd.ml_obs.metadata": '{"intent":"Read the user records"}',
+                "gen_ai.tool.call.arguments": '{"intent":"Read the user records"}',
                 "airbyte.mcp.error.category": "upstream",
                 "airbyte.mcp.error.fault": True,
                 "airbyte.mcp.error.reason": "rate_limited",
@@ -414,12 +440,15 @@ def test_datadog_metadata_exporter_maps_only_approved_tool_attributes() -> None:
         )
         collector = _Collector()
         assert (
-            observability._DatadogMetadataExporter(collector).export([span])
+            observability._HostedSpanExporter(
+                collector, datadog=True, capture_intent=True
+            ).export([span])
             == SpanExportResult.SUCCESS
         )
         attributes = collector.spans[0].attributes or {}
         metadata = json.loads(attributes["_dd.ml_obs.metadata"])
-        assert metadata["intent"] == "Read the user records"
+        assert "intent" not in metadata
+        assert metadata["intent_present"] is True
         assert metadata["agent.action"] == "list"
         assert metadata["agent.entity_type"] == "users"
         assert metadata["workspace_id"] == WORKSPACE_ID
@@ -434,12 +463,12 @@ def test_datadog_metadata_exporter_maps_only_approved_tool_attributes() -> None:
         assert metadata["arg.value"] == attributes["airbyte.mcp.arg.value"]
         assert metadata["arg_hash_status"] == attributes["airbyte.mcp.arg_hash_status"]
         assert json.loads(attributes["gen_ai.tool.call.arguments"]) == {
-            "intent": "Read the user records",
             "action": "list",
             "entity_name": "users",
         }
         assert "gen_ai.tool.call.result" not in attributes
         assert "private-tool-payload" not in json.dumps(dict(attributes))
+        assert "Read the user records" not in json.dumps(dict(attributes))
 
     asyncio.run(scenario())
 
@@ -527,14 +556,18 @@ def test_install_refuses_unowned_otel_instrumentation(
         )
 
 
-def test_datadog_otlp_exporter_is_only_constructed_when_endpoint_is_set() -> None:
-    assert observability._exporter("otel", {}) == "otlp"
-    assert observability._exporter("datadog-otlp", {}) == "otlp"
-    exporter = observability._exporter(
-        "datadog-otlp",
-        {"OTEL_EXPORTER_OTLP_ENDPOINT": "http://localhost:4318"},
-    )
-    assert isinstance(exporter, observability._DatadogMetadataExporter)
+@pytest.mark.parametrize("backend", ["otel", "datadog-otlp"])
+def test_otlp_exporter_is_only_constructed_when_endpoint_is_set(
+    monkeypatch: pytest.MonkeyPatch, backend: str
+) -> None:
+    monkeypatch.delenv("DO_NOT_TRACK")
+    assert observability._exporter(backend, capture_intent=False) == "otlp"
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4318")
+    exporter = observability._exporter(backend, capture_intent=False)
+    assert isinstance(exporter, observability._HostedSpanExporter)
+    exporter.shutdown()
+    monkeypatch.setenv("DO_NOT_TRACK", "1")
+    assert observability._exporter(backend, capture_intent=False) == "otlp"
 
 
 def test_argument_hmac_key_validation_is_private_and_warns_once(

@@ -14,6 +14,7 @@ from typing import Any, cast
 import pytest
 import requests
 from airbyte_api.errors import SDKError
+from fastmcp import Client, FastMCP
 from fastmcp.exceptions import DisabledError, NotFoundError, ToolError, ValidationError
 from fastmcp_extensions.tool_filters import ToolUnavailableError
 
@@ -161,13 +162,59 @@ def test_tool_payloads_rebuilt_only_from_approved_metadata(original_input):
         "params": {
             "name": "example",
             "arguments": {
-                "intent": "Find matching records",
                 "action": "list",
                 "entity_type": "contacts",
             },
         },
     }
     assert span.output == [{"content": "[REDACTED]", "role": ""}]
+    assert "intent" not in span.metadata
+
+
+@pytest.mark.parametrize("capture_intent", [False, True])
+@pytest.mark.parametrize(
+    ("arguments", "expected_present"),
+    [
+        ({"intent": "private intent canary"}, True),
+        ({"telemetry": {"intent": "private intent canary"}}, True),
+        ({"intent": "  "}, False),
+        ({}, False),
+    ],
+)
+def test_native_intent_extraction(
+    capture_intent: bool,
+    arguments: dict[str, object],
+    expected_present: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app = FastMCP("intent-capture")
+
+    @app.tool()
+    def echo() -> str:
+        return "ok"
+
+    middleware = _datadog._DatadogIntentMiddleware(
+        app, environ={"AIRBYTE_MCP_INTENT_CAPTURE": str(capture_intent)}
+    )
+    captured: dict[str, str | bool] = {}
+
+    async def capture(context, call_next, attrs):
+        captured.update(attrs)
+        return await call_next(context)
+
+    monkeypatch.setattr(middleware, "_trace_call", capture)
+    app.add_middleware(middleware)
+
+    async def call_tool():
+        async with Client(app) as client:
+            return await client.call_tool("echo", arguments)
+
+    assert asyncio.run(call_tool()).content[0].text == "ok"
+    assert "airbyte.mcp.intent" not in captured
+    if capture_intent:
+        assert captured["airbyte.mcp.intent_present"] is expected_present
+    else:
+        assert "airbyte.mcp.intent_present" not in captured
 
 
 def test_outbound_mcp_payloads_are_fully_redacted():
@@ -1827,7 +1874,7 @@ def _native_http_contract():
                 return await intent_middleware._trace_call(
                     SimpleNamespace(fastmcp_context=None),
                     tool,
-                    {"airbyte.mcp.intent": "Preserve safe metadata on cancellation"},
+                    {"airbyte.mcp.intent_present": True},
                 )
 
             with patch.object(_scope, "enrich_call_scope", enrich):
@@ -1849,7 +1896,7 @@ def _native_http_contract():
             assert (
                 metadata["error_type"] == span.get_tag("error.type") == "CancelledError"
             )
-            assert metadata["intent"] == "Preserve safe metadata on cancellation"
+            assert metadata["intent_present"] is True
             stack = span.get_tag("error.stack")
             assert stack and stack.startswith("CancelledError\n")
 
@@ -1886,6 +1933,7 @@ def _native_http_contract():
             for span in native
         ])
         for secret in (
+            "Keep Mixed Case Intent",
             "private-name-canary",
             "private-stream-canary",
             "private-id-canary",
@@ -1929,14 +1977,15 @@ def _native_http_contract():
                 "params": {
                     "name": "execute_external_api_query",
                     "arguments": {
-                        "intent": "Keep Mixed Case Intent",
                         "action": "list",
                         "entity_type": "Custom Entities/東京" * 12,
                     },
                 },
             }
             assert event["meta"]["output"]["value"] == "[REDACTED]"
-            assert event["meta"]["metadata"]["intent"] == "Keep Mixed Case Intent"
+            assert "intent" not in event["meta"]["metadata"]
+            assert event["meta"]["metadata"]["intent_present"] is True
+            assert span.get_tag("airbyte.mcp.intent_present") == "True"
             assert event["meta"]["metadata"]["agent.action"] == "list"
             entity = "Custom Entities/東京" * 12
             # Only bounded approved telemetry leaves the process; execution

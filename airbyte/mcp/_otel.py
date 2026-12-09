@@ -13,8 +13,10 @@ import re
 from typing import TYPE_CHECKING, Literal
 from urllib.parse import urlsplit, urlunsplit
 
+from fastmcp_extensions._telemetry import telemetry_opted_out  # noqa: PLC2701
 from fastmcp_extensions.otel._arg_digests import is_arg_key  # noqa: PLC2701
 from opentelemetry import trace
+from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 from opentelemetry.instrumentation.requests import RequestsInstrumentor
 from opentelemetry.sdk.trace import Event, ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
@@ -58,6 +60,8 @@ _SAFE_HTTP_URL = re.compile(
     rf"workspaces/{_UUID_PATTERN}/skills/docs)"
 )
 REDACTED_PLACEHOLDER = "[redacted by airbyte-mcp]"
+_RAW_INTENT = "airbyte.mcp.intent"
+_INTENT_PRESENT = "airbyte.mcp.intent_present"
 _ARG_KEY_ENV = "AIRBYTE_MCP_TELEMETRY_HMAC_KEY"
 _ARG_KEY_PATTERN = re.compile(r"[A-Za-z0-9_-]+")
 _ARG_KEY_LENGTH = 32
@@ -162,36 +166,28 @@ def _http_client_span_attributes(span: ReadableSpan) -> Mapping[str, AttributeVa
     return attributes
 
 
-def _exporter(
-    backend: str, environ: Mapping[str, str] | None
-) -> Literal["otlp"] | _DatadogMetadataExporter:
-    environment = _env(environ)
-    if backend != "datadog-otlp" or not (
-        environment.get("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
-        or environment.get("OTEL_EXPORTER_OTLP_ENDPOINT")
+def _exporter(backend: str, *, capture_intent: bool) -> Literal["otlp"] | _HostedSpanExporter:
+    if telemetry_opted_out() or not (
+        os.environ.get("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
+        or os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT")
     ):
         return "otlp"
-    from opentelemetry.exporter.otlp.proto.http.trace_exporter import (  # noqa: PLC0415
-        OTLPSpanExporter,
+    return _HostedSpanExporter(
+        OTLPSpanExporter(), datadog=backend == "datadog-otlp", capture_intent=capture_intent
     )
 
-    return _DatadogMetadataExporter(OTLPSpanExporter())
 
-
-class _DatadogMetadataExporter(SpanExporter):
-    def __init__(self, exporter: SpanExporter) -> None:
+class _HostedSpanExporter(SpanExporter):
+    def __init__(self, exporter: SpanExporter, *, datadog: bool, capture_intent: bool) -> None:
         self._exporter = exporter
+        self._datadog = datadog
+        self._capture_intent = capture_intent
 
     @staticmethod
-    def _rebuild(span: ReadableSpan) -> ReadableSpan:
-        attributes = dict(span.attributes or {})
-        attributes.pop("_dd.ml_obs.metadata", None)
-        attributes.pop("gen_ai.tool.call.arguments", None)
-        attributes.pop("gen_ai.tool.call.result", None)
+    def _add_datadog_metadata(span: ReadableSpan, attributes: dict[str, AttributeValue]) -> None:
         metadata = {
             key: attributes[f"airbyte.mcp.{key}"]
             for key in (
-                "intent",
                 "intent_present",
                 "tool_module",
                 "workspace_id",
@@ -226,7 +222,6 @@ class _DatadogMetadataExporter(SpanExporter):
         tool_arguments = {
             label: metadata[key]
             for label, key in (
-                ("intent", "intent"),
                 ("action", "agent.action"),
                 ("entity_name", "agent.entity_type"),
             )
@@ -234,15 +229,29 @@ class _DatadogMetadataExporter(SpanExporter):
         }
         if span.kind == SpanKind.SERVER and span.name.startswith("tools/call ") and tool_arguments:
             attributes["gen_ai.tool.call.arguments"] = json.dumps(tool_arguments)
-        events = [
-            Event(
-                "exception",
-                {"exception.type": (event.attributes or {}).get("exception.type", "")},
-                event.timestamp,
+
+    def _rebuild(self, span: ReadableSpan) -> ReadableSpan:
+        attributes = dict(span.attributes or {})
+        attributes.pop(_RAW_INTENT, None)
+        if not self._capture_intent or not isinstance(attributes.get(_INTENT_PRESENT), bool):
+            attributes.pop(_INTENT_PRESENT, None)
+        attributes.pop("_dd.ml_obs.metadata", None)
+        attributes.pop("gen_ai.tool.call.arguments", None)
+        attributes.pop("gen_ai.tool.call.result", None)
+        events = span.events
+        status = span.status
+        if self._datadog:
+            self._add_datadog_metadata(span, attributes)
+            events = tuple(
+                Event(
+                    "exception",
+                    {"exception.type": (event.attributes or {}).get("exception.type", "")},
+                    event.timestamp,
+                )
+                for event in events
+                if event.name == "exception"
             )
-            for event in span.events
-            if event.name == "exception"
-        ]
+            status = Status(status.status_code)
         return ReadableSpan(
             name=span.name,
             context=span.context,
@@ -252,7 +261,7 @@ class _DatadogMetadataExporter(SpanExporter):
             events=events,
             links=span.links,
             kind=span.kind,
-            status=Status(span.status.status_code),
+            status=status,
             start_time=span.start_time,
             end_time=span.end_time,
             instrumentation_scope=span.instrumentation_scope,
@@ -265,7 +274,7 @@ class _DatadogMetadataExporter(SpanExporter):
                 try:
                     rebuilt.append(self._rebuild(span))
                 except Exception:
-                    logger.debug("Dropping span that could not be mapped to Datadog")
+                    logger.debug("Dropping span that could not be sanitized")
             return self._exporter.export(rebuilt) if rebuilt else SpanExportResult.SUCCESS
         except Exception:
             return SpanExportResult.FAILURE
@@ -306,6 +315,7 @@ def install(app: FastMCP, *, environ: Mapping[str, str] | None = None) -> None:
         register_tool_call_telemetry,
     )
 
+    capture_intent = _flag(environ, "AIRBYTE_MCP_INTENT_CAPTURE")
     register_tool_call_telemetry(
         app,
         TelemetryConfig(
@@ -319,12 +329,12 @@ def install(app: FastMCP, *, environ: Mapping[str, str] | None = None) -> None:
                     "scope_source",
                     "auth_method",
                 ),
-                capture_intent=_flag(environ, "AIRBYTE_MCP_INTENT_CAPTURE"),
+                capture_intent=capture_intent,
                 error_classifier=classify_mcp_tool_error,
                 error_reason=mcp_tool_error_reason,
                 other_spans=_http_client_span_attributes,
                 arg_key=_arg_key,
-                exporter=_exporter(backend, environ),
+                exporter=_exporter(backend, capture_intent=capture_intent),
             ),
         ),
     )

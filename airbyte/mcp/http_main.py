@@ -121,8 +121,8 @@ Tracing backend selection:
 - `OTEL_EXPORTER_OTLP_TRACES_HEADERS` (or `OTEL_EXPORTER_OTLP_HEADERS`) supplies
   exporter credentials; `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES` and
   `OTEL_TRACES_SAMPLER` control standard OpenTelemetry resource and sampling settings.
-- `AIRBYTE_MCP_INTENT_CAPTURE=1` enables optional top-level intent capture; intent
-  is free text, so do not include credentials, identifiers or data values.
+- `AIRBYTE_MCP_INTENT_CAPTURE=1` enables the optional top-level `intent` argument.
+  Spans export only `airbyte.mcp.intent_present` when enabled, never the intent text.
 - `AIRBYTE_MCP_TELEMETRY_HMAC_KEY` accepts unpadded base64url for a 32-byte key;
   argument records under `airbyte.mcp.arg.<name>` are HMAC-hashed only for
   verified (authenticated) callers with a valid key; otherwise, presence-only.
@@ -136,7 +136,7 @@ Tracing backend selection:
   outbound routes are redacted.
 - The client's `_meta.traceparent` trace ID is retained while its parent is dropped;
   `tools/list` spans and `unknown_tool` outcomes are exported.
-- `datadog-otlp` adds `_dd.ml_obs.metadata` and only intent/action/entity_name to
+- `datadog-otlp` adds `_dd.ml_obs.metadata` and only action/entity_name to
   `gen_ai.tool.call.arguments`; native Datadog behavior remains deployment-configured.
 - Session header digests, exporter retention and deployment-owned HTTP/log tracing
   remain subject to their existing policies; local stdio behavior is unchanged.
