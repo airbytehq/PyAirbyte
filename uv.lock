@@ -248,7 +248,7 @@ requires-dist = [
     { name = "duckdb", specifier = "==1.4.3" },
     { name = "duckdb-engine", specifier = "==0.17.0" },
     { name = "fastmcp", specifier = ">=4.0.9,<4.1.7" },
-    { name = "fastmcp-extensions", specifier = ">=0.38.0,<1.0.0" },
+    { name = "fastmcp-extensions", specifier = ">=0.38.2,<1.0.0" },
     { name = "google-auth", specifier = ">=2.27.0,<3.0" },
     { name = "google-cloud-bigquery", specifier = ">=3.12.0,<4.0" },
     { name = "google-cloud-bigquery-storage", specifier = ">=2.25.0,<3.0" },
@@ -1354,7 +1354,7 @@ wheels = [
 
 [[package]]
 name = "fastmcp-extensions"
-version = "0.38.0"
+version = "0.38.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "fastmcp" },
@@ -1369,9 +1369,9 @@ dependencies = [
     { name = "starlette" },
     { name = "uvicorn" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/58/f8/9807ae73f479024b0714aae47b1adbfa9479a2ded8f1fd99e55f7179a318/fastmcp_extensions-0.38.0.tar.gz", hash = "sha256:dd013f81a025557fa24f6f16183f730fc0779dc61c52c1d3b5912aa7367128b3", size = 368672, upload-time = "2026-11-02T21:16:35.099Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/6d/aa/12f5a151134dc058d401a0806c84e66e75955ff0779a8807903a4878d890/fastmcp_extensions-0.38.2.tar.gz", hash = "sha256:de82f4ffe553310f2804d06a42612ef6910504ebca8e2d4a1c62083ff50e72a6", size = 370682, upload-time = "2026-12-09T21:14:58.098Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/86/75/3958f549a78f8cd96d2368da9f4ab4b1afedd41882f14642e15415759e73/fastmcp_extensions-0.38.0-py3-none-any.whl", hash = "sha256:aa0bf6a2bb3967e3d9d1ec8f308ed6eb6a0f2a6c4017f970d3d0ee99dbf5f77c", size = 161571, upload-time = "2026-11-02T21:16:33.409Z" },
+    { url = "https://files.pythonhosted.org/packages/5d/99/391af61ed372f8667b2ca32fa5fb8a46158350bd2fd4f68eccdf316a0301/fastmcp_extensions-0.38.2-py3-none-any.whl", hash = "sha256:59945c1b5c9e78e3462b369ed115bdd729d36b6eae080ae27674deb5306b90ff", size = 162161, upload-time = "2026-12-09T21:14:56.828Z" },
 ]
 
 [[package]]

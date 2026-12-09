@@ -458,9 +458,6 @@ MCP_ALLOW_EXTERNAL_ACCESS_HEADER: str = "X-MCP-Allow-External-Access"
 MCP_ALLOW_DESTRUCTIVE_TOOLS_HEADER: str = "X-MCP-Allow-Destructive-Tools"
 """HTTP header key for narrowing destructive-tools permission."""
 
-MCP_DISABLE_DELETE_GUARD_HEADER: str = "X-MCP-Disable-Delete-Guard"
-"""HTTP header key for disabling the MCP delete guard."""
-
 # Security Note: The API root and Config API root are intentionally NOT exposed as HTTP
 # headers. Each hosted MCP deployment is paired to a single backend, so allowing
 # a caller to override these URLs per-request would let them redirect the

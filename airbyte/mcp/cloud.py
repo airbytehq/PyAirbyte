@@ -4005,7 +4005,7 @@ def permanently_delete_custom_source_definition(
 
     # Delete guard is on unless the opt-in AIRBYTE_CLOUD_MCP_DISABLE_DELETE_GUARD setting
     # disables it.
-    definition.permanently_delete(delete_guard=not delete_guard_disabled(ctx))
+    definition.permanently_delete(delete_guard=not delete_guard_disabled())
     return f"Successfully deleted custom source definition '{actual_name}' (ID: {definition_id})"
 
 
@@ -4075,12 +4075,12 @@ def permanently_delete_connector(
     if resolved_type == ConnectorType.SOURCE:
         workspace.permanently_delete_source(
             source=connector_id,
-            delete_guard=not delete_guard_disabled(ctx),
+            delete_guard=not delete_guard_disabled(),
         )
     else:
         workspace.permanently_delete_destination(
             destination=connector_id,
-            delete_guard=not delete_guard_disabled(ctx),
+            delete_guard=not delete_guard_disabled(),
         )
     return f"Successfully deleted {resolved_type.value} '{actual_name}' (ID: {connector_id})"
 
@@ -4158,7 +4158,7 @@ def permanently_delete_connection(
     # Delete guard is on unless the opt-in AIRBYTE_CLOUD_MCP_DISABLE_DELETE_GUARD setting
     # disables it.
     workspace.permanently_delete_connection(
-        delete_guard=not delete_guard_disabled(ctx),
+        delete_guard=not delete_guard_disabled(),
         connection=connection_id,
         cascade_delete_source=cascade_delete_source,
         cascade_delete_destination=cascade_delete_destination,

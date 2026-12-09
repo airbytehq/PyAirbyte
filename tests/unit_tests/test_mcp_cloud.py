@@ -968,7 +968,7 @@ def test_permanently_delete_cloud_tools_pass_workspace_id(
 
     monkeypatch.setattr(cloud_mcp, "_get_cloud_workspace", fake_get_cloud_workspace)
     monkeypatch.setattr(cloud_mcp, "check_guid_created_in_session", lambda _: None)
-    monkeypatch.setattr(cloud_mcp, "delete_guard_disabled", lambda _: False)
+    monkeypatch.setattr(cloud_mcp, "delete_guard_disabled", lambda: False)
 
     result = tool(
         cast(Context, object()),
@@ -1029,7 +1029,7 @@ def test_permanently_delete_cloud_connector_surfaces_library_behavior(
         cloud_mcp, "_resolve_resource_workspace_id", lambda *_args, **_kwargs: None
     )
     monkeypatch.setattr(cloud_mcp, "check_guid_created_in_session", lambda _: None)
-    monkeypatch.setattr(cloud_mcp, "delete_guard_disabled", lambda _: False)
+    monkeypatch.setattr(cloud_mcp, "delete_guard_disabled", lambda: False)
 
     if in_use:
         with pytest.raises(AirbyteConnectorInUseError) as exc_info:
@@ -1072,7 +1072,6 @@ def test_permanently_delete_cloud_connector_respects_delete_guard_setting(
         monkeypatch.delenv(MCP_DISABLE_DELETE_GUARD_ENV_VAR, raising=False)
     else:
         monkeypatch.setenv(MCP_DISABLE_DELETE_GUARD_ENV_VAR, environment_value)
-    monkeypatch.setattr("airbyte.mcp._tool_utils.get_mcp_config", lambda *_: None)
 
     connector = SimpleNamespace(
         name="delete-me connector",
