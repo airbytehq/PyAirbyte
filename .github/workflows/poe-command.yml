@@ -28,7 +28,7 @@ jobs:
             exit 1
           fi
       - name: Authenticate as GitHub App
-        uses: actions/create-github-app-token@v2
+        uses: actions/create-github-app-token@v2.2.2
         id: get-app-token
         with:
           owner: "airbytehq"
