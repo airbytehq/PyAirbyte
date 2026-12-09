@@ -99,8 +99,9 @@ Opt-in static client credentials:
 
 - `AIRBYTE_MCP_AUTH_ALLOW_CLIENT_CREDENTIALS`: enable `Client-Id` /
   `Client-Secret` headers and HTTP Basic credentials. This is an exchange-and-
-  rewrite layer, not a bearer-token verifier. A JWT verifier is required at
-  startup; configure `AIRBYTE_MCP_AUTH_JWKS_URI` or `AIRBYTE_MCP_AUTH_JWT_PUBLIC_KEY`.
+  rewrite layer, not a bearer-token verifier. An application-realm JWT verifier
+  is required at startup; configure `AIRBYTE_MCP_AUTH_JWKS_URI` or
+  `AIRBYTE_MCP_AUTH_JWT_PUBLIC_KEY`.
 - `AIRBYTE_MCP_AUTH_CLIENT_CREDENTIALS_TOKEN_URL`: OAuth token endpoint for the
   exchange; defaults to the Airbyte Cloud application-token endpoint
 
@@ -150,6 +151,7 @@ from urllib.parse import urlparse
 from fastmcp.server.auth import MultiAuth
 from fastmcp.server.auth.providers.jwt import JWTVerifier
 from fastmcp_extensions import (
+    ClientAllowlistJWTVerifier,
     assert_http_trusted_execution_disabled,
     register_landing_page,
     run_mcp_http_server,
@@ -265,17 +267,22 @@ def _advertise_root_mount_resource(auth: AuthProvider) -> None:
             _advertise_root_mount_resource(verifier)
 
 
+def _is_application_jwt_verifier(auth: AuthProvider | None) -> bool:
+    """Distinguish the application-realm verifier from the allowlisted user verifier."""
+    return isinstance(auth, JWTVerifier) and not isinstance(auth, ClientAllowlistJWTVerifier)
+
+
 def _require_http_auth(auth: AuthProvider | None) -> AuthProvider:
-    """Require authentication and a headless verifier for token exchange."""
+    """Require authentication and an application-realm verifier for token exchange."""
     if client_credentials_enabled() and not (
-        isinstance(auth, JWTVerifier)
+        _is_application_jwt_verifier(auth)
         or (
             isinstance(auth, MultiAuth)
-            and any(isinstance(verifier, JWTVerifier) for verifier in auth.verifiers)
+            and any(_is_application_jwt_verifier(verifier) for verifier in auth.verifiers)
         )
     ):
         raise ValueError(
-            "Hosted MCP client credentials require a JWT verifier. Set "
+            "Hosted MCP client credentials require an application-realm JWT verifier. Set "
             "AIRBYTE_MCP_AUTH_JWKS_URI or AIRBYTE_MCP_AUTH_JWT_PUBLIC_KEY."
         )
     if auth is None:

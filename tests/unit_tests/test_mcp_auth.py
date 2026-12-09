@@ -131,22 +131,37 @@ def test_client_credentials_enabled_wraps_app(
 
 
 @pytest.mark.parametrize(
-    ("has_oidc", "allow_client_credentials", "error"),
+    ("auth_kind", "allow_client_credentials", "error"),
     [
-        pytest.param(False, False, "requires a token verifier", id="no-auth-provider"),
+        pytest.param("none", False, "requires a token verifier", id="no-auth-provider"),
         pytest.param(
-            False, True, "client credentials require a JWT verifier", id="exchange-only"
+            "none",
+            True,
+            "require an application-realm JWT verifier",
+            id="exchange-only",
         ),
         pytest.param(
+            "oidc",
             True,
-            True,
-            "client credentials require a JWT verifier",
+            "require an application-realm JWT verifier",
             id="exchange-with-oidc",
+        ),
+        pytest.param(
+            "user-realm",
+            True,
+            "require an application-realm JWT verifier",
+            id="exchange-with-user-realm-jwt",
+        ),
+        pytest.param(
+            "user-realm-multi-auth",
+            True,
+            "require an application-realm JWT verifier",
+            id="exchange-with-user-realm-jwt-in-multi-auth",
         ),
     ],
 )
 def test_http_main_refuses_to_serve_without_required_verifier(
-    has_oidc: bool,
+    auth_kind: str,
     allow_client_credentials: bool,
     error: str,
     monkeypatch: MonkeyPatch,
@@ -154,7 +169,14 @@ def test_http_main_refuses_to_serve_without_required_verifier(
     _clear_all_auth_env(monkeypatch)
     if allow_client_credentials:
         monkeypatch.setenv(client_credentials.ALLOW_CLIENT_CREDENTIALS_ENV, "true")
-    auth = Mock(spec=OIDCProxy) if has_oidc else server._create_auth()
+    if auth_kind.startswith("user-realm"):
+        monkeypatch.setenv(server.USER_JWKS_URI_ENV, "https://idp.example/user-jwks")
+        monkeypatch.setenv(server.USER_ISSUER_ENV, "https://idp.example/user-realm")
+        monkeypatch.setenv(server.USER_TOKEN_CLIENT_IDS_ENV, "web-client")
+    auth = Mock(spec=OIDCProxy) if auth_kind == "oidc" else server._create_auth()
+    if auth_kind == "user-realm-multi-auth":
+        assert isinstance(auth, JWTVerifier)
+        auth = MultiAuth(verifiers=[auth])
     monkeypatch.setattr(http_main, "app", SimpleNamespace(auth=auth))
     run_server = Mock()
     monkeypatch.setattr(http_main, "run_mcp_http_server", run_server)
