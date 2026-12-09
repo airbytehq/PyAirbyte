@@ -10,6 +10,7 @@ import jsonschema
 import requests
 
 from airbyte import exceptions as exc
+from airbyte._util.schema_validation import validate_config_against_schema
 from airbyte.registry import get_connector_metadata
 from airbyte.version import get_version
 
@@ -132,7 +133,7 @@ def validate_connector_config_from_registry(
         )
 
     try:
-        jsonschema.validate(instance=config, schema=spec)
+        validate_config_against_schema(config, spec)
     except jsonschema.ValidationError as ex:
         return False, f"Configuration validation failed: {ex.message}"
     except Exception as ex:

@@ -90,6 +90,7 @@ from airbyte._direct_connectors.models import (
 )
 from airbyte._util import api_util, text_util
 from airbyte._util.api_util import get_web_url_root
+from airbyte._util.schema_validation import validate_config_against_schema
 from airbyte.cloud.connector_builder import CloudConnectorBuilderProject
 from airbyte.cloud.connector_builder._util import unwrap_builder_manifest
 from airbyte.cloud.models import (
@@ -1585,7 +1586,7 @@ class CustomCloudSourceDefinition:  # noqa: PLR0904
             return
 
         try:
-            jsonschema.validate(hydrate_secrets(config), specification)
+            validate_config_against_schema(hydrate_secrets(config), specification)
         except jsonschema.ValidationError as ex:
             raise exc.AirbyteConnectorValidationFailedError(
                 connector_name=self.name,
