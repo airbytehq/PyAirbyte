@@ -68,7 +68,6 @@ workflows:
         - 'actions/upload-artifact@v6.0.0'
         - 'actions/upload-code-coverage@v1.2.0'
         - 'astral-sh/setup-uv@v7.2.0'
-        - 'enricomi/publish-unit-test-result-action@v2.24.0'
     '.github/workflows/rc-branch-update.yml':
         - 'actions/checkout@v6.0.1'
         - 'actions/create-github-app-token@v2.1.4'
@@ -271,11 +270,6 @@ dependencies:
     'enricomi/publish-unit-test-result-action@v2.21.0':
         ref: 'v2.21.0'
         commit: 'sha1-34d7c956a59aed1bfebf31df77b8de55db9bbaaf'
-        owner_id: 44700269
-        repo_id: 290227969
-    'enricomi/publish-unit-test-result-action@v2.24.0':
-        ref: 'v2.24.0'
-        commit: 'sha1-d0a4676d0e0b938bc201470d88276b7c74c712b3'
         owner_id: 44700269
         repo_id: 290227969
     'github/codeql-action@v4.39.6':

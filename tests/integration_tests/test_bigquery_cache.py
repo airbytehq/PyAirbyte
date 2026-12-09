@@ -9,6 +9,7 @@ import airbyte as ab
 
 
 @pytest.mark.requires_creds
+@pytest.mark.requires_ungranted_wif_secrets
 def test_bigquery_props(
     new_bigquery_cache: ab.BigQueryCache,
 ) -> None:
