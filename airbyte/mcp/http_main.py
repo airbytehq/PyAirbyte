@@ -5,9 +5,8 @@ Starts the MCP server with HTTP transport, suitable for hosted deployment
 behind a load balancer. Transport auth is assembled in `server.py`, which maps
 this server's branded `AIRBYTE_MCP_*` env vars into the typed configs consumed
 by `fastmcp_extensions.build_mcp_auth` (interactive OIDC and/or headless
-bearer-token verification, combined via `MultiAuth`). Auth activates only for
-the paths a deployment configures via env; with no auth env set the server
-falls back to unauthenticated local behavior. This module declares only the env
+bearer-token verification, combined via `MultiAuth`). Hosted HTTP startup
+requires at least one configured auth provider. This module declares only the env
 var *names* — the concrete values are supplied at deploy time by the
 deployment's own repo. See `server.py` and `_client_credentials.py` for
 details.
@@ -100,9 +99,8 @@ Opt-in static client credentials:
 
 - `AIRBYTE_MCP_AUTH_ALLOW_CLIENT_CREDENTIALS`: enable `Client-Id` /
   `Client-Secret` headers and HTTP Basic credentials. This is an exchange-and-
-  rewrite layer, not a bearer-token verifier; configure `AIRBYTE_MCP_AUTH_JWKS_URI`
-  or `AIRBYTE_MCP_AUTH_JWT_PUBLIC_KEY` as well. Without a verifier, minted token
-  claims and requests with no credentials are not checked.
+  rewrite layer, not a bearer-token verifier. A JWT verifier is required at
+  startup; configure `AIRBYTE_MCP_AUTH_JWKS_URI` or `AIRBYTE_MCP_AUTH_JWT_PUBLIC_KEY`.
 - `AIRBYTE_MCP_AUTH_CLIENT_CREDENTIALS_TOKEN_URL`: OAuth token endpoint for the
   exchange; defaults to the Airbyte Cloud application-token endpoint
 
@@ -150,6 +148,7 @@ from typing import TYPE_CHECKING
 from urllib.parse import urlparse
 
 from fastmcp.server.auth import MultiAuth
+from fastmcp.server.auth.providers.jwt import JWTVerifier
 from fastmcp_extensions import (
     assert_http_trusted_execution_disabled,
     register_landing_page,
@@ -266,27 +265,27 @@ def _advertise_root_mount_resource(auth: AuthProvider) -> None:
             _advertise_root_mount_resource(verifier)
 
 
-def _log_auth_status() -> None:
-    """Log the configured HTTP transport authentication state."""
-    if app.auth is None and client_credentials_enabled():
-        logger.warning(
-            "HTTP transport starting with client credentials enabled but without "
-            "bearer-token verification: the token endpoint rejects invalid "
-            "credentials, but minted token claims and requests with no credentials "
-            "are not checked. Set `AIRBYTE_MCP_AUTH_JWKS_URI` or "
-            "`AIRBYTE_MCP_AUTH_JWT_PUBLIC_KEY` to require bearer verification."
+def _require_http_auth(auth: AuthProvider | None) -> AuthProvider:
+    """Require authentication and a headless verifier for token exchange."""
+    if client_credentials_enabled() and not (
+        isinstance(auth, JWTVerifier)
+        or (
+            isinstance(auth, MultiAuth)
+            and any(isinstance(verifier, JWTVerifier) for verifier in auth.verifiers)
         )
-    elif app.auth is None:
-        logger.warning(
-            "HTTP transport starting without authentication: no interactive "
-            "OIDC or headless bearer-token auth is configured, so every request "
-            "is unauthenticated. Set `AIRBYTE_MCP_OIDC_CLIENT_ID`/"
-            "`AIRBYTE_MCP_OIDC_CLIENT_SECRET`/`AIRBYTE_MCP_OIDC_CONFIG_URL` "
-            "(interactive) or `AIRBYTE_MCP_AUTH_JWKS_URI`/"
-            "`AIRBYTE_MCP_AUTH_JWT_PUBLIC_KEY` (headless) to require auth."
+    ):
+        raise ValueError(
+            "Hosted MCP client credentials require a JWT verifier. Set "
+            "AIRBYTE_MCP_AUTH_JWKS_URI or AIRBYTE_MCP_AUTH_JWT_PUBLIC_KEY."
         )
-    else:
-        logger.info("HTTP transport authentication is enabled (%s).", type(app.auth).__name__)
+    if auth is None:
+        raise ValueError(
+            "Hosted MCP requires a token verifier. Configure interactive OIDC "
+            "(AIRBYTE_MCP_OIDC_CLIENT_ID, AIRBYTE_MCP_OIDC_CLIENT_SECRET, "
+            "AIRBYTE_MCP_OIDC_CONFIG_URL) or set AIRBYTE_MCP_AUTH_JWKS_URI "
+            "or AIRBYTE_MCP_AUTH_JWT_PUBLIC_KEY."
+        )
+    return auth
 
 
 def main() -> None:
@@ -294,6 +293,7 @@ def main() -> None:
     from airbyte.mcp._otel import SessionIdHeaderDigest, install  # noqa: PLC0415
 
     log_format = resolve_log_format()
+    auth = _require_http_auth(app.auth)
     uvicorn_config = configure_logging(log_format)
     set_hosted_mcp_mode()
     check_unsupported_env_vars()
@@ -314,8 +314,8 @@ def main() -> None:
 
     # At a root mount FastMCP would advertise a trailing-slash resource that
     # strict RFC 9728 clients reject; pin it to the slash-less public URL.
-    if mcp_path == "/" and app.auth is not None:
-        _advertise_root_mount_resource(app.auth)
+    if mcp_path == "/":
+        _advertise_root_mount_resource(auth)
 
     # Serve a browser-friendly landing page on GET at the MCP path. In stateless
     # mode FastMCP only binds POST/DELETE there, so this GET route does not
@@ -330,7 +330,7 @@ def main() -> None:
         version_url=_landing_version_url(),
     )
 
-    _log_auth_status()
+    logger.info("HTTP transport authentication is enabled (%s).", type(auth).__name__)
 
     http_host = _env_or_default(HTTP_HOST_ENV, DEFAULT_HTTP_HOST)
     allowed_hosts = resolve_allowed_hosts(server_url)

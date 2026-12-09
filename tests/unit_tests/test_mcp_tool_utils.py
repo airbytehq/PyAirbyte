@@ -96,6 +96,7 @@ def test_resolve_transport_bearer_token(
         _FakeAccessToken(verified_token) if verified_token is not None else None
     )
     with (
+        patch("airbyte.mcp._tool_utils.is_hosted_mcp_mode", return_value=False),
         patch("airbyte.mcp._tool_utils.get_access_token", return_value=access_token),
         patch(
             "airbyte.mcp._tool_utils.get_http_headers", return_value=headers
@@ -107,6 +108,20 @@ def test_resolve_transport_bearer_token(
         mock_get_http_headers.assert_not_called()
     else:
         mock_get_http_headers.assert_called_once_with(include={"authorization"})
+
+
+@pytest.mark.parametrize("access_token", [None, _FakeAccessToken("")])
+def test_resolve_transport_bearer_token_never_reads_hosted_header(
+    access_token: _FakeAccessToken | None,
+) -> None:
+    with (
+        patch("airbyte.mcp._tool_utils.is_hosted_mcp_mode", return_value=True),
+        patch("airbyte.mcp._tool_utils.get_access_token", return_value=access_token),
+        patch("airbyte.mcp._tool_utils.get_http_headers") as get_http_headers,
+    ):
+        assert _resolve_transport_bearer_token() == ""
+
+    get_http_headers.assert_not_called()
 
 
 @pytest.fixture(autouse=True)
