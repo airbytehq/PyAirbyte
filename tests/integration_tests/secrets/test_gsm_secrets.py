@@ -40,6 +40,7 @@ def test_get_ci_secret_manager_credential_precedence(
         manager.assert_called_once_with(project="test-project", credentials_json=key)
 
 
+@pytest.mark.requires_ungranted_wif_secrets
 def test_get_gsm_secret(ci_secret_manager: GoogleGSMSecretManager) -> dict:
     assert ci_secret_manager.get_secret(
         "SECRET_DESTINATION_DUCKDB__MOTHERDUCK__CREDS",
