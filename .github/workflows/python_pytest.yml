@@ -34,11 +34,11 @@ jobs:
     steps:
     # Common steps:
     - name: Checkout code
-      uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6
+      uses: actions/checkout@v6.0.1
       with:
         ref: ${{ github.event.pull_request.head.sha || github.sha }}
     - name: Install uv
-      uses: astral-sh/setup-uv@f06b870e0a91d23284a3013acc55e6f88ab4b904 # v7
+      uses: astral-sh/setup-uv@v7.2.0
       with:
         version: "latest"
         python-version: '3.11'
@@ -69,14 +69,14 @@ jobs:
 
     - name: Upload coverage to GitHub Artifacts
       if: always()
-      uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+      uses: actions/upload-artifact@v6.0.0
       with:
         name: nocreds-test-coverage
         path: htmlcov/
 
     - name: Upload coverage to GitHub Code Quality
       if: always()
-      uses: actions/upload-code-coverage@b51da2c3c1b23e04d2d6477cfc34350b1f5cd3e9 # v1
+      uses: actions/upload-code-coverage@v1.2.0
       with:
         file: htmlcov/coverage.xml
         language: Python
@@ -85,7 +85,7 @@ jobs:
 
     - name: Upload logs to GitHub Artifacts
       if: failure()
-      uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+      uses: actions/upload-artifact@v6.0.0
       with:
         name: pytest-no-creds-test-logs
         path: /tmp/airbyte/logs/
@@ -164,11 +164,11 @@ jobs:
       pull-requests: read
     steps:
     - name: Checkout code
-      uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6
+      uses: actions/checkout@v6.0.1
       with:
         ref: ${{ github.event.pull_request.head.sha || github.sha }}
     - name: Install uv
-      uses: astral-sh/setup-uv@f06b870e0a91d23284a3013acc55e6f88ab4b904 # v7
+      uses: astral-sh/setup-uv@v7.2.0
       with:
         version: "latest"
         python-version: '3.11'
@@ -177,7 +177,7 @@ jobs:
       run: uv sync --group dev
 
     - name: Download coverage data
-      uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
+      uses: actions/download-artifact@v6.0.0
       with:
         pattern: coverage-data-*
         path: coverage-data/
@@ -194,13 +194,13 @@ jobs:
         uv run coverage xml --include="airbyte/*" -o htmlcov/coverage.xml
 
     - name: Upload coverage to GitHub Artifacts
-      uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+      uses: actions/upload-artifact@v6.0.0
       with:
         name: combined-test-coverage
         path: htmlcov/
 
     - name: Upload coverage to GitHub Code Quality
-      uses: actions/upload-code-coverage@b51da2c3c1b23e04d2d6477cfc34350b1f5cd3e9 # v1
+      uses: actions/upload-code-coverage@v1.2.0
       with:
         file: htmlcov/coverage.xml
         language: Python
@@ -212,9 +212,9 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
     - name: Checkout code
-      uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6
+      uses: actions/checkout@v6.0.1
     - name: Install uv
-      uses: astral-sh/setup-uv@f06b870e0a91d23284a3013acc55e6f88ab4b904 # v7
+      uses: astral-sh/setup-uv@v7.2.0
       with:
         version: "latest"
         python-version: '3.11'
