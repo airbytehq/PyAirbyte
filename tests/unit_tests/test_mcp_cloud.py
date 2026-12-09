@@ -8,6 +8,7 @@ import functools
 import inspect
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, cast
 from unittest.mock import MagicMock
@@ -15,6 +16,7 @@ from unittest.mock import MagicMock
 import pytest
 import requests
 from airbyte import Destination, Source
+from airbyte import logs as ab_logs
 from airbyte._direct_connectors import connector_docs
 from airbyte._direct_connectors.models import (
     CloudConnectorConnectionInfo,
@@ -59,11 +61,12 @@ from airbyte.mcp.cloud import (
 )
 from airbyte.exceptions import (
     AirbyteCloudApiError,
-    AirbyteConnectorInUseError,
     AirbyteCloudError,
+    AirbyteConnectorInUseError,
+    AirbyteConnectorNotRegisteredError,
     AirbyteExternalAccessNotEnabledError,
-    AirbyteMissingResourceError,
     AirbyteLibInputError,
+    AirbyteMissingResourceError,
 )
 from fastmcp import Context, FastMCP
 from fastmcp_extensions.decorators import _REGISTERED_TOOLS  # noqa: PLC2701
@@ -1394,6 +1397,12 @@ def test_deploy_connector_to_cloud_routes_by_type(
         deploy_source=fake_deploy,
         deploy_destination=fake_deploy,
     )
+    metadata = SimpleNamespace(
+        name=connector_name,
+        connector_type=connector_type,
+        definition_id="def-id",
+    )
+    monkeypatch.setattr(cloud_mcp, "get_connector_metadata", lambda _name: metadata)
     monkeypatch.setattr(cloud_mcp, registry_getter, fake_getter)
     monkeypatch.setattr(cloud_mcp, "_get_cloud_workspace", lambda *_: workspace)
     monkeypatch.setattr(
@@ -1438,6 +1447,95 @@ def test_deploy_connector_to_cloud_rejects_unknown_prefix() -> None:
             config_secret_name=None,
             unique=True,
         )
+
+
+@pytest.mark.parametrize(
+    ("bad_name", "connector_type"),
+    [
+        pytest.param("/tmp/escape-test", ConnectorType.SOURCE, id="absolute-path"),
+        pytest.param(
+            "source-../../../../../../../tmp/escape-test",
+            None,
+            id="relative-traversal",
+        ),
+        pytest.param("source-foo/bar", ConnectorType.SOURCE, id="embedded-slash"),
+        pytest.param(
+            "faker", ConnectorType.SOURCE, id="missing-prefix-with-explicit-type"
+        ),
+        pytest.param("source-UPPER", ConnectorType.SOURCE, id="uppercase"),
+        pytest.param("source-faker", ConnectorType.DESTINATION, id="mismatched-type"),
+    ],
+)
+def test_deploy_connector_rejects_invalid_connector_names_before_construction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    bad_name: str,
+    connector_type: ConnectorType | None,
+) -> None:
+    """Invalid or traversal connector names fail before constructing a connector or writing logs."""
+    log_root = tmp_path / "logs"
+    log_root.mkdir()
+    monkeypatch.setattr(ab_logs, "AIRBYTE_LOGGING_ROOT", log_root)
+    monkeypatch.setattr(
+        cloud_mcp,
+        "get_source",
+        lambda *args, **kwargs: pytest.fail(
+            "get_source must not be called for invalid names"
+        ),
+    )
+    monkeypatch.setattr(
+        cloud_mcp,
+        "get_destination",
+        lambda *args, **kwargs: pytest.fail(
+            "get_destination must not be called for invalid names"
+        ),
+    )
+
+    with pytest.raises(AirbyteLibInputError):
+        cloud_mcp.deploy_connector(
+            cast(Context, object()),
+            name="My Connector",
+            connector_name=bad_name,
+            connector_type=connector_type,
+            workspace_id=None,
+            config={},
+            config_secret_name=None,
+            unique=True,
+        )
+
+    assert list(log_root.iterdir()) == []
+
+
+def test_deploy_connector_rejects_unregistered_connector_before_construction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Canonical but unregistered connector names raise before creating connector logs."""
+    log_root = tmp_path / "logs"
+    log_root.mkdir()
+    monkeypatch.setattr(ab_logs, "AIRBYTE_LOGGING_ROOT", log_root)
+    monkeypatch.setattr(cloud_mcp, "get_connector_metadata", lambda _name: None)
+    monkeypatch.setattr(
+        cloud_mcp,
+        "get_source",
+        lambda *args, **kwargs: pytest.fail(
+            "get_source must not be called for unregistered connectors"
+        ),
+    )
+
+    with pytest.raises(AirbyteConnectorNotRegisteredError):
+        cloud_mcp.deploy_connector(
+            cast(Context, object()),
+            name="My Connector",
+            connector_name="source-does-not-exist",
+            connector_type=None,
+            workspace_id=None,
+            config={},
+            config_secret_name=None,
+            unique=True,
+        )
+
+    assert list(log_root.iterdir()) == []
 
 
 def test_deploy_connector_to_cloud_supports_custom_definition(

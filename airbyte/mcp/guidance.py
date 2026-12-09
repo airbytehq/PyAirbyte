@@ -45,12 +45,12 @@ from airbyte.registry import (
     _DEFAULT_MANIFEST_URL,
     ApiDocsUrl,
     ConnectorMetadata,
+    ConnectorType,
     InstallType,
     get_available_connectors,
     get_connector_api_docs_urls,
     get_connector_metadata,
 )
-from airbyte.sources.util import get_source
 
 
 if TYPE_CHECKING:
@@ -274,6 +274,25 @@ class ConnectorInfo(BaseModel):
     manifest_url: str | None = None
 
 
+def _connector_docs_url(
+    connector_name: str,
+    connector_metadata: ConnectorMetadata | None = None,
+) -> str:
+    """Return the connector's documentation URL from metadata or a canonical fallback."""
+    if connector_metadata and connector_metadata.documentation_url:
+        return connector_metadata.documentation_url
+
+    lower_name = connector_name.lower()
+    if (
+        connector_metadata and connector_metadata.connector_type == ConnectorType.DESTINATION
+    ) or lower_name.startswith("destination-"):
+        slug = lower_name.removeprefix("destination-")
+        return f"https://docs.airbyte.com/integrations/destinations/{slug}"
+
+    slug = lower_name.removeprefix("source-")
+    return f"https://docs.airbyte.com/integrations/sources/{slug}"
+
+
 @mcp_tool(
     read_only=True,
     idempotent=True,
@@ -300,11 +319,6 @@ def get_connector_definition(
     if connector_name not in get_available_connectors(install_type=InstallType.ANY):
         return "Connector not found."
 
-    connector = get_source(
-        connector_name,
-        install_if_missing=False,  # Defer to avoid failing entirely if it can't be installed.
-    )
-
     connector_metadata: ConnectorMetadata | None = None
     with contextlib.suppress(Exception):
         connector_metadata = get_connector_metadata(connector_name)
@@ -330,10 +344,11 @@ def get_connector_definition(
         version="latest",
     )
 
+    resolved_name = connector_metadata.name if connector_metadata else connector_name
     return ConnectorInfo(
-        connector_name=connector.name,
+        connector_name=resolved_name,
         connector_metadata=connector_metadata,
-        documentation_url=connector.docs_url,
+        documentation_url=_connector_docs_url(resolved_name, connector_metadata),
         config_spec_jsonschema=config_spec_jsonschema,
         manifest_url=manifest_url,
     )

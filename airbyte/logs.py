@@ -25,6 +25,7 @@ import ulid
 
 from airbyte_cdk.utils.datetime_helpers import ab_datetime_now
 
+from airbyte import exceptions as exc
 from airbyte.constants import _str_to_bool
 
 
@@ -273,8 +274,44 @@ def get_global_stats_logger() -> structlog.BoundLogger:
     return structlog.get_logger("airbyte.stats")
 
 
+def _validate_connector_log_name(connector_name: str) -> None:
+    """Validate that `connector_name` is a single safe path segment."""
+    if (
+        not connector_name
+        or connector_name in {".", ".."}
+        or "/" in connector_name
+        or "\\" in connector_name
+        or "\x00" in connector_name
+    ):
+        raise exc.AirbyteLibInputError(
+            message=(
+                f"Invalid connector name for logging: {connector_name!r}. "
+                "Connector names must be a single path segment without path separators."
+            ),
+            input_value=connector_name,
+        )
+
+
+def _resolve_connector_log_dir(logging_root: Path, connector_name: str) -> Path:
+    """Resolve the connector log directory and verify containment within `logging_root`."""
+    _validate_connector_log_name(connector_name)
+    root = logging_root.resolve()
+    folder = (logging_root / connector_name).resolve()
+    if folder == root or not folder.is_relative_to(root):
+        raise exc.AirbyteLibInputError(
+            message=(
+                f"Connector log directory for {connector_name!r} escapes "
+                f"the logging root '{root}'."
+            ),
+            input_value=connector_name,
+        )
+    return folder
+
+
 def new_passthrough_file_logger(connector_name: str) -> logging.Logger:
     """Create a logger from logging module."""
+    _validate_connector_log_name(connector_name)
+
     logger = logging.getLogger(f"airbyte.{connector_name}")
     logger.setLevel(logging.INFO)
 
@@ -291,12 +328,21 @@ def new_passthrough_file_logger(connector_name: str) -> logging.Logger:
     for handler in logger.handlers:
         logger.removeHandler(handler)
 
-    folder = AIRBYTE_LOGGING_ROOT / connector_name
+    root = AIRBYTE_LOGGING_ROOT.resolve()
+    folder = _resolve_connector_log_dir(AIRBYTE_LOGGING_ROOT, connector_name)
     folder.mkdir(parents=True, exist_ok=True)
 
     # Create a file handler
     global_logger = get_global_file_logger()
-    logfile_path = folder / f"{connector_name}-log-{str(ulid.ULID())[2:11]}.log"
+    logfile_path = (folder / f"{connector_name}-log-{str(ulid.ULID())[2:11]}.log").resolve()
+    if not logfile_path.is_relative_to(root):
+        raise exc.AirbyteLibInputError(
+            message=(
+                f"Connector log file path for {connector_name!r} escapes "
+                f"the logging root '{root}'."
+            ),
+            input_value=connector_name,
+        )
     logfile_msg = f"Writing `{connector_name}` logs to file: {logfile_path!s}"
     print(logfile_msg, file=sys.stderr)
     if global_logger:
