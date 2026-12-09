@@ -214,10 +214,21 @@ def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
         all_cache_type_fixtures.pop("Postgres")
 
     if "new_generic_cache" in metafunc.fixturenames:
+        requires_creds = metafunc.definition.get_closest_marker("requires_creds")
         metafunc.parametrize(
             "new_generic_cache",
-            all_cache_type_fixtures.values(),
-            ids=all_cache_type_fixtures.keys(),
+            [
+                pytest.param(
+                    fixture,
+                    id=cache_type,
+                    marks=(
+                        pytest.mark.requires_ungranted_wif_secrets
+                        if requires_creds and cache_type in {"BigQuery", "Snowflake"}
+                        else ()
+                    ),
+                )
+                for cache_type, fixture in all_cache_type_fixtures.items()
+            ],
             indirect=True,
             scope="function",
         )

@@ -46,6 +46,7 @@ def test_get_gsm_secret(ci_secret_manager: GoogleGSMSecretManager) -> dict:
     ).parse_json()
 
 
+@pytest.mark.requires_ungranted_wif_secrets
 def test_get_gsm_secrets_with_filter(ci_secret_manager: GoogleGSMSecretManager) -> None:
     """Test fetching connector secrets."""
     secrets = ci_secret_manager.fetch_secrets(
@@ -57,6 +58,7 @@ def test_get_gsm_secrets_with_filter(ci_secret_manager: GoogleGSMSecretManager) 
     assert secrets_list[0].get_value().is_json()
 
 
+@pytest.mark.requires_ungranted_wif_secrets
 def test_get_gsm_secrets_by_label(ci_secret_manager: GoogleGSMSecretManager) -> None:
     """Test fetching connector secrets."""
     secrets = ci_secret_manager.fetch_secrets_by_label(
@@ -69,6 +71,7 @@ def test_get_gsm_secrets_by_label(ci_secret_manager: GoogleGSMSecretManager) -> 
     assert secrets_list[0].get_value().is_json()
 
 
+@pytest.mark.requires_ungranted_wif_secrets
 def test_get_connector_secrets(ci_secret_manager: GoogleGSMSecretManager) -> None:
     """Test fetching connector secrets."""
     secrets = ci_secret_manager.fetch_connector_secrets("source-salesforce")
@@ -78,6 +81,7 @@ def test_get_connector_secrets(ci_secret_manager: GoogleGSMSecretManager) -> Non
     assert secrets_list[0].get_value().is_json()
 
 
+@pytest.mark.requires_ungranted_wif_secrets
 def test_first_connector_secret(ci_secret_manager: GoogleGSMSecretManager) -> None:
     """Test fetching connector secrets."""
     secret = ci_secret_manager.fetch_connector_secret("source-salesforce")

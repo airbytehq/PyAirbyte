@@ -4,7 +4,7 @@
 # 1. pytest-no-creds: Run all tests that don't require credentials, with credentials blanked, so
 #    missing `requires_creds` markers are caught. Also runs on forks.
 # 2. pytest-unit: Run unit and docs tests across multiple Python versions and operating systems, failing fast.
-# 3. pytest-integration: Run integration tests on a single Python version across four shards.
+# 3. pytest-integration: Run integration tests on a single Python version across three shards.
 # 4. pytest-coverage-combined: Combine coverage from pytest-unit (3.10/Ubuntu) and the integration shards into one report.
 #
 name: Run Tests
@@ -127,9 +127,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - shard: cache-types-cloud
-            pytest-args: tests/integration_tests/test_all_cache_types.py
-            pytest-k: BigQuery or Snowflake
+          # Once WIF grants the missing prefixes, restore cache-types-cloud for test_all_cache_types.py
+          # with pytest-k: BigQuery or Snowflake and remove the marker exclusion in the reusable workflow.
           - shard: cache-types-local
             pytest-args: tests/integration_tests/test_all_cache_types.py
             pytest-k: not BigQuery and not Snowflake
