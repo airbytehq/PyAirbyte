@@ -19,3 +19,6 @@ jobs:
 
       - name: Check for TK-TODO markers  # IGNORE:TK
         uses: airbytehq/tk-todo-check-action@v1.0.0 # IGNORE:TK
+        with:
+          # Machine-generated; names this workflow and action, and can't carry IGNORE:TK comments.
+          exclude-patterns: actions.lock
