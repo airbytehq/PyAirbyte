@@ -24,19 +24,19 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Install uv
-        uses: astral-sh/setup-uv@v7
+        uses: astral-sh/setup-uv@v7.6.0
         with:
           version: "latest"
           python-version: "3.11"
 
       - name: Checkout Repo
-        uses: actions/checkout@v6
+        uses: actions/checkout@v6.1.0
         with:
           # Shallow clone is sufficient since we bypass dynamic versioning
           fetch-depth: 1
 
       - name: Create draft release (not ready)
-        uses: aaronsteers/semantic-pr-release-drafter@8ebe479080d2ecb71377d5d6622ff97ca55b4655 # v2.6.0
+        uses: aaronsteers/semantic-pr-release-drafter@v2.6.0
         id: not-ready-draft
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -68,7 +68,7 @@ jobs:
 
       - name: Attach assets and finalize draft
         if: steps.not-ready-draft.outputs.skipped != 'true'
-        uses: aaronsteers/semantic-pr-release-drafter@8ebe479080d2ecb71377d5d6622ff97ca55b4655 # v2.6.0
+        uses: aaronsteers/semantic-pr-release-drafter@v2.6.0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
