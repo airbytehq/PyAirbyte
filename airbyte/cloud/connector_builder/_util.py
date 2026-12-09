@@ -103,12 +103,30 @@ def apply_manifest_text_edit(
     return current_text.replace(old_text, new_text)
 
 
+class _InlineManifestLoader(yaml.SafeLoader):
+    """Reject YAML aliases before composing inline manifests."""
+
+    def get_event(self) -> yaml.Event | None:
+        """Reject alias events before the composer resolves them."""
+        event = super().get_event()
+        if isinstance(event, yaml.AliasEvent):
+            raise exc.AirbyteLibInputError(
+                message="Inline connector manifests cannot contain YAML aliases.",
+                guidance="Replace YAML aliases with explicit values and retry.",
+            )
+        return event
+
+
 def parse_manifest_yaml(manifest_yaml: dict[str, Any] | Path | str) -> dict[str, Any]:
-    """Return a manifest dict from a dict, a YAML file path, or YAML text."""
+    """Return a manifest dict from a dict, a YAML file path, or alias-free inline YAML text."""
     if isinstance(manifest_yaml, Path):
-        manifest_yaml = manifest_yaml.read_text()
-    if isinstance(manifest_yaml, str):
-        manifest_yaml = yaml.safe_load(manifest_yaml)
+        manifest_yaml = yaml.safe_load(manifest_yaml.read_text())
+    elif isinstance(manifest_yaml, str):
+        loader = _InlineManifestLoader(manifest_yaml)
+        try:
+            manifest_yaml = loader.get_single_data()
+        finally:
+            loader.dispose()
     if not isinstance(manifest_yaml, dict):
         raise exc.AirbyteLibInputError(message="The manifest must be a YAML mapping.")
     return manifest_yaml

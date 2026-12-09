@@ -26,6 +26,7 @@ from airbyte.cloud.connector_builder._util import (
     TEST_READ_MAX_SLICES,
 )
 from airbyte.exceptions import (
+    AirbyteDestructiveToolsDisabledError,
     AirbyteLibInputError,
 )
 from airbyte.mcp._arg_resolvers import (
@@ -37,6 +38,7 @@ from airbyte.mcp._error_handling import redact_agent_text
 from airbyte.mcp._guards import is_trusted_execution_enabled
 from airbyte.mcp._tool_utils import (
     AIRBYTE_CLOUD_WORKSPACE_ID_IS_SET,
+    destructive_tools_allowed,
     mcp_tool,
     register_guid_created_in_session,
 )
@@ -942,6 +944,13 @@ def run_connector_builder_readiness_checks(
     `warnings` flags reads that may be incomplete (round record counts, a full last page);
     check them, but they don't fail the read.
     """
+    if run_full_sync and destructive_tools_allowed(ctx) is False:
+        raise AirbyteDestructiveToolsDisabledError(
+            message=(
+                "Destructive tools are disabled by the MCP server policy. "
+                "Omit `run_full_sync` to run diagnostics without a full sync."
+            ),
+        )
     workspace: CloudWorkspace = _get_cloud_workspace(ctx, workspace_id)
     project = workspace.get_connector_builder_project(
         builder_project_id,

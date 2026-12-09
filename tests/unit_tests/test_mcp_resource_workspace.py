@@ -191,6 +191,7 @@ def test_resource_workspace_resolution_supports_connector_and_connection_tools(
     monkeypatch.setattr(
         cloud_mcp, "_describe_cloud_connector", MagicMock(return_value=details)
     )
+    monkeypatch.setattr(cloud_mcp, "external_access_allowed", lambda _ctx: True)
 
     connector_result = cloud_mcp.describe_connector(
         ctx,
