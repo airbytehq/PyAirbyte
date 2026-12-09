@@ -38,7 +38,7 @@ jobs:
 
     # Custom steps to fetch the PR and checkout the code:
     - name: Authenticate as GitHub App
-      uses: actions/create-github-app-token@v2
+      uses: actions/create-github-app-token@v2.2.2
       id: get-app-token
       with:
         owner: "airbytehq"
@@ -46,14 +46,14 @@ jobs:
         app-id: ${{ secrets.OCTAVIA_BOT_APP_ID }}
         private-key: ${{ secrets.OCTAVIA_BOT_PRIVATE_KEY }}
     - name: Checkout Airbyte
-      uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6
+      uses: actions/checkout@v6.0.1
       with:
         # Important that this is set so that CI checks are triggered again
         # Without this we would be forever waiting on required checks to pass
         token: ${{ steps.get-app-token.outputs.token }}
 
     - name: Checkout PR (${{ github.event.inputs.pr }})
-      uses: dawidd6/action-checkout-pr@v1
+      uses: dawidd6/action-checkout-pr@v1.2.0
       with:
         pr: ${{ github.event.inputs.pr }}
 
@@ -70,11 +70,11 @@ jobs:
 
     - name: Resolve workflow variables
       id: vars
-      uses: aaronsteers/resolve-ci-vars-action@v0
+      uses: aaronsteers/resolve-ci-vars-action@v0.1.6
 
     - name: Append comment with job run link
       id: first-comment-action
-      uses: peter-evans/create-or-update-comment@v5
+      uses: peter-evans/create-or-update-comment@v5.0.0
       with:
         comment-id: ${{ github.event.inputs.comment-id }}
         issue-number: ${{ github.event.inputs.pr }}
@@ -85,7 +85,7 @@ jobs:
           [1]: ${{ steps.vars.outputs.run-url }}
 
     - name: Install uv
-      uses: astral-sh/setup-uv@f06b870e0a91d23284a3013acc55e6f88ab4b904 # v7
+      uses: astral-sh/setup-uv@v7.2.0
       with:
         version: "latest"
         python-version: ${{ matrix.python-version }}
@@ -115,12 +115,15 @@ jobs:
 
     - name: Push changes to '(${{ steps.vars.outputs.pr-source-repo-name-full }})'
       if: steps.git-diff.outputs.changes == 'true'
+      env:
+        STEP_VARS_PR_SOURCE_REPO_NAME_FULL: ${{ steps.vars.outputs.pr-source-repo-name-full }}
+        STEP_VARS_PR_SOURCE_GIT_BRANCH: ${{ steps.vars.outputs.pr-source-git-branch }}
       run: |
-        git remote add contributor https://github.com/${{ steps.vars.outputs.pr-source-repo-name-full }}.git
-        git push contributor HEAD:${{ steps.vars.outputs.pr-source-git-branch }}
+        git remote add contributor "https://github.com/${STEP_VARS_PR_SOURCE_REPO_NAME_FULL}.git"
+        git push contributor "HEAD:${STEP_VARS_PR_SOURCE_GIT_BRANCH}"
 
     - name: Append success comment
-      uses: peter-evans/create-or-update-comment@v5
+      uses: peter-evans/create-or-update-comment@v5.0.0
       if: steps.git-diff.outputs.changes == 'true'
       with:
         comment-id: ${{ steps.first-comment-action.outputs.comment-id }}
@@ -129,7 +132,7 @@ jobs:
           > `uv lock` applied successfully.
 
     - name: Append success comment (no-op)
-      uses: peter-evans/create-or-update-comment@v5
+      uses: peter-evans/create-or-update-comment@v5.0.0
       if: steps.git-diff.outputs.changes != 'true'
       with:
         comment-id: ${{ steps.first-comment-action.outputs.comment-id }}
@@ -138,7 +141,7 @@ jobs:
           > Job completed successfully (no changes).
 
     - name: Append failure comment
-      uses: peter-evans/create-or-update-comment@v5
+      uses: peter-evans/create-or-update-comment@v5.0.0
       if: failure()
       with:
         comment-id: ${{ steps.first-comment-action.outputs.comment-id }}
