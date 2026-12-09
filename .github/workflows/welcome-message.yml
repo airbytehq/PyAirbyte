@@ -26,13 +26,13 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        uses: actions/checkout@v6.0.1
         with:
           persist-credentials: false
 
       - name: Render template
         id: template
-        uses: chuhlomin/render-template@807354a04d9300c9c2ac177c0aa41556c92b3f75 # v1.10
+        uses: chuhlomin/render-template@v1.10
         with:
           # Use a different template for internal vs forks (community)
           template: ${{ github.event.pull_request.head.repo.fork && '.github/pr-welcome-community.md' || '.github/pr-welcome-internal.md' }}
@@ -41,7 +41,7 @@ jobs:
             head_sha: ${{ toJSON(github.event.pull_request.head.sha) }}
 
       - name: Create comment
-        uses: peter-evans/create-or-update-comment@e8674b075228eee787fea43ef493e45ece1004c9 # v5.0.0
+        uses: peter-evans/create-or-update-comment@v5.0.0
         with:
           issue-number: ${{ github.event.pull_request.number }}
           body: ${{ steps.template.outputs.result }}
