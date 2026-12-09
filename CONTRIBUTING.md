@@ -76,6 +76,15 @@ Non-Cloud MCP trace messages are the first line of the exception class's docstri
 (trace-only, exported to Datadog as `error.message`), so keep those first lines fixed text
 with no IDs, values or URLs.
 
+## GitHub Actions
+
+Reference GitHub Actions by exact release tag. The
+`.github/workflows/actions.lock` file pins those tags to commit SHAs.
+Run `gh actions-lock` (or `gh actions-lock --no-narrow` to keep an existing ref)
+to update the lockfile, then commit the workflow and lockfile changes together.
+See GitHub's
+[workflow dependency lockfiles documentation](https://docs.github.com/en/actions/concepts/security/workflow-dependency-lockfiles).
+
 ## 🚀 Releasing
 
 This project uses [`semantic-pr-release-drafter`](https://github.com/airbytehq/semantic-pr-release-drafter) for automated release management. To release, simply click "`Edit`" on the latest release draft from the [releases page](https://github.com/airbytehq/PyAirbyte/releases), and then click "`Publish release`". This publish operation will trigger all necessary downstream publish operations.
