@@ -318,7 +318,7 @@ def _normalize_bearer_token(value: str) -> str | None:
     return stripped or None
 
 
-def _resolve_transport_bearer_token() -> str:
+def _resolve_transport_bearer_token() -> str | None:
     """Resolve the bearer token to forward to the downstream Airbyte Cloud API.
 
     Prefers the token the transport auth provider *verified* for the request,
@@ -329,15 +329,15 @@ def _resolve_transport_bearer_token() -> str:
     Airbyte never issued it.
 
     Outside hosted mode, falls back to the raw `Authorization` header when
-    there is no verified token. Returns an empty string when no eligible token
-    is present.
+    there is no verified token. Returns `None` when no eligible token is present.
     """
     access_token = get_access_token()
     if access_token and access_token.token:
         return access_token.token
 
     if is_hosted_mcp_mode():
-        return ""
+        # Hosted mode never trusts the raw Authorization header.
+        return None
 
     headers = get_http_headers(include={MCP_BEARER_TOKEN_HEADER.lower()})
     header_lower = MCP_BEARER_TOKEN_HEADER.lower()
@@ -346,14 +346,14 @@ def _resolve_transport_bearer_token() -> str:
             normalized = _normalize_bearer_token(value)
             if normalized:
                 return normalized
-    return ""
+    return None
 
 
 BEARER_TOKEN_CONFIG_ARG = MCPServerConfigArg(
     name=MCP_CONFIG_BEARER_TOKEN,
     env_var=CLOUD_BEARER_TOKEN_ENV_VAR,
     normalize_fn=_normalize_bearer_token,
-    default=_resolve_transport_bearer_token,
+    default=lambda: _resolve_transport_bearer_token() or "",
     required=False,
     sensitive=True,
 )

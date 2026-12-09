@@ -76,15 +76,15 @@ class _FakeAccessToken:
         pytest.param(
             None,
             {},
-            "",
-            id="no_verified_token_and_no_header_returns_empty",
+            None,
+            id="no_verified_token_and_no_header_returns_none",
         ),
     ],
 )
 def test_resolve_transport_bearer_token(
     verified_token: str | None,
     headers: dict[str, str],
-    expected: str,
+    expected: str | None,
 ) -> None:
     """The downstream bearer prefers the verified token over the raw header.
 
@@ -119,7 +119,7 @@ def test_resolve_transport_bearer_token_never_reads_hosted_header(
         patch("airbyte.mcp._tool_utils.get_access_token", return_value=access_token),
         patch("airbyte.mcp._tool_utils.get_http_headers") as get_http_headers,
     ):
-        assert _resolve_transport_bearer_token() == ""
+        assert _resolve_transport_bearer_token() is None
 
     get_http_headers.assert_not_called()
 
