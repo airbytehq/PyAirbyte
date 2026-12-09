@@ -136,6 +136,7 @@ def test_create_and_delete_source(
     )
 
 
+@pytest.mark.requires_ungranted_wif_secrets
 def test_create_and_delete_destination(
     workspace_id: str,
     airbyte_cloud_api_root: str,
@@ -174,6 +175,7 @@ def test_create_and_delete_destination(
     )
 
 
+@pytest.mark.requires_ungranted_wif_secrets
 def test_create_and_delete_connection(
     workspace_id: str,
     airbyte_cloud_api_root: str,

@@ -843,6 +843,7 @@ def test_sync_to_postgres(
 
 @pytest.mark.slow
 @pytest.mark.requires_creds
+@pytest.mark.requires_ungranted_wif_secrets
 def test_sync_to_snowflake(
     new_snowflake_cache: SnowflakeCache,
     expected_test_stream_data: dict[str, list[dict[str, str | int]]],
