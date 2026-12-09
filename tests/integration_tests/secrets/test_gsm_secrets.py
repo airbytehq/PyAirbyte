@@ -3,8 +3,41 @@
 
 from __future__ import annotations
 
-from airbyte.secrets.base import SecretHandle
+from typing import TYPE_CHECKING
+
+import pytest
+
+from airbyte.secrets.base import SecretHandle, SecretString
 from airbyte.secrets.google_gsm import GoogleGSMSecretManager
+from tests.integration_tests import conftest
+
+
+if TYPE_CHECKING:
+    from pytest_mock import MockerFixture
+
+
+@pytest.mark.parametrize("adc_path", [None, "/path/to/wif-credentials.json"])
+def test_get_ci_secret_manager_credential_precedence(
+    adc_path: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: MockerFixture,
+) -> None:
+    monkeypatch.delenv("GOOGLE_APPLICATION_CREDENTIALS", raising=False)
+    monkeypatch.setenv("GCP_PROJECT_ID", "test-project")
+    if adc_path:
+        monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", adc_path)
+
+    key = SecretString('{"type": "service_account"}')
+    lookup_secret = mocker.patch.object(conftest, "try_get_secret", return_value=key)
+    manager = mocker.patch.object(conftest, "GoogleGSMSecretManager")
+
+    assert conftest._get_ci_secret_manager() is manager.return_value
+    if adc_path:
+        lookup_secret.assert_not_called()
+        manager.assert_called_once_with(project="test-project", credentials_json=None)
+    else:
+        lookup_secret.assert_called_once_with("GCP_GSM_CREDENTIALS")
+        manager.assert_called_once_with(project="test-project", credentials_json=key)
 
 
 def test_get_gsm_secret(ci_secret_manager: GoogleGSMSecretManager) -> dict:

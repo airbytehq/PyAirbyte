@@ -27,9 +27,13 @@ AIRBYTE_INTERNAL_GCP_PROJECT = "dataline-integration-testing"
 
 
 def _get_ci_secret_manager() -> GoogleGSMSecretManager:
+    credentials_json = None
+    if not os.environ.get("GOOGLE_APPLICATION_CREDENTIALS"):
+        credentials_json = try_get_secret("GCP_GSM_CREDENTIALS")
+
     return GoogleGSMSecretManager(
         project=os.environ.get("GCP_PROJECT_ID") or AIRBYTE_INTERNAL_GCP_PROJECT,
-        credentials_json=try_get_secret("GCP_GSM_CREDENTIALS"),
+        credentials_json=credentials_json,
     )
 
 
