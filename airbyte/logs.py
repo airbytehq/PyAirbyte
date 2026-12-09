@@ -276,7 +276,7 @@ def get_global_stats_logger() -> structlog.BoundLogger:
     return structlog.get_logger("airbyte.stats")
 
 
-_CONNECTOR_LOG_NAME_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_CONNECTOR_LOG_NAME_RE: Final[re.Pattern[str]] = re.compile(r"^\w[\w .-]*$")
 
 
 def _validate_connector_log_name(connector_name: str) -> None:
@@ -285,7 +285,7 @@ def _validate_connector_log_name(connector_name: str) -> None:
         raise exc.AirbyteLibInputError(
             message=(
                 f"Invalid connector name for logging: {connector_name!r}. "
-                "Connector names must match `^[A-Za-z0-9][A-Za-z0-9._-]*$`."
+                "Connector names must match `^\\w[\\w .-]*$`."
             ),
             input_value=connector_name,
         )

@@ -67,6 +67,8 @@ def test_new_passthrough_file_logger_rejects_symlink_escape(
     [
         pytest.param("source-faker", id="canonical"),
         pytest.param("My_Custom.Source-1", id="local-custom"),
+        pytest.param("my local source", id="spaces"),
+        pytest.param("données_source", id="unicode"),
     ],
 )
 def test_new_passthrough_file_logger_creates_log_within_root(
