@@ -128,6 +128,12 @@ markers = [
     "slow: marks tests as slow (deselect with '-m \"not slow\"')",
     "super_slow: these super slow tests will not run in CI; they will only ever run on-demand",
     "requires_creds: marks a test as requiring credentials (skip when secrets unavailable)",
+    """requires_ungranted_wif_secrets: requires project-wide GSM listing or a prefix not granted \
+    to pytest WIF: AIRBYTE_LIB_SNOWFLAKE_CREDS, SECRET_DESTINATION-BIGQUERY_CREDENTIALS__CREDS, \
+    SECRET_DESTINATION_DUCKDB__MOTHERDUCK__CREDS, SECRET_SOURCE-BIGQUERY, or \
+    SECRET_SOURCE-SALESFORCE. See AJ's review: \
+    https://github.com/airbytehq/security-as-code/pull/243#discussion_r4864357565 and \
+    https://github.com/airbytehq/security-as-code/pull/243#discussion_r4864433692""",
     "linting: marks a test as a linting test",
     "flaky: marks a test as flaky",
 ]

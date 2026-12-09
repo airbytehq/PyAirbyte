@@ -79,8 +79,8 @@ class GoogleGSMSecretManager(CustomSecretManager):
     that are specific to this implementation: `fetch_secrets()`,
     `fetch_secrets_by_label()` and `fetch_connector_secrets()`.
 
-    This secret manager is not enabled by default. To use it, you must provide the project ID and
-    the credentials for a service account with the necessary permissions to access the secrets.
+    This secret manager is not enabled by default. Provide a project ID and authenticate with
+    Application Default Credentials or a service account key that can access the secrets.
 
     The `fetch_connector_secret()` method assumes a label name of `connector`
     matches the name of the connector (`source-github`, `destination-snowflake`, etc.)
@@ -105,9 +105,13 @@ class GoogleGSMSecretManager(CustomSecretManager):
     ) -> None:
         """Instantiate a new Google GSM secret manager instance.
 
-        You can provide either the path to the credentials file or the JSON contents of the
-        credentials file. If both are provided, an `AirbyteLibInputError` will be raised.
+        To use a service account key, provide either `credentials_path` or `credentials_json`,
+        but not both. Without either argument, use Application Default Credentials, or use the
+        legacy `GCP_GSM_CREDENTIALS` key if `GOOGLE_APPLICATION_CREDENTIALS` is unset.
         """
+        if isinstance(credentials_json, SecretString) and credentials_json.is_empty():
+            credentials_json = None
+
         if credentials_path and credentials_json:
             raise exc.AirbyteLibInputError(
                 guidance=("You can provide `credentials_path` or `credentials_json` but not both."),
@@ -115,31 +119,17 @@ class GoogleGSMSecretManager(CustomSecretManager):
 
         self.project = project
 
-        if credentials_json is not None and not isinstance(credentials_json, SecretString):
-            credentials_json = SecretString(credentials_json)
-
-        if not credentials_json and not credentials_path:
-            if "GOOGLE_APPLICATION_CREDENTIALS" in os.environ:
-                credentials_path = os.environ["GOOGLE_APPLICATION_CREDENTIALS"]
-
-            elif "GCP_GSM_CREDENTIALS" in os.environ:
-                credentials_json = SecretString(os.environ["GCP_GSM_CREDENTIALS"])
-
         if credentials_path:
             credentials_json = SecretString(Path(credentials_path).read_text(encoding="utf-8"))
+        elif not credentials_json and not os.environ.get("GOOGLE_APPLICATION_CREDENTIALS"):
+            credentials_json = os.environ.get("GCP_GSM_CREDENTIALS") or None
 
-        if not credentials_json:
-            raise exc.AirbyteLibInputError(
-                guidance=(
-                    "No Google Cloud credentials found. You can provide the path to the "
-                    "credentials file using the `credentials_path` argument, or provide the JSON "
-                    "contents of the credentials file using the `credentials_json` argument."
-                ),
+        if credentials_json:
+            self.secret_client = secretmanager.SecretManagerServiceClient.from_service_account_info(
+                json.loads(credentials_json)
             )
-
-        self.secret_client = secretmanager.SecretManagerServiceClient.from_service_account_info(
-            json.loads(credentials_json)
-        )
+        else:
+            self.secret_client = secretmanager.SecretManagerServiceClient()
 
         if auto_register:
             self.auto_register = auto_register
