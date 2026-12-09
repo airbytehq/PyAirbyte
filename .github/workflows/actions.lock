@@ -10,7 +10,7 @@ workflows:
         - 'bcgov/action-pr-description-add@v2.0.0'
     '.github/workflows/autofix.yml':
         - 'actions/checkout@v6.0.1'
-        - 'ad-m/github-push-action@v1.0.0'
+        - 'ad-m/github-push-action@v1.3.0'
         - 'astral-sh/setup-uv@v7.2.0'
     '.github/workflows/codeql-vulnerability-checks.yml':
         - 'actions/checkout@v7.0.1'
@@ -209,9 +209,9 @@ dependencies:
         repo_id: 496012378
         uses:
             - 'actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02'
-    'ad-m/github-push-action@v1.0.0':
-        ref: 'v1.0.0'
-        commit: 'sha1-77c5b412c50b723d2a4fbc6d71fb5723bcd439aa'
+    'ad-m/github-push-action@v1.3.0':
+        ref: 'v1.3.0'
+        commit: 'sha1-881a6320fdb16eb5318c5054f31c218aec2b324c'
         owner_id: 3618479
         repo_id: 204144139
     'airbytehq/poe-command-processor@1f86febb59b1e3fe79c49fb3d13b4784fad2354e':
