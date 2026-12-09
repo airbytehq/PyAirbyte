@@ -4,7 +4,7 @@
 # 1. pytest-no-creds: Run all tests that don't require credentials, with credentials blanked, so
 #    missing `requires_creds` markers are caught. Also runs on forks.
 # 2. pytest-unit: Run unit and docs tests across multiple Python versions and operating systems, failing fast.
-# 3. pytest-integration: Run integration tests on a single Python version across four shards.
+# 3. pytest-integration: Run integration tests on a single Python version across three shards.
 # 4. pytest-coverage-combined: Combine coverage from pytest-unit (3.10/Ubuntu) and the integration shards into one report.
 #
 name: Run Tests
@@ -92,11 +92,7 @@ jobs:
 
   pytest-unit:
     name: Pytest (Unit, Python ${{ matrix.python-version }}, ${{ matrix.os }})
-    # Don't run on forks. Run on pushes to main, and on PRs that are not from forks.
-    if: >
-      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
-      github.event_name == 'workflow_dispatch' ||
-      (github.event.pull_request.head.repo.fork == false)
+    if: github.event.pull_request.head.repo.fork != true
     strategy:
       matrix:
         python-version: [
@@ -110,109 +106,29 @@ jobs:
         ]
       fail-fast: false
 
-    runs-on: "${{ matrix.os == 'Ubuntu' && 'ubuntu-24.04' || format('{0}-latest', matrix.os) }}"
     permissions:
       checks: write
       contents: read
       code-quality: write
+      id-token: write
       pull-requests: read
-    env:
-      # Enforce UTF-8 encoding so Windows runners don't fail inside the connector code.
-      # TODO: See if we can fully enforce this within PyAirbyte itself.
-      PYTHONIOENCODING: utf-8
-    steps:
-    # Common steps:
-    - name: Checkout code
-      uses: actions/checkout@v6.0.1
-      with:
-        ref: ${{ github.event.pull_request.head.sha || github.sha }}
-    - name: Install uv
-      uses: astral-sh/setup-uv@v7.2.0
-      with:
-        version: "latest"
-        python-version: ${{ matrix.python-version }}
-    - name: Install dev dependencies
-      # We only need helper libraries
-      run: uv sync --group dev
-
-    # Job-specific step(s):
-    - name: Run Pytest [unit tests]
-      timeout-minutes: 60
-      env:
-        GCP_GSM_CREDENTIALS: ${{ secrets.GCP_GSM_CREDENTIALS }}
-      run: >
-        uv run coverage run -m pytest
-        --verbose --exitfirst
-        tests/unit_tests/
-        tests/docs_tests/
-        -m "not linting and not super_slow and not flaky"
-
-    - name: Print Coverage Report
-      if: always()
-      run: uv run coverage report
-
-    - name: Create Coverage Artifacts
-      if: always()
-      run: |
-        uv run coverage html -d htmlcov
-        uv run coverage xml --include="airbyte/*" -o htmlcov/coverage.xml
-
-    - name: Upload coverage to GitHub Artifacts
-      if: always()
-      uses: actions/upload-artifact@v6.0.0
-      with:
-        name: py${{ matrix.python-version }}-${{ matrix.os }}-unit-test-coverage
-        path: htmlcov/
-
-    - name: Upload coverage data for combined report
-      if: always() && matrix.python-version == '3.10' && matrix.os == 'Ubuntu'
-      uses: actions/upload-artifact@v6.0.0
-      with:
-        name: coverage-data-unit
-        path: .coverage
-        include-hidden-files: true
-        if-no-files-found: error
-
-    - name: Upload coverage to GitHub Code Quality
-      if: always() && matrix.python-version == '3.10' && matrix.os == 'Ubuntu'
-      uses: actions/upload-code-coverage@v1.2.0
-      with:
-        file: htmlcov/coverage.xml
-        language: Python
-        label: code-coverage/pytest-unit
-        fail-on-error: false
-
-    - name: Upload logs to GitHub Artifacts
-      if: failure()
-      uses: actions/upload-artifact@v6.0.0
-      with:
-        name: py${{ matrix.python-version }}-${{ matrix.os }}-unit-test-logs
-        path: /tmp/airbyte/logs/
-
-    - name: Publish Test Results
-      uses: EnricoMi/publish-unit-test-result-action@v2.24.0
-      if: always() && !cancelled() && matrix.python-version == '3.10' && matrix.os == 'Ubuntu'
-      continue-on-error: true
-      with:
-        check_name: "PyTest Results (Unit)"
-        large_files: true
-        files: |
-          build/test-results/**/*.xml
+    uses: airbytehq/PyAirbyte/.github/workflows/python_pytest_secrets.yml@main
+    with:
+      runner: ${{ matrix.os == 'Ubuntu' && 'ubuntu-24.04' || format('{0}-latest', matrix.os) }}
+      python-version: ${{ matrix.python-version }}
+      artifact-prefix: py${{ matrix.python-version }}-${{ matrix.os }}-unit
+      pytest-args: --exitfirst tests/unit_tests/ tests/docs_tests/
+      combined-unit-coverage: ${{ matrix.python-version == '3.10' && matrix.os == 'Ubuntu' }}
 
   pytest-integration:
     name: Pytest (Integration, ${{ matrix.shard }})
-    # Don't run on forks. Run on pushes to main, and on PRs that are not from forks.
-    if: >
-      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
-      github.event_name == 'workflow_dispatch' ||
-      (github.event.pull_request.head.repo.fork == false)
+    if: github.event.pull_request.head.repo.fork != true
     strategy:
       fail-fast: false
       matrix:
         include:
-          - shard: cache-types-cloud
-            pytest-args: tests/integration_tests/test_all_cache_types.py
-            pytest-k: BigQuery or Snowflake
+          # Once WIF grants the missing prefixes, restore cache-types-cloud for test_all_cache_types.py
+          # with pytest-k: BigQuery or Snowflake and remove the marker exclusion in the reusable workflow.
           - shard: cache-types-local
             pytest-args: tests/integration_tests/test_all_cache_types.py
             pytest-k: not BigQuery and not Snowflake
@@ -220,87 +136,20 @@ jobs:
             pytest-args: tests/integration_tests/cloud/
           - shard: other
             pytest-args: tests/integration_tests/ --ignore=tests/integration_tests/test_all_cache_types.py --ignore=tests/integration_tests/cloud/
-    runs-on: ubuntu-24.04
     permissions:
       checks: write
       contents: read
+      code-quality: write
+      id-token: write
       pull-requests: read
-    steps:
-    # Common steps:
-    - name: Checkout code
-      uses: actions/checkout@v6.0.1
-      with:
-        ref: ${{ github.event.pull_request.head.sha || github.sha }}
-    - name: Install uv
-      uses: astral-sh/setup-uv@v7.2.0
-      with:
-        version: "latest"
-        python-version: '3.10'
-    - name: Install dev dependencies
-      # We only need helper libraries
-      run: uv sync --group dev
-
-    # Job-specific step(s):
-    - name: Run Pytest [integration tests]
-      timeout-minutes: 60
-      env:
-        GCP_GSM_CREDENTIALS: ${{ secrets.GCP_GSM_CREDENTIALS }}
-        MATRIX_PYTEST_ARGS: ${{ matrix.pytest-args }}
-        MATRIX_PYTEST_K: ${{ matrix.pytest-k }}
-      run: |
-        # Unquoted on purpose: pytest-args is a space-separated list of paths and flags.
-        pytest_args=(${MATRIX_PYTEST_ARGS})
-        if [[ -n "${MATRIX_PYTEST_K}" ]]; then
-          pytest_args+=(-k "${MATRIX_PYTEST_K}")
-        fi
-
-        uv run coverage run -m pytest \
-          --verbose --durations=10 \
-          "${pytest_args[@]}" \
-          -m "not linting and not super_slow and not flaky"
-
-    - name: Print Coverage Report
-      if: always()
-      run: uv run coverage report
-
-    - name: Create Coverage Artifacts
-      if: always()
-      run: |
-        uv run coverage html -d htmlcov
-        uv run coverage xml --include="airbyte/*" -o htmlcov/coverage.xml
-
-    - name: Upload coverage to GitHub Artifacts
-      if: always()
-      uses: actions/upload-artifact@v6.0.0
-      with:
-        name: integration-${{ matrix.shard }}-test-coverage
-        path: htmlcov/
-
-    - name: Upload coverage data for combined report
-      if: always()
-      uses: actions/upload-artifact@v6.0.0
-      with:
-        name: coverage-data-integration-${{ matrix.shard }}
-        path: .coverage
-        include-hidden-files: true
-        if-no-files-found: error
-
-    - name: Upload logs to GitHub Artifacts
-      if: failure()
-      uses: actions/upload-artifact@v6.0.0
-      with:
-        name: integration-${{ matrix.shard }}-test-logs
-        path: /tmp/airbyte/logs/
-
-    - name: Publish Test Results
-      uses: EnricoMi/publish-unit-test-result-action@v2.24.0
-      if: always() && !cancelled()
-      continue-on-error: true
-      with:
-        check_name: "PyTest Results (Integration, ${{ matrix.shard }})"
-        large_files: true
-        files: |
-          build/test-results/**/*.xml
+    uses: airbytehq/PyAirbyte/.github/workflows/python_pytest_secrets.yml@main
+    with:
+      runner: ubuntu-24.04
+      python-version: '3.10'
+      artifact-prefix: integration-${{ matrix.shard }}
+      shard: ${{ matrix.shard }}
+      pytest-args: --durations=10 ${{ matrix.pytest-args }}
+      pytest-k: ${{ matrix.pytest-k }}
 
   pytest-coverage-combined:
     name: Pytest (Combined Coverage)
