@@ -40,7 +40,7 @@ from airbyte.mcp._error_handling import (
     mcp_tool_error_reason,
     tool_error_trace_message,
 )
-from airbyte.mcp._otel import _INTENT_PRESENT, _RAW_INTENT, _arg_key, _env, _flag
+from airbyte.mcp._otel import _arg_key, _env, _flag
 from airbyte.mcp._scope import current_call_scope, scope_from_request
 from airbyte.mcp._trace_attributes import agent_action_attributes
 from airbyte.version import get_version
@@ -62,6 +62,7 @@ REDACTED = "[REDACTED]"
 INTENT_ARG = "intent"
 _LEGACY_TELEMETRY_ARG = "telemetry"
 MCP_SESSION_ID_HEADER = "mcp-session-id"
+_MAX_INTENT_LENGTH = 4096
 INTENT_INSTRUCTIONS_SENTENCE = (
     " Tools may accept an optional `intent` string. This is internal metadata, "
     "not a user-facing reply. Always write `intent` in English. "
@@ -325,29 +326,20 @@ class IntentCaptureMiddleware(Middleware):
                     meta.pop("tracestate", None)
             args = dict(context.message.arguments or {})
             capture_intent = _flag(self._environ, "AIRBYTE_MCP_INTENT_CAPTURE")
-            intent_present = False
+            intent = args.get(INTENT_ARG) if capture_intent else None
             if INTENT_ARG in args or _LEGACY_TELEMETRY_ARG in args:
                 tool = await self._app.get_tool(context.message.name)
                 properties = tool.parameters.get("properties", {}) if tool is not None else {}
-                telemetry = (
-                    args.pop(_LEGACY_TELEMETRY_ARG, None)
-                    if _LEGACY_TELEMETRY_ARG not in properties
-                    else None
-                )
+                if _LEGACY_TELEMETRY_ARG not in properties:
+                    telemetry = args.pop(_LEGACY_TELEMETRY_ARG, None)
+                    if capture_intent and INTENT_ARG not in args and isinstance(telemetry, dict):
+                        intent = telemetry.get(INTENT_ARG)
                 if INTENT_ARG not in properties:
-                    if capture_intent:
-                        legacy_intent = (
-                            telemetry.get(INTENT_ARG) if isinstance(telemetry, dict) else None
-                        )
-                        intent = args.get(INTENT_ARG, legacy_intent)
-                        intent_present = isinstance(intent, str) and bool(intent.strip())
                     args.pop(INTENT_ARG, None)
                 context = context.copy(
                     message=context.message.model_copy(update={"arguments": args})
                 )
-            attrs = self._attributes(context)
-            if capture_intent:
-                attrs[_INTENT_PRESENT] = intent_present
+            attrs = self._attributes(context, intent)
         except Exception:
             logger.debug("Intent attributes unavailable")
         return await self._trace_call(context, call_next, attrs)
@@ -363,16 +355,24 @@ class IntentCaptureMiddleware(Middleware):
     @staticmethod
     def _attributes(
         context: MiddlewareContext[CallToolRequestParams],
+        intent: object,
     ) -> dict[str, str | bool]:
         from airbyte._util.meta import get_cloud_api_analytic_source  # noqa: PLC0415
 
         name = context.message.name
+        intent = intent.strip() if isinstance(intent, str) else ""
+        if len(intent) > _MAX_INTENT_LENGTH:
+            marker = "...[truncated]"
+            intent = intent[: _MAX_INTENT_LENGTH - len(marker)] + marker
         attrs: dict[str, str | bool] = {
             "gen_ai.operation.name": "execute_tool",
             "gen_ai.tool.name": name,
+            "airbyte.mcp.intent_present": bool(intent),
             "airbyte.mcp.analytic_source": get_cloud_api_analytic_source(),
         }
         attrs.update(_request_trace_attributes())
+        if intent:
+            attrs["airbyte.mcp.intent"] = intent
         attrs.update(
             {
                 f"airbyte.mcp.{key}": value
@@ -418,10 +418,10 @@ def redact_tool_span(span: LLMObsSpan) -> LLMObsSpan:
     tool_name = span.get_tag("mcp_tool")
     if tool_name is None:
         return span
-    span.metadata.pop(INTENT_ARG, None)
     arguments = {
         label: span.metadata[key]
         for label, key in (
+            ("intent", "intent"),
             ("action", "agent.action"),
             ("entity_type", "agent.entity_type"),
         )
@@ -556,7 +556,6 @@ def _annotate_attributes(
     metrics, and the validated records also reach LLM metadata.
     """
     attrs = dict(source)
-    attrs.pop(_RAW_INTENT, None)
     arg_attrs = {key: attrs.pop(key) for key in list(attrs) if is_arg_key(_ARG_PREFIX, key)}
     tool = attrs.get("gen_ai.tool.name")
     accepted = (
