@@ -62,9 +62,17 @@ def test_new_passthrough_file_logger_rejects_symlink_escape(
     assert list(outside.iterdir()) == []
 
 
+@pytest.mark.parametrize(
+    "connector_name",
+    [
+        pytest.param("source-faker", id="canonical"),
+        pytest.param("My_Custom.Source-1", id="local-custom"),
+    ],
+)
 def test_new_passthrough_file_logger_creates_log_within_root(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    connector_name: str,
 ) -> None:
     """A valid connector name creates a log file contained inside `AIRBYTE_LOGGING_ROOT`."""
     log_root = tmp_path / "logs"
@@ -72,11 +80,11 @@ def test_new_passthrough_file_logger_creates_log_within_root(
     monkeypatch.setattr(logs, "AIRBYTE_LOGGING_ROOT", log_root)
     monkeypatch.setattr(logs, "get_global_file_logger", lambda: None)
 
-    logger = logs.new_passthrough_file_logger("source-faker")
+    logger = logs.new_passthrough_file_logger(connector_name)
     try:
-        connector_dir = log_root / "source-faker"
+        connector_dir = log_root / connector_name
         assert connector_dir.is_dir()
-        log_files = list(connector_dir.glob("source-faker-log-*.log"))
+        log_files = list(connector_dir.glob(f"{connector_name}-log-*.log"))
         assert len(log_files) == 1
         assert log_files[0].resolve().is_relative_to(log_root.resolve())
     finally:

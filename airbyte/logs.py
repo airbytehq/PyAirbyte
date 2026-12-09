@@ -14,11 +14,13 @@ from __future__ import annotations
 import logging
 import os
 import platform
+import re
 import sys
 import tempfile
 import warnings
 from functools import lru_cache
 from pathlib import Path
+from typing import Final
 
 import structlog
 import ulid
@@ -274,19 +276,16 @@ def get_global_stats_logger() -> structlog.BoundLogger:
     return structlog.get_logger("airbyte.stats")
 
 
+_CONNECTOR_LOG_NAME_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
 def _validate_connector_log_name(connector_name: str) -> None:
     """Validate that `connector_name` is a single safe path segment."""
-    if (
-        not connector_name
-        or connector_name in {".", ".."}
-        or "/" in connector_name
-        or "\\" in connector_name
-        or "\x00" in connector_name
-    ):
+    if not _CONNECTOR_LOG_NAME_RE.fullmatch(connector_name):
         raise exc.AirbyteLibInputError(
             message=(
                 f"Invalid connector name for logging: {connector_name!r}. "
-                "Connector names must be a single path segment without path separators."
+                "Connector names must match `^[A-Za-z0-9][A-Za-z0-9._-]*$`."
             ),
             input_value=connector_name,
         )
@@ -328,21 +327,12 @@ def new_passthrough_file_logger(connector_name: str) -> logging.Logger:
     for handler in logger.handlers:
         logger.removeHandler(handler)
 
-    root = AIRBYTE_LOGGING_ROOT.resolve()
     folder = _resolve_connector_log_dir(AIRBYTE_LOGGING_ROOT, connector_name)
     folder.mkdir(parents=True, exist_ok=True)
 
     # Create a file handler
     global_logger = get_global_file_logger()
-    logfile_path = (folder / f"{connector_name}-log-{str(ulid.ULID())[2:11]}.log").resolve()
-    if not logfile_path.is_relative_to(root):
-        raise exc.AirbyteLibInputError(
-            message=(
-                f"Connector log file path for {connector_name!r} escapes "
-                f"the logging root '{root}'."
-            ),
-            input_value=connector_name,
-        )
+    logfile_path = folder / f"{connector_name}-log-{str(ulid.ULID())[2:11]}.log"
     logfile_msg = f"Writing `{connector_name}` logs to file: {logfile_path!s}"
     print(logfile_msg, file=sys.stderr)
     if global_logger:
