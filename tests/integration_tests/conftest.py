@@ -3,11 +3,15 @@
 
 from __future__ import annotations
 
+import os
 from contextlib import suppress
 from typing import Any, Generator
 
 import airbyte as ab
 import pytest
+from google.auth.exceptions import DefaultCredentialsError
+from sqlalchemy import create_engine, text
+
 from airbyte._util import meta, text_util
 from airbyte._util.temp_files import as_temp_files
 from airbyte.caches.base import CacheBase
@@ -16,30 +20,38 @@ from airbyte.caches.motherduck import MotherDuckCache
 from airbyte.caches.snowflake import SnowflakeCache
 from airbyte.destinations.base import Destination
 from airbyte.secrets import GoogleGSMSecretManager, SecretHandle
-from sqlalchemy import create_engine, text
+from airbyte.secrets.util import try_get_secret
 
 
 AIRBYTE_INTERNAL_GCP_PROJECT = "dataline-integration-testing"
 
 
-@pytest.fixture(scope="session")
-def ci_secret_manager() -> GoogleGSMSecretManager:
-    secret = ab.get_secret("GCP_GSM_CREDENTIALS")
-    if not secret or secret.is_empty():
-        pytest.skip("GCP_GSM_CREDENTIALS secret not found.")
+def _get_ci_secret_manager() -> GoogleGSMSecretManager:
+    credentials_json = None
+    if not os.environ.get("GOOGLE_APPLICATION_CREDENTIALS"):
+        credentials_json = try_get_secret("GCP_GSM_CREDENTIALS")
 
     return GoogleGSMSecretManager(
-        project=AIRBYTE_INTERNAL_GCP_PROJECT,
-        credentials_json=ab.get_secret("GCP_GSM_CREDENTIALS"),
+        project=os.environ.get("GCP_PROJECT_ID") or AIRBYTE_INTERNAL_GCP_PROJECT,
+        credentials_json=credentials_json,
     )
+
+
+@pytest.fixture(scope="session")
+def ci_secret_manager() -> GoogleGSMSecretManager:
+    try:
+        return _get_ci_secret_manager()
+    except DefaultCredentialsError:
+        if os.environ.get("GOOGLE_APPLICATION_CREDENTIALS") or os.environ.get(
+            "GCP_PROJECT_ID"
+        ):
+            raise
+        pytest.skip("No Google Cloud credentials found for Secret Manager.")
 
 
 def get_connector_config(self, connector_name: str, index: int = 0) -> dict | None:
     """Retrieve the connector configuration from GSM."""
-    gsm_secrets_manager = GoogleGSMSecretManager(
-        project=AIRBYTE_INTERNAL_GCP_PROJECT,
-        credentials_json=ab.get_secret("GCP_GSM_CREDENTIALS"),
-    )
+    gsm_secrets_manager = _get_ci_secret_manager()
     first_secret: SecretHandle = next(
         gsm_secrets_manager.fetch_connector_secrets(
             connector_name=connector_name,
@@ -202,10 +214,21 @@ def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
         all_cache_type_fixtures.pop("Postgres")
 
     if "new_generic_cache" in metafunc.fixturenames:
+        requires_creds = metafunc.definition.get_closest_marker("requires_creds")
         metafunc.parametrize(
             "new_generic_cache",
-            all_cache_type_fixtures.values(),
-            ids=all_cache_type_fixtures.keys(),
+            [
+                pytest.param(
+                    fixture,
+                    id=cache_type,
+                    marks=(
+                        pytest.mark.requires_ungranted_wif_secrets
+                        if requires_creds and cache_type in {"BigQuery", "Snowflake"}
+                        else ()
+                    ),
+                )
+                for cache_type, fixture in all_cache_type_fixtures.items()
+            ],
             indirect=True,
             scope="function",
         )

@@ -14,6 +14,7 @@ from airbyte.cloud.connections import CloudConnection
 from airbyte.cloud.connectors import CloudSource
 
 
+@pytest.mark.requires_ungranted_wif_secrets
 def test_deploy_destination(
     cloud_workspace: CloudWorkspace,
     deployable_dummy_destination: ab.Destination,
