@@ -46,7 +46,8 @@ def _claim(token: AccessToken, name: str) -> str | None:
     return value if isinstance(value, str) and value.strip() else None
 
 
-def _principal_key(token: AccessToken | None) -> PrincipalKey | None:
+def verified_principal_key(token: AccessToken | None) -> PrincipalKey | None:
+    """Return the issuer-scoped identity from a transport-verified token."""
     if token is None or (issuer := _claim(token, "iss")) is None:
         return None
     subject = _claim(token, "sub")
@@ -137,7 +138,7 @@ class ToolRateLimitMiddleware(Middleware):
         return await call_next(context)
 
     async def _charge_request(self) -> None:
-        principal = _principal_key(get_access_token())
+        principal = verified_principal_key(get_access_token())
         if principal is not None:
             try:
                 retry_after = await self._store.consume(principal)

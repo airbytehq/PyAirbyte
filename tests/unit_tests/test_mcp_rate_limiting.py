@@ -58,7 +58,7 @@ def _token(claims: dict[str, Any]) -> AccessToken:
 def test_issuer_scoped_principal(
     claims: dict[str, Any], expected: limits.PrincipalKey | None
 ) -> None:
-    assert limits._principal_key(_token(claims)) == expected
+    assert limits.verified_principal_key(_token(claims)) == expected
 
 
 @pytest.mark.parametrize(
