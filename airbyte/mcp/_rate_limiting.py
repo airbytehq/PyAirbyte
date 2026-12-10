@@ -151,7 +151,8 @@ class FirestoreRateLimitStore:
             self._firestore = import_module("google.cloud.firestore")
         except ImportError as exc:
             raise RuntimeError(
-                "The MCP Firestore rate-limit store requires the google-cloud-firestore package."
+                "The MCP Firestore rate-limit store requires the google-cloud-firestore package. "
+                "Install it with `pip install 'airbyte[firestore]'`."
             ) from exc
         self._collection = collection
         self._project = project
