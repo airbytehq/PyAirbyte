@@ -290,6 +290,7 @@ def test_firestore_timeout_does_not_wait_for_rollback(
         store = limits.FirestoreRateLimitStore(
             requests_per_minute=120, burst_capacity=20, collection="limits"
         )
+        await store._get_client()
         with pytest.raises(TimeoutError):
             await store.consume(PRINCIPAL)
         await asyncio.wait_for(rollback_started.wait(), 1)
