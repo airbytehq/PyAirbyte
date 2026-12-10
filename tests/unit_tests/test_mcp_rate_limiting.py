@@ -5,8 +5,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -143,6 +145,169 @@ def test_bounded_lru_and_concurrent_admission() -> None:
         assert len(store._buckets) == 2
 
     asyncio.run(exercise_store())
+
+
+def test_firestore_shares_atomic_buckets_across_instances(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    documents: dict[str, dict[str, float]] = {}
+    writes: list[dict[str, float]] = []
+    now = 100.0
+    lock = asyncio.Lock()
+
+    def document(key: str) -> SimpleNamespace:
+        assert key == limits.principal_digest(PRINCIPAL)
+
+        async def get(*, transaction: Mock) -> SimpleNamespace:
+            assert lock.locked()
+            transaction.set.side_effect = set_document
+            return SimpleNamespace(
+                read_time=datetime.fromtimestamp(now, UTC),
+                to_dict=lambda: documents.get(key),
+            )
+
+        def set_document(ref: SimpleNamespace, data: dict[str, float]) -> None:
+            assert lock.locked()
+            assert ref is reference
+            documents[key] = data
+            writes.append(data)
+
+        reference = SimpleNamespace(get=get)
+        return reference
+
+    def transactional(callback: Any) -> Any:
+        async def invoke(transaction: Mock) -> float | None:
+            async with lock:
+                return await callback(transaction)
+
+        return invoke
+
+    client = Mock()
+    client.collection.return_value.document.side_effect = document
+    firestore = SimpleNamespace(
+        AsyncClient=Mock(return_value=client), async_transactional=transactional
+    )
+    import_module = Mock(return_value=firestore)
+    monkeypatch.setattr(limits, "import_module", import_module)
+
+    async def exercise() -> None:
+        stores = [
+            limits.FirestoreRateLimitStore(
+                requests_per_minute=120,
+                burst_capacity=1,
+                collection="limits",
+                project="test-project",
+                database="test-database",
+            )
+            for _ in range(2)
+        ]
+        nonlocal now
+        results = await asyncio.gather(*(store.consume(PRINCIPAL) for store in stores))
+        assert results.count(None) == results.count(0.5) == 1
+        now += 0.25
+        assert await stores[0].consume(PRINCIPAL) == 0.25
+        now += 0.25
+        assert await stores[1].consume(PRINCIPAL) is None
+
+    asyncio.run(exercise())
+    assert writes == [
+        {"tokens": 0, "updated_at": 100},
+        {"tokens": 0, "updated_at": 100.5},
+    ]
+    assert all("caller" not in key and len(key) == 64 for key in documents)
+    assert client.transaction.call_count == 4
+    assert client.collection.call_args.args == ("limits",)
+    assert firestore.AsyncClient.call_count == 2
+    firestore.AsyncClient.assert_called_with(
+        project="test-project", database="test-database"
+    )
+    import_module.assert_called_with("google.cloud.firestore")
+
+
+def test_shared_store_denial_and_outage_fallback(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    primary = AsyncMock(spec=limits.RateLimitStore)
+    primary.consume.side_effect = [3, OSError("private details"), TimeoutError(), None]
+    memory = limits.InMemoryRateLimitStore(
+        requests_per_minute=60, burst_capacity=1, clock=lambda: 0
+    )
+    store = limits._FallbackRateLimitStore(primary, memory)
+
+    async def exercise() -> None:
+        assert await store.consume(PRINCIPAL) == 3
+        assert await store.consume(PRINCIPAL) is None
+        assert await store.consume(PRINCIPAL) == 1
+        assert await store.consume(PRINCIPAL) is None
+
+    caplog.handler.setLevel(logging.WARNING)
+    limits.logger.addHandler(caplog.handler)
+    try:
+        asyncio.run(exercise())
+    finally:
+        limits.logger.removeHandler(caplog.handler)
+    assert "using in-memory limits" in caplog.text
+    assert "private details" not in caplog.text
+
+
+def test_shared_store_configuration(monkeypatch: pytest.MonkeyPatch) -> None:
+    firestore = Mock()
+    factory = Mock()
+    resolve = Mock(return_value=factory)
+    monkeypatch.setattr(limits, "FirestoreRateLimitStore", firestore)
+    monkeypatch.setattr(limits.pkgutil, "resolve_name", resolve)
+
+    assert limits.build_tool_rate_limiter({}) is not None
+    firestore.assert_not_called()
+    assert (
+        limits.build_tool_rate_limiter({limits.FIRESTORE_DATABASE_ENV: "oauth-db"})
+        is not None
+    )
+    firestore.assert_called_once_with(
+        requests_per_minute=120,
+        burst_capacity=20,
+        collection=limits.DEFAULT_FIRESTORE_COLLECTION,
+        project=None,
+        database="oauth-db",
+    )
+    env = {
+        limits.RATE_LIMIT_FIRESTORE_COLLECTION_ENV: "limits",
+        limits.RATE_LIMIT_FIRESTORE_PROJECT_ENV: "rate-project",
+        limits.RATE_LIMIT_FIRESTORE_DATABASE_ENV: "rate-db",
+        limits.FIRESTORE_PROJECT_ENV: "oauth-project",
+        limits.FIRESTORE_DATABASE_ENV: "oauth-db",
+    }
+    assert limits.build_tool_rate_limiter(env) is not None
+    firestore.assert_called_with(
+        requests_per_minute=120,
+        burst_capacity=20,
+        collection="limits",
+        project="rate-project",
+        database="rate-db",
+    )
+
+    env[limits.RATE_LIMIT_STORE_FACTORY_ENV] = "example.store:build"
+    assert limits.build_tool_rate_limiter(env) is not None
+    resolve.assert_called_once_with("example.store:build")
+    factory.assert_called_once_with(requests_per_minute=120, burst_capacity=20)
+    assert firestore.call_count == 2
+    resolve.side_effect = ImportError
+    with pytest.raises(ValueError, match=limits.RATE_LIMIT_STORE_FACTORY_ENV):
+        limits.build_tool_rate_limiter(env)
+    assert (
+        limits.build_tool_rate_limiter({**env, limits.RATE_LIMIT_ENABLED_ENV: "0"})
+        is None
+    )
+
+
+def test_missing_optional_firestore_dependency(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(limits, "import_module", Mock(side_effect=ImportError))
+    with pytest.raises(
+        RuntimeError, match="requires the google-cloud-firestore package"
+    ):
+        limits.build_tool_rate_limiter({
+            limits.RATE_LIMIT_FIRESTORE_COLLECTION_ENV: "limits"
+        })
 
 
 @pytest.mark.parametrize("authenticated", [False, True])

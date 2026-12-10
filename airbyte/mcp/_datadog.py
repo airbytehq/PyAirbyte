@@ -42,7 +42,7 @@ from airbyte.mcp._error_handling import (
     tool_error_trace_message,
 )
 from airbyte.mcp._otel import _arg_key, _env, _flag
-from airbyte.mcp._rate_limiting import verified_principal_key
+from airbyte.mcp._rate_limiting import principal_digest, verified_principal_key
 from airbyte.mcp._scope import current_call_scope, scope_from_request
 from airbyte.mcp._trace_attributes import agent_action_attributes
 from airbyte.version import get_version
@@ -199,10 +199,7 @@ def _request_user_id_hash() -> str | None:
         principal = verified_principal_key(get_access_token())
     except (RuntimeError, TypeError):
         return None
-    if principal is None:
-        return None
-    encoded = json.dumps(principal, separators=(",", ":")).encode()
-    return hashlib.sha256(encoded).hexdigest()
+    return principal_digest(principal) if principal is not None else None
 
 
 def _exception_attributes(error: BaseException) -> dict[str, str]:

@@ -4,13 +4,17 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 import math
 import os
+import pkgutil
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, Protocol
+from importlib import import_module
+from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
 from fastmcp.server.dependencies import get_access_token
 from fastmcp.server.middleware import Middleware
@@ -33,6 +37,13 @@ logger = logging.getLogger(__name__)
 RATE_LIMIT_ENABLED_ENV = "AIRBYTE_MCP_RATE_LIMIT_ENABLED"
 RATE_LIMIT_REQUESTS_PER_MINUTE_ENV = "AIRBYTE_MCP_RATE_LIMIT_REQUESTS_PER_MINUTE"
 RATE_LIMIT_BURST_CAPACITY_ENV = "AIRBYTE_MCP_RATE_LIMIT_BURST_CAPACITY"
+RATE_LIMIT_STORE_FACTORY_ENV = "AIRBYTE_MCP_RATE_LIMIT_STORE_FACTORY"
+RATE_LIMIT_FIRESTORE_COLLECTION_ENV = "AIRBYTE_MCP_RATE_LIMIT_FIRESTORE_COLLECTION"
+RATE_LIMIT_FIRESTORE_PROJECT_ENV = "AIRBYTE_MCP_RATE_LIMIT_FIRESTORE_PROJECT"
+RATE_LIMIT_FIRESTORE_DATABASE_ENV = "AIRBYTE_MCP_RATE_LIMIT_FIRESTORE_DATABASE"
+FIRESTORE_PROJECT_ENV = "AIRBYTE_MCP_FIRESTORE_PROJECT"
+FIRESTORE_DATABASE_ENV = "AIRBYTE_MCP_FIRESTORE_DATABASE"
+DEFAULT_FIRESTORE_COLLECTION = "cloud-mcp-rate-limits"
 DEFAULT_REQUESTS_PER_MINUTE = 120
 DEFAULT_BURST_CAPACITY = 20
 DEFAULT_MAX_PRINCIPALS = 4096
@@ -58,6 +69,11 @@ def verified_principal_key(token: AccessToken | None) -> PrincipalKey | None:
     return (issuer, "user", subject) if subject is not None else None
 
 
+def principal_digest(principal: PrincipalKey) -> str:
+    """Hash the issuer, principal kind, and principal ID without ambiguous delimiters."""
+    return hashlib.sha256(json.dumps(principal, separators=(",", ":")).encode()).hexdigest()
+
+
 class RateLimitStore(Protocol):
     """Atomically charge one request to a principal's bucket."""
 
@@ -65,10 +81,26 @@ class RateLimitStore(Protocol):
         """Return seconds until the next token on denial, or `None` on admission."""
 
 
+class _RateLimitStoreFactory(Protocol):
+    def __call__(self, *, requests_per_minute: int, burst_capacity: int) -> RateLimitStore: ...
+
+
 @dataclass
 class _Bucket:
     tokens: float
     updated_at: float
+
+
+def _charge_bucket(
+    bucket: _Bucket, *, now: float, refill_rate: float, capacity: int
+) -> float | None:
+    now = max(now, bucket.updated_at)
+    bucket.tokens = min(capacity, bucket.tokens + (now - bucket.updated_at) * refill_rate)
+    bucket.updated_at = now
+    if bucket.tokens < 1:
+        return (1 - bucket.tokens) / refill_rate
+    bucket.tokens -= 1
+    return None
 
 
 class InMemoryRateLimitStore:
@@ -102,15 +134,84 @@ class InMemoryRateLimitStore:
                 bucket = self._buckets[principal] = _Bucket(float(self._capacity), now)
             else:
                 self._buckets.move_to_end(principal)
-                bucket.tokens = min(
-                    self._capacity, bucket.tokens + (now - bucket.updated_at) * self._refill_rate
-                )
-                bucket.updated_at = now
+            return _charge_bucket(
+                bucket, now=now, refill_rate=self._refill_rate, capacity=self._capacity
+            )
 
-            if bucket.tokens < 1:
-                return (1 - bucket.tokens) / self._refill_rate
-            bucket.tokens -= 1
-            return None
+
+class FirestoreRateLimitStore:
+    """Shared buckets using one Firestore document per verified principal."""
+
+    def __init__(
+        self,
+        *,
+        requests_per_minute: int,
+        burst_capacity: int,
+        collection: str,
+        project: str | None = None,
+        database: str | None = None,
+    ) -> None:
+        try:
+            self._firestore = import_module("google.cloud.firestore")
+        except ImportError as exc:
+            raise RuntimeError(
+                "The MCP Firestore rate-limit store requires the google-cloud-firestore package."
+            ) from exc
+        self._collection = collection
+        self._project = project
+        self._database = database
+        self._refill_rate = requests_per_minute / 60
+        self._capacity = burst_capacity
+        self._client: Any = None
+        self._client_lock = asyncio.Lock()
+
+    async def consume(self, principal: PrincipalKey) -> float | None:
+        """Read and charge a bucket in a transaction with a one-second timeout."""
+        async with asyncio.timeout(1):
+            client = await self._get_client()
+            document = client.collection(self._collection).document(principal_digest(principal))
+
+            @self._firestore.async_transactional
+            async def charge(transaction: Any) -> float | None:  # noqa: ANN401
+                snapshot = await document.get(transaction=transaction)
+                now = snapshot.read_time.timestamp()
+                data = snapshot.to_dict()
+                bucket = (
+                    _Bucket(data["tokens"], data["updated_at"])
+                    if data is not None
+                    else _Bucket(float(self._capacity), now)
+                )
+                delay = _charge_bucket(
+                    bucket, now=now, refill_rate=self._refill_rate, capacity=self._capacity
+                )
+                if delay is None:
+                    transaction.set(
+                        document, {"tokens": bucket.tokens, "updated_at": bucket.updated_at}
+                    )
+                return delay
+
+            return await charge(client.transaction())
+
+    async def _get_client(self) -> Any:  # noqa: ANN401
+        async with self._client_lock:
+            if self._client is None:
+                self._client = await asyncio.to_thread(
+                    self._firestore.AsyncClient, project=self._project, database=self._database
+                )
+            return self._client
+
+
+class _FallbackRateLimitStore:
+    def __init__(self, primary: RateLimitStore, fallback: RateLimitStore) -> None:
+        self._primary = primary
+        self._fallback = fallback
+
+    async def consume(self, principal: PrincipalKey) -> float | None:
+        try:
+            return await self._primary.consume(principal)
+        except Exception:
+            logger.warning("Shared MCP rate-limit store unavailable; using in-memory limits.")
+        return await self._fallback.consume(principal)
 
 
 class ToolRateLimitMiddleware(Middleware):
@@ -170,13 +271,52 @@ def build_tool_rate_limiter(
     source = os.environ if env is None else env
     if not _str_to_bool(source.get(RATE_LIMIT_ENABLED_ENV), default=True):
         return None
+    requests_per_minute = _positive_env_int(
+        source, RATE_LIMIT_REQUESTS_PER_MINUTE_ENV, DEFAULT_REQUESTS_PER_MINUTE
+    )
+    burst_capacity = _positive_env_int(
+        source, RATE_LIMIT_BURST_CAPACITY_ENV, DEFAULT_BURST_CAPACITY
+    )
+    memory = InMemoryRateLimitStore(
+        requests_per_minute=requests_per_minute, burst_capacity=burst_capacity
+    )
+    primary = _build_shared_store(source, requests_per_minute, burst_capacity)
     return ToolRateLimitMiddleware(
-        InMemoryRateLimitStore(
-            requests_per_minute=_positive_env_int(
-                source, RATE_LIMIT_REQUESTS_PER_MINUTE_ENV, DEFAULT_REQUESTS_PER_MINUTE
-            ),
-            burst_capacity=_positive_env_int(
-                source, RATE_LIMIT_BURST_CAPACITY_ENV, DEFAULT_BURST_CAPACITY
-            ),
+        _FallbackRateLimitStore(primary, memory) if primary is not None else memory
+    )
+
+
+def _build_shared_store(
+    env: Mapping[str, str], requests_per_minute: int, burst_capacity: int
+) -> RateLimitStore | None:
+    factory_spec = env.get(RATE_LIMIT_STORE_FACTORY_ENV, "").strip()
+    if factory_spec:
+        message = (
+            f"{RATE_LIMIT_STORE_FACTORY_ENV} must name an importable 'package.module:callable'."
         )
+        try:
+            factory = pkgutil.resolve_name(factory_spec)
+        except (ImportError, AttributeError, ValueError) as exc:
+            raise ValueError(message) from exc
+        if not callable(factory):
+            raise ValueError(message)
+        return cast("_RateLimitStoreFactory", factory)(
+            requests_per_minute=requests_per_minute, burst_capacity=burst_capacity
+        )
+
+    collection = env.get(RATE_LIMIT_FIRESTORE_COLLECTION_ENV, "").strip()
+    database = env.get(RATE_LIMIT_FIRESTORE_DATABASE_ENV, "").strip()
+    configured_database = env.get(FIRESTORE_DATABASE_ENV, "").strip()
+    if not (collection or database or configured_database):
+        return None
+    project = (
+        env.get(RATE_LIMIT_FIRESTORE_PROJECT_ENV, "").strip()
+        or env.get(FIRESTORE_PROJECT_ENV, "").strip()
+    )
+    return FirestoreRateLimitStore(
+        requests_per_minute=requests_per_minute,
+        burst_capacity=burst_capacity,
+        collection=collection or DEFAULT_FIRESTORE_COLLECTION,
+        project=project or None,
+        database=database or configured_database or None,
     )

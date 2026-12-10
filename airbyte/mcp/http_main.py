@@ -42,9 +42,22 @@ Environment variables:
 - `AIRBYTE_MCP_RATE_LIMIT_ENABLED`: Rate limit authenticated tool calls and tool
   listings against a shared budget. Defaults to on; set to `0` to disable.
 - `AIRBYTE_MCP_RATE_LIMIT_REQUESTS_PER_MINUTE`: Sustained requests per verified
-  principal per server process. Defaults to 120.
+  principal. Defaults to 120.
 - `AIRBYTE_MCP_RATE_LIMIT_BURST_CAPACITY`: Requests allowed in an immediate burst
   per principal. Defaults to 20. The two numeric settings take positive integers.
+- `AIRBYTE_MCP_RATE_LIMIT_STORE_FACTORY`: Optional `package.module:callable`
+  that accepts `requests_per_minute` and `burst_capacity` and returns a rate
+  limit store. Takes precedence over Firestore configuration.
+- `AIRBYTE_MCP_RATE_LIMIT_FIRESTORE_COLLECTION`: Enable shared Firestore
+  buckets in a dedicated collection. Defaults to `cloud-mcp-rate-limits`
+  when either the rate-limit or shared Firestore database is configured.
+- `AIRBYTE_MCP_RATE_LIMIT_FIRESTORE_PROJECT` and
+  `AIRBYTE_MCP_RATE_LIMIT_FIRESTORE_DATABASE`: Optional overrides for the
+  shared `AIRBYTE_MCP_FIRESTORE_PROJECT` and `AIRBYTE_MCP_FIRESTORE_DATABASE`
+  settings (otherwise inferred project and default database). Firestore
+  uses Application Default Credentials and requires the
+  `google-cloud-firestore` package. With no shared store, or on a shared
+  store request failure, the limiter uses per-process in-memory buckets.
 - `AIRBYTE_MCP_LOG_FORMAT`: log output format, case-insensitive. Valid values:
   - `text` (default; also used when unset or blank): leaves the existing
     console logging untouched. Root loggers use the handler `airbyte_cdk`
