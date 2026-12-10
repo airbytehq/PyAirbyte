@@ -159,22 +159,12 @@ class FirestoreRateLimitStore:
         self._ttl = timedelta(seconds=max(3600, 2 * burst_capacity / self._refill_rate))
         self._client: Any = None
         self._client_lock = asyncio.Lock()
-        self._principal_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
-            weakref.WeakValueDictionary()
-        )
 
     async def consume(self, principal: PrincipalKey) -> float | None:
-        """Read and charge a bucket in a transaction with a one-second timeout.
-
-        Each process runs one transaction per principal at a time, because
-        concurrent transactions on one document contend for its lock until they
-        time out.
-        """
-        document_id = principal_digest(principal)
-        principal_lock = self._principal_locks.setdefault(document_id, asyncio.Lock())
-        async with principal_lock, asyncio.timeout(1):
+        """Read and charge a bucket in a transaction with a one-second timeout."""
+        async with asyncio.timeout(1):
             client = await self._get_client()
-            document = client.collection(self._collection).document(document_id)
+            document = client.collection(self._collection).document(principal_digest(principal))
 
             @self._firestore.async_transactional
             async def charge(transaction: Any) -> float | None:  # noqa: ANN401
@@ -212,6 +202,15 @@ class FirestoreRateLimitStore:
 
 
 class _FallbackRateLimitStore:
+    """Use the primary store, and in-memory buckets for 30s after it fails.
+
+    Each process sends one request per principal at a time to the primary,
+    because concurrent Firestore transactions on one document contend for its
+    lock until they time out. A queued request rechecks the breaker once it
+    holds the principal's lock, so a stalled primary delays it by at most one
+    attempt.
+    """
+
     _COOLDOWN_SECONDS = 30
 
     def __init__(
@@ -226,12 +225,26 @@ class _FallbackRateLimitStore:
         self._clock = clock
         self._retry_at: float | None = None
         self._probe_in_progress = False
+        self._principal_locks: weakref.WeakValueDictionary[PrincipalKey, asyncio.Lock] = (
+            weakref.WeakValueDictionary()
+        )
+
+    def _primary_paused(self) -> bool:
+        return self._retry_at is not None and (
+            self._probe_in_progress or self._clock() < self._retry_at
+        )
 
     async def consume(self, principal: PrincipalKey) -> float | None:
+        if self._primary_paused():
+            return await self._fallback.consume(principal)
+        async with self._principal_locks.setdefault(principal, asyncio.Lock()):
+            return await self._consume_with_breaker(principal)
+
+    async def _consume_with_breaker(self, principal: PrincipalKey) -> float | None:
         probing = self._retry_at is not None
-        if self._retry_at is not None:
-            if self._probe_in_progress or self._clock() < self._retry_at:
-                return await self._fallback.consume(principal)
+        if self._primary_paused():
+            return await self._fallback.consume(principal)
+        if probing:
             self._probe_in_progress = True
 
         try:
