@@ -10,21 +10,26 @@ import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import httpx
 import mcp_types as types
 import pytest
+from mcp import MCPError
 from mcp.client.session import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.client.streamable_http import streamable_http_client
 from starlette.middleware import Middleware
 
 from airbyte.constants import (
+    MCP_DISABLE_DELETE_GUARD_ENV_VAR,
     MCP_EXTENSIONS_HEADER,
     MCP_INSIDERS_ENV_VAR,
     MCP_READONLY_MODE_ENV_VAR,
 )
+from airbyte.mcp import cloud, guidance
 from airbyte.mcp.server import (
     OPENAI_APPS_CHALLENGE_PATH,
     OPENAI_APPS_CHALLENGE_TOKEN_ENV,
@@ -33,7 +38,13 @@ from airbyte.mcp.server import (
 from fastmcp_extensions import CapabilityTokenMiddleware
 from fastmcp_extensions import DEFAULT_EXTENSIONS_HEADER
 from fastmcp_extensions.capability_tokens import decode_capability_token
-from fastmcp_extensions.tool_filters import ENV_READONLY_MODE
+from fastmcp_extensions.tool_filters import (
+    ENV_EXCLUDE_MODULES,
+    ENV_EXCLUDE_TOOLS,
+    ENV_INCLUDE_MODULES,
+    ENV_NO_DESTRUCTIVE_TOOLS,
+    ENV_READONLY_MODE,
+)
 
 
 UI_EXTENSION = {"io.modelcontextprotocol/ui": {}}
@@ -283,6 +294,123 @@ def test_http_read_only_url_param_cannot_disable_server_read_only_mode(
 
     assert "run_connection_sync" not in names
     assert "list_workspaces" in names
+
+
+@pytest.mark.parametrize(
+    ("operator_env", "operator_value", "headers", "hidden_tools", "visible_tool"),
+    [
+        pytest.param(
+            ENV_EXCLUDE_TOOLS,
+            "get_api_docs_urls",
+            {"X-MCP-Exclude-Tools": "list_workspaces"},
+            ("get_api_docs_urls", "list_workspaces"),
+            "list_connector_definitions",
+            id="tool-exclusions-union",
+        ),
+        pytest.param(
+            ENV_EXCLUDE_MODULES,
+            "guidance",
+            {"X-MCP-Exclude-Modules": "cloud"},
+            ("get_api_docs_urls", "list_workspaces"),
+            "list_connector_definitions",
+            id="module-exclusions-union",
+        ),
+        pytest.param(
+            ENV_INCLUDE_MODULES,
+            "cloud,registry",
+            {"X-MCP-Include-Modules": "guidance,registry"},
+            ("get_api_docs_urls", "list_workspaces"),
+            "list_connector_definitions",
+            id="module-inclusions-intersect",
+        ),
+        pytest.param(
+            ENV_NO_DESTRUCTIVE_TOOLS,
+            "1",
+            {"X-MCP-No-Destructive-Tools": "0"},
+            ("permanently_delete_connector",),
+            "list_workspaces",
+            id="operator-blocks-destructive-tools",
+        ),
+    ],
+)
+def test_http_tool_filters_preserve_operator_and_caller_restrictions(
+    monkeypatch: pytest.MonkeyPatch,
+    configure_client_capabilities: Any,
+    operator_env: str,
+    operator_value: str,
+    headers: dict[str, str],
+    hidden_tools: tuple[str, ...],
+    visible_tool: str,
+) -> None:
+    """Hosted tool list and dispatch apply both layers of tool restrictions."""
+    monkeypatch.setenv(operator_env, operator_value)
+    monkeypatch.setattr(guidance, "get_connector_api_docs_urls", lambda _: [])
+    monkeypatch.setattr(cloud, "_get_cloud_client", Mock())
+    monkeypatch.setattr(cloud, "_get_cloud_workspace_for_resource", Mock())
+    tool_args = {
+        "get_api_docs_urls": {"connector_name": "source-faker"},
+        "permanently_delete_connector": {"connector_id": "test-id", "name": "test"},
+    }
+
+    async def check() -> None:
+        async with _http_session(
+            headers=headers,
+            configure_client_capabilities=configure_client_capabilities,
+        ) as session:
+            await session.initialize()
+            names = {tool.name for tool in (await session.list_tools()).tools}
+            assert visible_tool in names
+            assert names.isdisjoint(hidden_tools)
+
+            for tool in hidden_tools:
+                with pytest.raises(MCPError, match=f"Tool '{tool}' is not available"):
+                    await session.call_tool(tool, tool_args.get(tool, {}))
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize(
+    ("operator_value", "header_value", "expected_guard"),
+    [
+        pytest.param(None, "1", True, id="caller-cannot-disable-guard"),
+        pytest.param("1", "0", False, id="operator-can-disable-guard"),
+    ],
+)
+def test_http_delete_guard_is_operator_only(
+    monkeypatch: pytest.MonkeyPatch,
+    configure_client_capabilities: Any,
+    operator_value: str | None,
+    header_value: str,
+    expected_guard: bool,
+) -> None:
+    if operator_value is None:
+        monkeypatch.delenv(MCP_DISABLE_DELETE_GUARD_ENV_VAR, raising=False)
+    else:
+        monkeypatch.setenv(MCP_DISABLE_DELETE_GUARD_ENV_VAR, operator_value)
+
+    delete = Mock()
+    definition = SimpleNamespace(name="test definition", permanently_delete=delete)
+    workspace = SimpleNamespace(
+        get_custom_source_definition=Mock(return_value=definition)
+    )
+    monkeypatch.setattr(cloud, "_get_cloud_workspace", Mock(return_value=workspace))
+
+    async def check() -> None:
+        async with _http_session(
+            headers={"X-MCP-Disable-Delete-Guard": header_value},
+            configure_client_capabilities=configure_client_capabilities,
+        ) as session:
+            await session.initialize()
+            result = await session.call_tool(
+                "permanently_delete_custom_source_definition",
+                {"definition_id": "test-id", "name": definition.name},
+            )
+            assert isinstance(result, types.CallToolResult)
+            assert not result.is_error, result.content
+
+    asyncio.run(check())
+
+    delete.assert_called_once_with(delete_guard=expected_guard)
 
 
 @pytest.mark.parametrize(

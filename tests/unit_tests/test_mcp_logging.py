@@ -239,6 +239,7 @@ def test_main_passes_uvicorn_config(monkeypatch: pytest.MonkeyPatch) -> None:
     captured: dict[str, Any] = {}
     sentinel = {"log_config": None}
     monkeypatch.setenv("AIRBYTE_MCP_RATE_LIMIT_ENABLED", "false")
+    monkeypatch.setattr(http_main, "_require_http_auth", lambda auth: auth)
     monkeypatch.setattr(http_main.app, "instructions", http_main.app.instructions)
     monkeypatch.setattr(http_main.app, "middleware", list(http_main.app.middleware))
     monkeypatch.setattr(http_main, "set_hosted_mcp_mode", lambda: None)
@@ -260,6 +261,7 @@ def test_main_reapplies_json_logger_overrides_after_install(
     captured: dict[str, Any] = {}
     ddtrace_logger = logging.getLogger("ddtrace")
     monkeypatch.setenv("AIRBYTE_MCP_RATE_LIMIT_ENABLED", "false")
+    monkeypatch.setattr(http_main, "_require_http_auth", lambda auth: auth)
     monkeypatch.setenv(LOG_FORMAT_ENV, "json")
     monkeypatch.setattr(http_main.app, "instructions", http_main.app.instructions)
     monkeypatch.setattr(http_main.app, "middleware", list(http_main.app.middleware))

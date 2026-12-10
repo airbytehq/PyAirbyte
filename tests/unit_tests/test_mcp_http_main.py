@@ -196,6 +196,7 @@ def test_main_sets_hosted_instructions(monkeypatch: pytest.MonkeyPatch) -> None:
     from airbyte.mcp import server
 
     monkeypatch.setenv("AIRBYTE_MCP_RATE_LIMIT_ENABLED", "false")
+    monkeypatch.setattr(http_main, "_require_http_auth", lambda auth: auth)
     monkeypatch.setattr(http_main.app, "instructions", http_main.app.instructions)
     monkeypatch.setattr(http_main.app, "middleware", list(http_main.app.middleware))
     monkeypatch.setattr(http_main, "set_hosted_mcp_mode", lambda: None)
@@ -231,6 +232,7 @@ def test_main_installs_rate_limiter_before_identity(
     )
     from airbyte.mcp._user_identity import AirbyteUserMiddleware
 
+    monkeypatch.setattr(http_main, "_require_http_auth", lambda auth: auth)
     monkeypatch.delenv(RATE_LIMIT_ENABLED_ENV, raising=False)
     if enabled:
         monkeypatch.setenv(RATE_LIMIT_FIRESTORE_DATABASE_ENV, "test-db")
@@ -265,6 +267,7 @@ def test_main_refuses_to_serve_without_shared_store(
 ) -> None:
     from airbyte.mcp import _rate_limiting
 
+    monkeypatch.setattr(http_main, "_require_http_auth", lambda auth: auth)
     for key in (
         _rate_limiting.RATE_LIMIT_ENABLED_ENV,
         _rate_limiting.RATE_LIMIT_STORE_FACTORY_ENV,

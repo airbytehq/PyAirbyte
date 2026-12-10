@@ -71,7 +71,6 @@ from airbyte.constants import (
     MCP_CONFIG_READONLY_MODE,
     MCP_CONFIG_WORKSPACE_ID,
     MCP_DISABLE_DELETE_GUARD_ENV_VAR,
-    MCP_DISABLE_DELETE_GUARD_HEADER,
     MCP_DOMAINS_DISABLED_ENV_VAR,
     MCP_DOMAINS_ENV_VAR,
     MCP_INSIDERS_ENV_VAR,
@@ -260,7 +259,6 @@ ALLOW_DESTRUCTIVE_TOOLS_CONFIG_ARG = MCPServerConfigArg(
 
 DISABLE_DELETE_GUARD_CONFIG_ARG = MCPServerConfigArg(
     name=MCP_CONFIG_DISABLE_DELETE_GUARD,
-    http_header_key=MCP_DISABLE_DELETE_GUARD_HEADER,
     env_var=MCP_DISABLE_DELETE_GUARD_ENV_VAR,
     default="",
     required=False,
@@ -318,7 +316,7 @@ def _normalize_bearer_token(value: str) -> str | None:
     return stripped or None
 
 
-def _resolve_transport_bearer_token() -> str:
+def _resolve_transport_bearer_token() -> str | None:
     """Resolve the bearer token to forward to the downstream Airbyte Cloud API.
 
     Prefers the token the transport auth provider *verified* for the request,
@@ -328,14 +326,16 @@ def _resolve_transport_bearer_token() -> str:
     header — forwarding that reference JWT downstream yields a `401` because
     Airbyte never issued it.
 
-    Falls back to the raw `Authorization` header only when there is no verified
-    token (a server with no transport auth provider, where the client passes a
-    real Airbyte token directly), and to an empty string when neither is present
-    (for example stdio mode), so config resolution can reach client-credentials.
+    Outside hosted mode, falls back to the raw `Authorization` header when
+    there is no verified token. Returns `None` when no eligible token is present.
     """
     access_token = get_access_token()
     if access_token and access_token.token:
         return access_token.token
+
+    if is_hosted_mcp_mode():
+        # Hosted mode never trusts the raw Authorization header.
+        return None
 
     headers = get_http_headers(include={MCP_BEARER_TOKEN_HEADER.lower()})
     header_lower = MCP_BEARER_TOKEN_HEADER.lower()
@@ -344,24 +344,22 @@ def _resolve_transport_bearer_token() -> str:
             normalized = _normalize_bearer_token(value)
             if normalized:
                 return normalized
-    return ""
+    return None
 
 
 BEARER_TOKEN_CONFIG_ARG = MCPServerConfigArg(
     name=MCP_CONFIG_BEARER_TOKEN,
     env_var=CLOUD_BEARER_TOKEN_ENV_VAR,
     normalize_fn=_normalize_bearer_token,
-    default=_resolve_transport_bearer_token,
+    default=lambda: _resolve_transport_bearer_token() or "",
     required=False,
     sensitive=True,
 )
 """Config arg for the downstream Airbyte Cloud bearer token.
 
-Resolves an explicit `AIRBYTE_CLOUD_BEARER_TOKEN` override first, then defers to
-`_resolve_transport_bearer_token`. The raw `Authorization` header is
-deliberately *not* a first-class source: behind `OAuthProxy`/`OIDCProxy` it
-carries the proxy's self-minted reference JWT, which Airbyte Cloud rejects with
-`401`; the resolver consults it only as a last-resort fallback."""
+Outside hosted mode, resolves an explicit `AIRBYTE_CLOUD_BEARER_TOKEN` override
+first, then defers to `_resolve_transport_bearer_token`. Hosted Cloud calls
+bypass this config arg and use the verified transport token directly."""
 
 CLIENT_ID_CONFIG_ARG = MCPServerConfigArg(
     name=MCP_CONFIG_CLIENT_ID,
@@ -369,7 +367,7 @@ CLIENT_ID_CONFIG_ARG = MCPServerConfigArg(
     required=False,
     sensitive=True,
 )
-"""Config arg for client ID, supporting env var only.
+"""Config arg for client ID outside hosted mode, supporting env var only.
 
 Deliberately has no `http_header_key`: the supported headless transport path
 uses standard `Client-Id` and `Client-Secret` headers, or
@@ -387,7 +385,7 @@ CLIENT_SECRET_CONFIG_ARG = MCPServerConfigArg(
     required=False,
     sensitive=True,
 )
-"""Config arg for client secret, supporting env var only.
+"""Config arg for client secret outside hosted mode, supporting env var only.
 
 Deliberately has no `http_header_key`: the supported headless transport path
 uses standard `Client-Id` and `Client-Secret` headers, or
@@ -651,19 +649,9 @@ def destructive_tools_allowed(app_or_ctx: FastMCP | Context) -> bool | None:
     )
 
 
-def delete_guard_disabled(app_or_ctx: FastMCP | Context) -> bool:
-    """Return whether the delete guard is disabled.
-
-    This is controlled by the opt-in `AIRBYTE_CLOUD_MCP_DISABLE_DELETE_GUARD` setting.
-    """
-    return (
-        _resolve_policy(
-            app_or_ctx,
-            MCP_CONFIG_DISABLE_DELETE_GUARD,
-            MCP_DISABLE_DELETE_GUARD_ENV_VAR,
-        )
-        is True
-    )
+def delete_guard_disabled() -> bool:
+    """Return whether the operator has opted out of the delete guard."""
+    return _str_to_bool(os.environ.get(MCP_DISABLE_DELETE_GUARD_ENV_VAR)) is True
 
 
 def _insiders_mode(app_or_ctx: FastMCP | Context) -> bool | None:

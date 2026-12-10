@@ -4,12 +4,14 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from unittest.mock import MagicMock, call, patch
 
 import pytest
 from mcp.types import TextContent
 
 from airbyte import exceptions as exc
+from airbyte import logs
 from airbyte.mcp._tool_utils import _mcp_module_for_tool
 from airbyte.mcp.interactive import (
     show_connector_definitions,
@@ -518,13 +520,9 @@ def test_get_connector_info_resolves_spec_from_registry_without_docker() -> None
     """`get_connector_definition` must resolve the config spec over HTTP, never via install.
 
     The spec is fetched from the public connector registry keyed by version, so it
-    works in a hosted, no-Docker runtime without the unbounded `connector.install()`
-    fallback that previously hung requests for minutes.
+    works in a hosted, no-Docker runtime without constructing a connector or
+    creating local connector log files.
     """
-    connector = MagicMock()
-    connector.name = "source-faker"
-    connector.docs_url = "https://docs.airbyte.com/integrations/sources/faker"
-
     cloud_spec = {"type": "object", "properties": {"count": {"type": "integer"}}}
 
     with (
@@ -532,7 +530,6 @@ def test_get_connector_info_resolves_spec_from_registry_without_docker() -> None
             "airbyte.mcp.guidance.get_available_connectors",
             return_value=["source-faker"],
         ),
-        patch("airbyte.mcp.guidance.get_source", return_value=connector),
         patch("airbyte.mcp.guidance.get_connector_metadata", return_value=None),
         patch(
             "airbyte.mcp.guidance.get_connector_spec_from_registry",
@@ -542,9 +539,13 @@ def test_get_connector_info_resolves_spec_from_registry_without_docker() -> None
         result = get_connector_definition("source-faker")
 
     assert not isinstance(result, str)
+    assert result.connector_name == "source-faker"
+    assert (
+        result.documentation_url
+        == "https://docs.airbyte.com/integrations/sources/faker"
+    )
     assert result.config_spec_jsonschema == cloud_spec
     assert result.manifest_url is not None
-    connector.install.assert_not_called()
     mock_get_spec.assert_called_once_with(
         "source-faker", version=None, platform="cloud"
     )
@@ -567,9 +568,6 @@ def test_get_connector_info_finds_java_connector_without_docker() -> None:
         source_type="database",
         documentation_url="https://docs.airbyte.com/integrations/sources/postgres",
     )
-    connector = MagicMock()
-    connector.name = "source-postgres"
-    connector.docs_url = connector_metadata.documentation_url
 
     with (
         patch("airbyte.registry.is_docker_installed", return_value=False),
@@ -577,7 +575,6 @@ def test_get_connector_info_finds_java_connector_without_docker() -> None:
             "airbyte.registry._get_registry_cache",
             return_value={"source-postgres": connector_metadata},
         ),
-        patch("airbyte.mcp.guidance.get_source", return_value=connector),
         patch(
             "airbyte.mcp.guidance.get_connector_metadata",
             return_value=connector_metadata,
@@ -592,14 +589,14 @@ def test_get_connector_info_finds_java_connector_without_docker() -> None:
 
     assert not isinstance(result, str)
     assert result.connector_name == "source-postgres"
+    assert (
+        result.documentation_url
+        == "https://docs.airbyte.com/integrations/sources/postgres"
+    )
 
 
 def test_get_connector_info_falls_back_to_oss_spec() -> None:
     """When the `cloud` spec is unavailable, `get_connector_definition` uses the `oss` spec."""
-    connector = MagicMock()
-    connector.name = "source-faker"
-    connector.docs_url = "https://docs.airbyte.com/integrations/sources/faker"
-
     oss_spec = {"type": "object", "properties": {"seed": {"type": "integer"}}}
 
     with (
@@ -607,7 +604,6 @@ def test_get_connector_info_falls_back_to_oss_spec() -> None:
             "airbyte.mcp.guidance.get_available_connectors",
             return_value=["source-faker"],
         ),
-        patch("airbyte.mcp.guidance.get_source", return_value=connector),
         patch("airbyte.mcp.guidance.get_connector_metadata", return_value=None),
         patch(
             "airbyte.mcp.guidance.get_connector_spec_from_registry",
@@ -618,7 +614,6 @@ def test_get_connector_info_falls_back_to_oss_spec() -> None:
 
     assert not isinstance(result, str)
     assert result.config_spec_jsonschema == oss_spec
-    connector.install.assert_not_called()
     assert mock_get_spec.call_args_list == [
         call("source-faker", version=None, platform="cloud"),
         call("source-faker", version=None, platform="oss"),
@@ -627,16 +622,11 @@ def test_get_connector_info_falls_back_to_oss_spec() -> None:
 
 def test_get_connector_info_spec_none_when_registry_has_no_spec() -> None:
     """`config_spec_jsonschema` is `None` when the registry has no spec for either platform."""
-    connector = MagicMock()
-    connector.name = "source-faker"
-    connector.docs_url = "https://docs.airbyte.com/integrations/sources/faker"
-
     with (
         patch(
             "airbyte.mcp.guidance.get_available_connectors",
             return_value=["source-faker"],
         ),
-        patch("airbyte.mcp.guidance.get_source", return_value=connector),
         patch("airbyte.mcp.guidance.get_connector_metadata", return_value=None),
         patch(
             "airbyte.mcp.guidance.get_connector_spec_from_registry",
@@ -648,7 +638,37 @@ def test_get_connector_info_spec_none_when_registry_has_no_spec() -> None:
     assert not isinstance(result, str)
     assert result.config_spec_jsonschema is None
     assert result.manifest_url is not None
-    connector.install.assert_not_called()
+
+
+def test_get_connector_definition_does_not_create_connector_logs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Metadata lookups must not construct a connector or create local log files."""
+    log_root = tmp_path / "logs"
+    log_root.mkdir()
+    monkeypatch.setattr(logs, "AIRBYTE_LOGGING_ROOT", log_root)
+
+    with (
+        patch(
+            "airbyte.mcp.guidance.get_available_connectors",
+            return_value=["destination-snowflake"],
+        ),
+        patch("airbyte.mcp.guidance.get_connector_metadata", return_value=None),
+        patch(
+            "airbyte.mcp.guidance.get_connector_spec_from_registry",
+            return_value=None,
+        ),
+    ):
+        result = get_connector_definition("destination-snowflake")
+
+    assert not isinstance(result, str)
+    assert result.connector_name == "destination-snowflake"
+    assert (
+        result.documentation_url
+        == "https://docs.airbyte.com/integrations/destinations/snowflake"
+    )
+    assert list(log_root.iterdir()) == []
 
 
 def _registry_entry(**overrides: object) -> dict:

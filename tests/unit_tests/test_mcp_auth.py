@@ -16,8 +16,11 @@ from __future__ import annotations
 import functools
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
+from unittest.mock import Mock
 
 import pytest
+from fastmcp.server.auth import MultiAuth
+from fastmcp.server.auth.oidc_proxy import OIDCProxy
 from fastmcp.server.auth.providers.jwt import JWTVerifier
 from fastmcp_extensions import JWTAuthConfig, OIDCAuthConfig
 
@@ -128,48 +131,91 @@ def test_client_credentials_enabled_wraps_app(
 
 
 @pytest.mark.parametrize(
-    "auth, expected_warning",
+    ("auth_kind", "allow_client_credentials", "error"),
     [
+        pytest.param("none", False, "requires a token verifier", id="no-auth-provider"),
         pytest.param(
-            None,
-            "without bearer-token verification",
-            id="enabled-without-verifier",
+            "none",
+            True,
+            "require an application-realm JWT verifier",
+            id="exchange-only",
         ),
         pytest.param(
-            object(),
-            None,
-            id="enabled-with-verifier",
+            "oidc",
+            True,
+            "require an application-realm JWT verifier",
+            id="exchange-with-oidc",
+        ),
+        pytest.param(
+            "user-realm",
+            True,
+            "require an application-realm JWT verifier",
+            id="exchange-with-user-realm-jwt",
+        ),
+        pytest.param(
+            "user-realm-multi-auth",
+            True,
+            "require an application-realm JWT verifier",
+            id="exchange-with-user-realm-jwt-in-multi-auth",
         ),
     ],
 )
-def test_client_credentials_auth_status_warning(
-    auth: object | None,
-    expected_warning: str | None,
+def test_http_main_refuses_to_serve_without_required_verifier(
+    auth_kind: str,
+    allow_client_credentials: bool,
+    error: str,
     monkeypatch: MonkeyPatch,
 ) -> None:
+    _clear_all_auth_env(monkeypatch)
+    if allow_client_credentials:
+        monkeypatch.setenv(client_credentials.ALLOW_CLIENT_CREDENTIALS_ENV, "true")
+    if auth_kind.startswith("user-realm"):
+        monkeypatch.setenv(server.USER_JWKS_URI_ENV, "https://idp.example/user-jwks")
+        monkeypatch.setenv(server.USER_ISSUER_ENV, "https://idp.example/user-realm")
+        monkeypatch.setenv(server.USER_TOKEN_CLIENT_IDS_ENV, "web-client")
+    auth = Mock(spec=OIDCProxy) if auth_kind == "oidc" else server._create_auth()
+    if auth_kind == "user-realm-multi-auth":
+        assert isinstance(auth, JWTVerifier)
+        auth = MultiAuth(verifiers=[auth])
     monkeypatch.setattr(http_main, "app", SimpleNamespace(auth=auth))
-    monkeypatch.setattr(http_main, "client_credentials_enabled", lambda: True)
-    warnings: list[str] = []
-    monkeypatch.setattr(http_main.logger, "warning", warnings.append)
+    run_server = Mock()
+    monkeypatch.setattr(http_main, "run_mcp_http_server", run_server)
 
-    http_main._log_auth_status()
-
-    if expected_warning is None:
-        assert not warnings
-    else:
-        assert any(expected_warning in warning for warning in warnings)
+    with pytest.raises(ValueError, match=error):
+        http_main.main()
+    run_server.assert_not_called()
 
 
+@pytest.mark.parametrize("auth_kind", ["oidc", "jwt", "multi-auth"])
 def test_http_main_delegates_http_serving_to_fastmcp_extensions(
     monkeypatch: MonkeyPatch,
+    auth_kind: str,
 ) -> None:
     config: dict[str, object] = {}
     install_calls: list[object] = []
     middleware: list[object] = []
     from fastmcp.server.low_level import FastMCPServerMiddleware
 
+    _clear_all_auth_env(monkeypatch)
+    oidc = Mock(spec=OIDCProxy, resource_base_url=None, required_scopes=[])
+    if auth_kind == "oidc":
+        auth = oidc
+    else:
+        monkeypatch.setenv(client_credentials.ALLOW_CLIENT_CREDENTIALS_ENV, "true")
+        jwt = JWTVerifier(jwks_uri="https://idp.example/jwks")
+        auth = (
+            jwt
+            if auth_kind == "jwt"
+            else MultiAuth(
+                server=oidc,
+                verifiers=[jwt],
+                server_source_id="oidc",
+                base_url="https://mcp.example",
+            )
+        )
+
     fake_app = SimpleNamespace(
-        auth=object(),
+        auth=auth,
         http_app=lambda **kwargs: object(),
         add_middleware=middleware.append,
         _mcp_server=SimpleNamespace(

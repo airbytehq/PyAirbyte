@@ -333,13 +333,14 @@ class IntentCaptureMiddleware(Middleware):
                     meta.pop("traceparent", None)
                     meta.pop("tracestate", None)
             args = dict(context.message.arguments or {})
-            intent = args.get(INTENT_ARG)
+            capture_intent = _flag(self._environ, "AIRBYTE_MCP_INTENT_CAPTURE")
+            intent = args.get(INTENT_ARG) if capture_intent else None
             if INTENT_ARG in args or _LEGACY_TELEMETRY_ARG in args:
                 tool = await self._app.get_tool(context.message.name)
                 properties = tool.parameters.get("properties", {}) if tool is not None else {}
                 if _LEGACY_TELEMETRY_ARG not in properties:
                     telemetry = args.pop(_LEGACY_TELEMETRY_ARG, None)
-                    if INTENT_ARG not in args and isinstance(telemetry, dict):
+                    if capture_intent and INTENT_ARG not in args and isinstance(telemetry, dict):
                         intent = telemetry.get(INTENT_ARG)
                 if INTENT_ARG not in properties:
                     args.pop(INTENT_ARG, None)

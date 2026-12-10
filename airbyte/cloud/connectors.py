@@ -57,13 +57,11 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from http import HTTPStatus
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol
 from uuid import uuid4
 
 import jsonschema
 import requests
-import yaml
 from pydantic import ValidationError
 
 from airbyte import exceptions as exc
@@ -90,8 +88,9 @@ from airbyte._direct_connectors.models import (
 )
 from airbyte._util import api_util, text_util
 from airbyte._util.api_util import get_web_url_root
+from airbyte._util.schema_validation import validate_config_against_schema
 from airbyte.cloud.connector_builder import CloudConnectorBuilderProject
-from airbyte.cloud.connector_builder._util import unwrap_builder_manifest
+from airbyte.cloud.connector_builder._util import parse_manifest_yaml, unwrap_builder_manifest
 from airbyte.cloud.models import (
     DEFAULT_CHECK_TIMEOUT_SECONDS,
     CheckResult,
@@ -112,6 +111,7 @@ from airbyte.secrets.hydration import hydrate_secrets
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
+    from pathlib import Path
 
     from airbyte.cloud.connections import CloudConnection
     from airbyte.cloud.workspaces import CloudWorkspace
@@ -1585,7 +1585,7 @@ class CustomCloudSourceDefinition:  # noqa: PLR0904
             return
 
         try:
-            jsonschema.validate(hydrate_secrets(config), specification)
+            validate_config_against_schema(hydrate_secrets(config), specification)
         except jsonschema.ValidationError as ex:
             raise exc.AirbyteConnectorValidationFailedError(
                 connector_name=self.name,
@@ -1885,14 +1885,8 @@ class CustomCloudSourceDefinition:  # noqa: PLR0904
                 },
             )
 
-        if is_yaml:
-            manifest_dict: dict[str, Any]
-            if isinstance(manifest_yaml, Path):
-                manifest_dict = yaml.safe_load(manifest_yaml.read_text())
-            elif isinstance(manifest_yaml, str):
-                manifest_dict = yaml.safe_load(manifest_yaml)
-            else:
-                manifest_dict = manifest_yaml  # type: ignore[assignment]
+        if manifest_yaml is not None:
+            manifest_dict = parse_manifest_yaml(manifest_yaml)
 
             if pre_validate:
                 api_util.validate_yaml_manifest(manifest_dict, raise_on_error=True)

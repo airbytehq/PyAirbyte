@@ -29,11 +29,13 @@ from airbyte.cloud.connector_builder._models import (
 from airbyte.cloud.connector_builder._util import (
     apply_manifest_text_edit,
     drop_masked_secrets,
+    parse_manifest_yaml,
     publish_spec,
     render_manifest_text,
     spec_has_secrets,
     spec_missing_required,
 )
+from airbyte.cloud.connectors import CustomCloudSourceDefinition
 from airbyte.cloud.workspaces import CloudWorkspace
 from airbyte.exceptions import (
     AirbyteCloudError,
@@ -520,6 +522,66 @@ def test_update_draft_manifest_yaml_without_draft_requires_replace_full(
         edit_mode="replace_full", new_text="version: 6.0.0\n"
     )
     assert store["draft"] == {"version": "6.0.0"}
+
+
+@pytest.mark.parametrize(
+    "operation", ["create", "edit", "publish", "publish_draft", "update"]
+)
+def test_inline_manifest_writes_reject_aliases(
+    monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    workspace = CloudWorkspace(
+        workspace_id="ws",
+        client_id=SecretString("id"),
+        client_secret=SecretString("secret"),
+    )
+    project = workspace.get_connector_builder_project("bp")
+    definition = CustomCloudSourceDefinition(workspace, "definition", "yaml")
+    store = _patch_project_store(
+        monkeypatch,
+        draft={"version": "6.0.0", "type": "DeclarativeSource", "streams": []},
+    )
+    write = MagicMock(side_effect=AssertionError("Alias reached a Cloud write"))
+    for endpoint in (
+        "create_connector_builder_project",
+        "create_custom_yaml_source_definition",
+        "publish_connector_builder_project",
+        "update_custom_yaml_source_definition",
+    ):
+        monkeypatch.setattr(api_util, endpoint, write)
+
+    manifest = (
+        "version: 6.0.0\ntype: DeclarativeSource\n"
+        "definitions: &example {name: users}\nstreams: [*example]\n"
+    )
+    with pytest.raises(AirbyteLibInputError, match="cannot contain YAML aliases"):
+        if operation == "create":
+            workspace.create_connector_builder_project(
+                "My API", manifest_yaml=manifest, pre_validate=False
+            )
+        elif operation == "edit":
+            project._update_draft_manifest_yaml(
+                edit_mode="replace_text",
+                old_text="streams: []",
+                new_text=manifest.split("\n", 2)[2],
+                pre_validate=False,
+            )
+        elif operation == "update":
+            definition.update_definition(manifest_yaml=manifest, pre_validate=False)
+        else:
+            workspace.publish_custom_source_definition(
+                "My API",
+                manifest_yaml=manifest,
+                builder_project_id="bp" if operation == "publish_draft" else None,
+                unique=False,
+                pre_validate=False,
+            )
+    assert store["saved"] == []
+    write.assert_not_called()
+
+
+def test_inline_manifest_loader_allows_literal_asterisks_and_unused_anchors() -> None:
+    assert parse_manifest_yaml('name: &example "*literal"\n') == {"name": "*literal"}
 
 
 def test_replace_testing_values_uses_draft_spec(
