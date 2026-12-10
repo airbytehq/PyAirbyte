@@ -14,17 +14,20 @@ from __future__ import annotations
 import logging
 import os
 import platform
+import re
 import sys
 import tempfile
 import warnings
 from functools import lru_cache
 from pathlib import Path
+from typing import Final
 
 import structlog
 import ulid
 
 from airbyte_cdk.utils.datetime_helpers import ab_datetime_now
 
+from airbyte import exceptions as exc
 from airbyte.constants import _str_to_bool
 
 
@@ -273,8 +276,41 @@ def get_global_stats_logger() -> structlog.BoundLogger:
     return structlog.get_logger("airbyte.stats")
 
 
+_CONNECTOR_LOG_NAME_RE: Final[re.Pattern[str]] = re.compile(r"^\w[\w .-]*$")
+
+
+def _validate_connector_log_name(connector_name: str) -> None:
+    """Validate that `connector_name` is a single safe path segment."""
+    if not _CONNECTOR_LOG_NAME_RE.fullmatch(connector_name):
+        raise exc.AirbyteLibInputError(
+            message=(
+                f"Invalid connector name for logging: {connector_name!r}. "
+                "Connector names must match `^\\w[\\w .-]*$`."
+            ),
+            input_value=connector_name,
+        )
+
+
+def _resolve_connector_log_dir(logging_root: Path, connector_name: str) -> Path:
+    """Resolve the connector log directory and verify containment within `logging_root`."""
+    _validate_connector_log_name(connector_name)
+    root = logging_root.resolve()
+    folder = (logging_root / connector_name).resolve()
+    if folder == root or not folder.is_relative_to(root):
+        raise exc.AirbyteLibInputError(
+            message=(
+                f"Connector log directory for {connector_name!r} escapes "
+                f"the logging root '{root}'."
+            ),
+            input_value=connector_name,
+        )
+    return folder
+
+
 def new_passthrough_file_logger(connector_name: str) -> logging.Logger:
     """Create a logger from logging module."""
+    _validate_connector_log_name(connector_name)
+
     logger = logging.getLogger(f"airbyte.{connector_name}")
     logger.setLevel(logging.INFO)
 
@@ -291,7 +327,7 @@ def new_passthrough_file_logger(connector_name: str) -> logging.Logger:
     for handler in logger.handlers:
         logger.removeHandler(handler)
 
-    folder = AIRBYTE_LOGGING_ROOT / connector_name
+    folder = _resolve_connector_log_dir(AIRBYTE_LOGGING_ROOT, connector_name)
     folder.mkdir(parents=True, exist_ok=True)
 
     # Create a file handler

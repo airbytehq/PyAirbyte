@@ -10,6 +10,7 @@
 # tool / helper definitions as a redundant "API Documentation" list.
 __all__: list[str] = []
 
+import re
 from collections.abc import Callable
 from datetime import datetime
 from http import HTTPStatus
@@ -123,6 +124,7 @@ from airbyte.mcp._trace_attributes import agent_action_attributes
 from airbyte.mcp._user_identity import forget_cached_airbyte_user
 from airbyte.registry import (
     ApiDocsUrl,  # Needed at runtime for Pydantic field types.
+    ConnectorMetadata,
     get_connector_metadata,
     get_connector_metadata_by_definition_id,
 )
@@ -336,6 +338,11 @@ def _get_typed_cloud_connector(
     return connector.as_cloud_destination()
 
 
+_CANONICAL_CONNECTOR_NAME_RE: Final[re.Pattern[str]] = re.compile(
+    r"^(source|destination)-[a-z0-9-]+$"
+)
+
+
 def _infer_connector_type_from_name(connector_name: str) -> ConnectorType:
     """Infer the connector type from a canonical connector name like `source-faker`."""
     if connector_name.startswith("source-"):
@@ -350,6 +357,42 @@ def _infer_connector_type_from_name(connector_name: str) -> ConnectorType:
         ),
         context={"connector_name": connector_name},
     )
+
+
+def _validate_registry_connector_name(
+    connector_name: str,
+    expected_type: ConnectorType,
+) -> ConnectorMetadata:
+    """Validate a registry connector name against the canonical pattern and registry."""
+    if not _CANONICAL_CONNECTOR_NAME_RE.fullmatch(connector_name):
+        raise AirbyteLibInputError(
+            message=(
+                f"Invalid connector name '{connector_name}'. "
+                "Expected a canonical name matching `^(source|destination)-[a-z0-9-]+$`."
+            ),
+            guidance=(
+                "Pass a registered connector name such as `source-postgres` or "
+                "`destination-snowflake`."
+            ),
+            context={"connector_name": connector_name},
+        )
+    expected_prefix = f"{expected_type.value}-"
+    if not connector_name.startswith(expected_prefix):
+        raise AirbyteLibInputError(
+            message=f"`{connector_name}` is not a {expected_type} connector.",
+            guidance=f"Pass a `{expected_type}-*` connector name.",
+            context={"connector_name": connector_name},
+        )
+    metadata = get_connector_metadata(connector_name)
+    if metadata is None:
+        raise AirbyteConnectorNotRegisteredError(connector_name=connector_name)
+    if metadata.connector_type is not None and metadata.connector_type != expected_type:
+        raise AirbyteLibInputError(
+            message=f"`{connector_name}` is not a {expected_type} connector.",
+            guidance=f"Pass a `{expected_type}-*` connector name.",
+            context={"connector_name": connector_name},
+        )
+    return metadata
 
 
 class CloudConnectionResult(BaseModel):
@@ -876,15 +919,18 @@ def deploy_connector(  # noqa: PLR0913  # Mirrors the API surface.
 
     if custom_definition_id is not None:
         resolved_type = ConnectorType.SOURCE
+        connector_metadata: ConnectorMetadata | None = None
     else:
         assert connector_name is not None
         resolved_type = connector_type or _infer_connector_type_from_name(connector_name)
+        connector_metadata = _validate_registry_connector_name(connector_name, resolved_type)
     if defer_credentials:
         return _deploy_deferred_to_cloud(
             ctx,
             connector_type=resolved_type,
             name=name,
             connector_name=connector_name,
+            connector_metadata=connector_metadata,
             custom_definition_id=custom_definition_id,
             workspace_id=workspace_id,
             config=config,
@@ -944,6 +990,7 @@ def _deploy_deferred_to_cloud(  # noqa: PLR0913
     connector_type: ConnectorType,
     name: str,
     connector_name: str | None,
+    connector_metadata: ConnectorMetadata | None = None,
     custom_definition_id: str | None,
     workspace_id: str | None,
     config: dict | str | None,
@@ -960,14 +1007,12 @@ def _deploy_deferred_to_cloud(  # noqa: PLR0913
         definition_id = custom_definition_id
     else:
         assert connector_name is not None
-        metadata = get_connector_metadata(connector_name)
-        if metadata is None or metadata.definition_id is None:
+        metadata = connector_metadata or _validate_registry_connector_name(
+            connector_name,
+            connector_type,
+        )
+        if metadata.definition_id is None:
             raise AirbyteConnectorNotRegisteredError(connector_name=connector_name)
-        if metadata.connector_type != connector_type:
-            raise AirbyteLibInputError(
-                message=f"`{connector_name}` is not a {connector_type} connector.",
-                guidance=f"Pass a `{connector_type}-*` connector name.",
-            )
         definition_id = metadata.definition_id
     config_dict = resolve_connector_config(config=config)
 
