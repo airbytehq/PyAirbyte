@@ -212,16 +212,10 @@ jobs:
     - name: Delete combined coverage inputs on success
       if: success() && needs.pytest-unit.result == 'success' && needs.pytest-integration.result == 'success'
       continue-on-error: true
-      env:
-        GH_TOKEN: ${{ github.token }}
-      run: |
-        set -euo pipefail
-        ids="$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" \
-          --jq '.artifacts[] | select(.name | startswith("coverage-data-")) | .id')"
-        while IFS= read -r id; do
-          [ -n "$id" ] || continue
-          gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id"
-        done <<< "$ids"
+      uses: geekyeggo/delete-artifact@v6.0.0
+      with:
+        name: coverage-data-*
+        failOnError: false
 
   dependency-analysis:
     name: Dependency Analysis with Deptry
