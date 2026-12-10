@@ -212,7 +212,7 @@ jobs:
     - name: Delete combined coverage inputs on success
       if: success() && needs.pytest-unit.result == 'success' && needs.pytest-integration.result == 'success'
       continue-on-error: true
-      uses: geekyeggo/delete-artifact@v6.0.0
+      uses: geekyeggo/delete-artifact@176a747ab7e287e3ff4787bf8a148716375ca118 # v6.0.0
       with:
         name: coverage-data-*
         failOnError: false
