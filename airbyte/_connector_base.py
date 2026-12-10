@@ -27,6 +27,7 @@ from airbyte_protocol.models import (
 from airbyte import exceptions as exc
 from airbyte._util.connector_info import ConnectorRuntimeInfo
 from airbyte._util.hashing import one_way_hash
+from airbyte._util.schema_validation import validate_config_against_schema
 from airbyte._util.telemetry import (
     EventState,
     log_config_validation_result,
@@ -187,7 +188,7 @@ class ConnectorBase(abc.ABC):
         config = hydrate_secrets(config) if config else self._hydrated_config
 
         try:
-            jsonschema.validate(config, spec.connectionSpecification)
+            validate_config_against_schema(config, spec.connectionSpecification)
             log_config_validation_result(
                 name=self.name,
                 state=EventState.SUCCEEDED,
