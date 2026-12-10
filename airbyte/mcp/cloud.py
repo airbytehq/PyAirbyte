@@ -73,6 +73,7 @@ from airbyte.constants import (
     MCP_CONFIG_CONFIG_API_URL,
     MCP_CONFIG_ORGANIZATION_ID,
     MCP_CONFIG_WORKSPACE_ID,
+    is_hosted_mcp_mode,
 )
 from airbyte.destinations.util import get_noop_destination
 from airbyte.exceptions import (
@@ -109,6 +110,7 @@ from airbyte.mcp._scope import (
 from airbyte.mcp._tool_utils import (
     AIRBYTE_CLOUD_WORKSPACE_ID_IS_SET,
     _insiders_mode,
+    _resolve_transport_bearer_token,
     airbyte_readonly_mode_enabled,
     check_guid_created_in_session,
     delete_guard_disabled,
@@ -665,13 +667,8 @@ def _get_cloud_workspace(
 ) -> CloudWorkspace:
     """Get an authenticated CloudWorkspace.
 
-    Resolves credentials from multiple sources via MCP config args in order:
-    1. HTTP headers (when running as MCP server with HTTP/SSE transport)
-    2. Environment variables
-
-    The ctx parameter provides access to MCP config values that are resolved
-    from HTTP headers or environment variables based on the config args
-    defined in server.py.
+    Uses the caller's verified token in hosted mode and MCP config credentials
+    outside hosted mode.
     """
     client = _get_cloud_client(ctx, organization_id=organization_id)
     resolved_workspace_id = workspace_id or client.resolve_default_workspace_id()
@@ -733,15 +730,31 @@ def _get_cloud_workspace_for_resource(
     return _get_cloud_workspace(ctx)
 
 
+def _resolve_cloud_credentials(ctx: Context) -> tuple[str, str | None, str | None]:
+    """Return the Cloud bearer token, client ID, and client secret for this call."""
+    if is_hosted_mcp_mode():
+        bearer_token = _resolve_transport_bearer_token()
+        if not bearer_token:
+            raise AirbyteLibInputError(
+                message="Hosted MCP Cloud calls require a verified access token.",
+                guidance="Authenticate with the MCP server and retry.",
+            )
+        return bearer_token, None, None
+
+    return (
+        get_mcp_config(ctx, MCP_CONFIG_BEARER_TOKEN),
+        get_mcp_config(ctx, MCP_CONFIG_CLIENT_ID),
+        get_mcp_config(ctx, MCP_CONFIG_CLIENT_SECRET),
+    )
+
+
 def _get_cloud_client(
     ctx: Context,
     *,
     organization_id: str | None = None,
 ) -> CloudClient:
-    """Get an authenticated `CloudClient` from MCP config."""
-    bearer_token = get_mcp_config(ctx, MCP_CONFIG_BEARER_TOKEN)
-    client_id = get_mcp_config(ctx, MCP_CONFIG_CLIENT_ID)
-    client_secret = get_mcp_config(ctx, MCP_CONFIG_CLIENT_SECRET)
+    """Get a `CloudClient` using transport-appropriate credentials and MCP config."""
+    bearer_token, client_id, client_secret = _resolve_cloud_credentials(ctx)
     api_url = get_mcp_config(ctx, MCP_CONFIG_API_URL)
     config_api_url = get_mcp_config(ctx, MCP_CONFIG_CONFIG_API_URL)
     workspace_id = get_mcp_config(ctx, MCP_CONFIG_WORKSPACE_ID)
