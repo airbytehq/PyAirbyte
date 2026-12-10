@@ -55,15 +55,16 @@ jobs:
         # Standardize by removing preceding 'v' char:
         run: UV_DYNAMIC_VERSIONING_BYPASS="${VERSION#v}" uv build
 
-      # PEP 751 lock of the runtime dependencies (plus the `datadog` extra) at
-      # this release's commit. The Cloud MCP image installs exactly these
-      # versions, then the wheel with `--no-deps`, so production runs what CI
-      # tested against `uv.lock`. `--locked` fails if `uv.lock` is stale.
+      # PEP 751 lock of the runtime dependencies (plus the `datadog` and
+      # `firestore` extras) at this release's commit. The Cloud MCP image
+      # installs exactly these versions, then the wheel with `--no-deps`, so
+      # production runs what CI tested against `uv.lock`. `--locked` fails if
+      # `uv.lock` is stale.
       - name: Export pylock.toml
         if: steps.not-ready-draft.outputs.skipped != 'true'
         run: >
           uv export --locked --format pylock.toml
-          --no-dev --no-emit-project --extra datadog
+          --no-dev --no-emit-project --extra datadog --extra firestore
           --output-file dist/pylock.toml
 
       - name: Attach assets and finalize draft
