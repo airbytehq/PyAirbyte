@@ -11,6 +11,7 @@ import math
 import os
 import pkgutil
 import time
+import weakref
 from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -166,12 +167,22 @@ class FirestoreRateLimitStore:
         self._ttl = timedelta(seconds=max(3600, 2 * burst_capacity / self._refill_rate))
         self._client: Any = None
         self._client_lock = asyncio.Lock()
+        self._principal_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
+            weakref.WeakValueDictionary()
+        )
 
     async def consume(self, principal: PrincipalKey) -> float | None:
-        """Read and charge a bucket in a transaction with a one-second timeout."""
-        async with asyncio.timeout(1):
+        """Read and charge a bucket in a transaction with a one-second timeout.
+
+        Each process runs one transaction per principal at a time, because
+        concurrent transactions on one document contend for its lock until they
+        time out.
+        """
+        document_id = principal_digest(principal)
+        principal_lock = self._principal_locks.setdefault(document_id, asyncio.Lock())
+        async with principal_lock, asyncio.timeout(1):
             client = await self._get_client()
-            document = client.collection(self._collection).document(principal_digest(principal))
+            document = client.collection(self._collection).document(document_id)
 
             @self._firestore.async_transactional
             async def charge(transaction: Any) -> float | None:  # noqa: ANN401

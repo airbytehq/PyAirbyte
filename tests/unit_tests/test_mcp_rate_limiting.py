@@ -237,6 +237,49 @@ def test_firestore_shares_atomic_buckets_across_instances(
     import_module.assert_called_with("google.cloud.firestore")
 
 
+def test_firestore_runs_one_transaction_per_principal_per_process(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    in_flight: dict[str, int] = {}
+    peaks: dict[str, int] = {}
+
+    def document(key: str) -> SimpleNamespace:
+        async def get(*, transaction: Mock) -> SimpleNamespace:
+            in_flight[key] = in_flight.get(key, 0) + 1
+            peaks[key] = max(peaks.get(key, 0), in_flight[key])
+            await asyncio.sleep(0.01)
+            in_flight[key] -= 1
+            return SimpleNamespace(
+                read_time=datetime.fromtimestamp(100, UTC), to_dict=lambda: None
+            )
+
+        return SimpleNamespace(get=get)
+
+    client = Mock()
+    client.collection.return_value.document.side_effect = document
+    firestore = SimpleNamespace(
+        AsyncClient=Mock(return_value=client),
+        async_transactional=lambda callback: callback,
+    )
+    monkeypatch.setattr(limits, "import_module", Mock(return_value=firestore))
+    other: limits.PrincipalKey = (ISSUER, "user", "other")
+
+    async def exercise() -> None:
+        store = limits.FirestoreRateLimitStore(
+            requests_per_minute=120, burst_capacity=20, collection="limits"
+        )
+        await asyncio.gather(
+            *(store.consume(principal) for principal in [PRINCIPAL, other] * 5)
+        )
+
+    asyncio.run(exercise())
+    assert peaks == {
+        limits.principal_digest(PRINCIPAL): 1,
+        limits.principal_digest(other): 1,
+    }
+    assert client.collection.return_value.document.call_count == 10
+
+
 def test_shared_store_denial_and_outage_fallback(
     caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
