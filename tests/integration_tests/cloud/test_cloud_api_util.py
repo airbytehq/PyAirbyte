@@ -286,7 +286,7 @@ def test_get_bearer_token(
 @pytest.mark.parametrize(
     "connector_id, connector_type, expect_success",
     [
-        ("f45dd701-d1f0-4e8e-97c4-2b89c40ac928", "source", True),
+        ("ff126a7f-7604-4eac-b574-036c809dc2ee", "source", True),
         # ("......-....-....-............", "destination", True),
     ],
 )
