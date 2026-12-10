@@ -71,7 +71,6 @@ from airbyte.constants import (
     MCP_CONFIG_READONLY_MODE,
     MCP_CONFIG_WORKSPACE_ID,
     MCP_DISABLE_DELETE_GUARD_ENV_VAR,
-    MCP_DISABLE_DELETE_GUARD_HEADER,
     MCP_DOMAINS_DISABLED_ENV_VAR,
     MCP_DOMAINS_ENV_VAR,
     MCP_INSIDERS_ENV_VAR,
@@ -260,7 +259,6 @@ ALLOW_DESTRUCTIVE_TOOLS_CONFIG_ARG = MCPServerConfigArg(
 
 DISABLE_DELETE_GUARD_CONFIG_ARG = MCPServerConfigArg(
     name=MCP_CONFIG_DISABLE_DELETE_GUARD,
-    http_header_key=MCP_DISABLE_DELETE_GUARD_HEADER,
     env_var=MCP_DISABLE_DELETE_GUARD_ENV_VAR,
     default="",
     required=False,
@@ -651,19 +649,9 @@ def destructive_tools_allowed(app_or_ctx: FastMCP | Context) -> bool | None:
     )
 
 
-def delete_guard_disabled(app_or_ctx: FastMCP | Context) -> bool:
-    """Return whether the delete guard is disabled.
-
-    This is controlled by the opt-in `AIRBYTE_CLOUD_MCP_DISABLE_DELETE_GUARD` setting.
-    """
-    return (
-        _resolve_policy(
-            app_or_ctx,
-            MCP_CONFIG_DISABLE_DELETE_GUARD,
-            MCP_DISABLE_DELETE_GUARD_ENV_VAR,
-        )
-        is True
-    )
+def delete_guard_disabled() -> bool:
+    """Return whether the operator has opted out of the delete guard."""
+    return _str_to_bool(os.environ.get(MCP_DISABLE_DELETE_GUARD_ENV_VAR)) is True
 
 
 def _insiders_mode(app_or_ctx: FastMCP | Context) -> bool | None:
