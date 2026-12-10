@@ -147,6 +147,10 @@ class InMemoryRateLimitStore:
             )
 
 
+class _RollbackPendingError(TimeoutError):
+    """The principal's previous Firestore transaction is still rolling back."""
+
+
 class FirestoreRateLimitStore:
     """Shared buckets using one Firestore document per verified principal."""
 
@@ -182,12 +186,13 @@ class FirestoreRateLimitStore:
         """Read and charge a bucket in a transaction, failing after one second.
 
         A timed-out or cancelled transaction finishes its rollback in the
-        background instead of delaying the caller. Until it does, that principal's requests fail
-        fast rather than open a second transaction on the same document.
+        background instead of delaying the caller. Until it does, that
+        principal's requests fail fast rather than open a second transaction on
+        the same document.
         """
         document_id = principal_digest(principal)
         if document_id in self._abandoned:
-            raise TimeoutError
+            raise _RollbackPendingError
         task = asyncio.ensure_future(self._charge(document_id, budget or self._budget))
         try:
             done, _ = await asyncio.wait({task}, timeout=self._TIMEOUT_SECONDS)
@@ -301,6 +306,8 @@ class _FallbackRateLimitStore:
 
         try:
             result = await _consume_with_budget(self._primary, principal, budget)
+        except _RollbackPendingError:
+            pass
         except Exception:
             if self._retry_at is None:
                 self._retry_at = self._clock() + self._COOLDOWN_SECONDS

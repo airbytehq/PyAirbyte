@@ -294,7 +294,7 @@ def test_firestore_timeout_does_not_wait_for_rollback(
         with pytest.raises(TimeoutError):
             await store.consume(PRINCIPAL)
         await asyncio.wait_for(rollback_started.wait(), 1)
-        with pytest.raises(TimeoutError):
+        with pytest.raises(limits._RollbackPendingError):
             await asyncio.wait_for(store.consume(PRINCIPAL), 0.5)
         finish_rollback.set()
         await asyncio.sleep(0)
@@ -341,7 +341,7 @@ def test_cancelled_firestore_call_blocks_principal_until_rollback(
             await caller
         await asyncio.wait_for(rollback_started.wait(), 1)
         assert list(store._abandoned) == [limits.principal_digest(PRINCIPAL)]
-        with pytest.raises(TimeoutError):
+        with pytest.raises(limits._RollbackPendingError):
             await asyncio.wait_for(store.consume(PRINCIPAL), 0.5)
         finish_rollback.set()
         await asyncio.sleep(0)
@@ -395,6 +395,30 @@ def test_queued_requests_skip_primary_once_it_fails() -> None:
     asyncio.run(exercise())
     assert primary.consume.await_count == 1
     assert fallback.consume.await_count == 5
+
+
+def test_pending_rollback_uses_memory_without_opening_breaker() -> None:
+    other: limits.PrincipalKey = (ISSUER, "user", "other")
+
+    async def consume(principal: limits.PrincipalKey) -> float | None:
+        if principal == PRINCIPAL:
+            raise limits._RollbackPendingError
+        return 2
+
+    primary = AsyncMock(spec=limits.RateLimitStore)
+    primary.consume.side_effect = consume
+    fallback = AsyncMock(spec=limits.RateLimitStore)
+    fallback.consume.return_value = None
+    store = limits._FallbackRateLimitStore(primary, fallback)
+
+    async def exercise() -> None:
+        assert await store.consume(PRINCIPAL) is None
+        assert await store.consume(other) == 2
+
+    asyncio.run(exercise())
+    assert store._retry_at is None
+    assert primary.consume.await_count == 2
+    assert fallback.consume.await_count == 1
 
 
 def test_shared_store_denial_and_outage_fallback(
