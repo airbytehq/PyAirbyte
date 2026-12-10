@@ -9,14 +9,13 @@ import json
 import logging
 import math
 import os
-import pkgutil
 import time
 import weakref
 from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from importlib import import_module
-from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from fastmcp.server.dependencies import get_access_token
 from fastmcp.server.middleware import Middleware
@@ -39,10 +38,7 @@ logger = logging.getLogger(__name__)
 RATE_LIMIT_ENABLED_ENV = "AIRBYTE_MCP_RATE_LIMIT_ENABLED"
 RATE_LIMIT_REQUESTS_PER_MINUTE_ENV = "AIRBYTE_MCP_RATE_LIMIT_REQUESTS_PER_MINUTE"
 RATE_LIMIT_BURST_CAPACITY_ENV = "AIRBYTE_MCP_RATE_LIMIT_BURST_CAPACITY"
-RATE_LIMIT_STORE_FACTORY_ENV = "AIRBYTE_MCP_RATE_LIMIT_STORE_FACTORY"
 RATE_LIMIT_FIRESTORE_COLLECTION_ENV = "AIRBYTE_MCP_RATE_LIMIT_FIRESTORE_COLLECTION"
-RATE_LIMIT_FIRESTORE_PROJECT_ENV = "AIRBYTE_MCP_RATE_LIMIT_FIRESTORE_PROJECT"
-RATE_LIMIT_FIRESTORE_DATABASE_ENV = "AIRBYTE_MCP_RATE_LIMIT_FIRESTORE_DATABASE"
 FIRESTORE_PROJECT_ENV = "AIRBYTE_MCP_FIRESTORE_PROJECT"
 FIRESTORE_DATABASE_ENV = "AIRBYTE_MCP_FIRESTORE_DATABASE"
 DEFAULT_FIRESTORE_COLLECTION = "cloud-mcp-rate-limits"
@@ -81,10 +77,6 @@ class RateLimitStore(Protocol):
 
     async def consume(self, principal: PrincipalKey) -> float | None:
         """Return seconds until the next token on denial, or `None` on admission."""
-
-
-class _RateLimitStoreFactory(Protocol):
-    def __call__(self, *, requests_per_minute: int, burst_capacity: int) -> RateLimitStore: ...
 
 
 @dataclass
@@ -334,46 +326,25 @@ def build_tool_rate_limiter(
 def _build_shared_store(
     env: Mapping[str, str], requests_per_minute: int, burst_capacity: int
 ) -> RateLimitStore:
-    factory_spec = env.get(RATE_LIMIT_STORE_FACTORY_ENV, "").strip()
-    if factory_spec:
-        message = (
-            f"{RATE_LIMIT_STORE_FACTORY_ENV} must name an importable 'package.module:callable'."
-        )
-        try:
-            factory = pkgutil.resolve_name(factory_spec)
-        except (ImportError, AttributeError, ValueError) as exc:
-            raise ValueError(message) from exc
-        if not callable(factory):
-            raise ValueError(message)
-        store = cast("_RateLimitStoreFactory", factory)(
-            requests_per_minute=requests_per_minute, burst_capacity=burst_capacity
-        )
-        logger.info("MCP tool rate limiting is configured with store factory %s.", factory_spec)
-        return store
-
     collection = env.get(RATE_LIMIT_FIRESTORE_COLLECTION_ENV, "").strip()
-    database = env.get(RATE_LIMIT_FIRESTORE_DATABASE_ENV, "").strip()
-    configured_database = env.get(FIRESTORE_DATABASE_ENV, "").strip()
-    project = (
-        env.get(RATE_LIMIT_FIRESTORE_PROJECT_ENV, "").strip()
-        or env.get(FIRESTORE_PROJECT_ENV, "").strip()
-    )
-    if not (collection or database or configured_database or project):
+    database = env.get(FIRESTORE_DATABASE_ENV, "").strip()
+    project = env.get(FIRESTORE_PROJECT_ENV, "").strip()
+    if not (collection or database or project):
         raise ValueError(
             "Hosted MCP rate limiting requires a shared store. Set "
-            f"{RATE_LIMIT_FIRESTORE_DATABASE_ENV}, {FIRESTORE_DATABASE_ENV}, "
-            f"or {RATE_LIMIT_STORE_FACTORY_ENV}; or set {RATE_LIMIT_ENABLED_ENV}=false."
+            f"{FIRESTORE_DATABASE_ENV} or {FIRESTORE_PROJECT_ENV}, "
+            f"or set {RATE_LIMIT_ENABLED_ENV}=false."
         )
     store = FirestoreRateLimitStore(
         requests_per_minute=requests_per_minute,
         burst_capacity=burst_capacity,
         collection=collection or DEFAULT_FIRESTORE_COLLECTION,
         project=project or None,
-        database=database or configured_database or None,
+        database=database or None,
     )
     logger.info(
         "MCP tool rate limiting is configured with Firestore collection %s in database %s.",
         collection or DEFAULT_FIRESTORE_COLLECTION,
-        database or configured_database or "(default)",
+        database or "(default)",
     )
     return store

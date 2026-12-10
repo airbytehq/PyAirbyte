@@ -226,8 +226,8 @@ def test_main_installs_rate_limiter_before_identity(
     monkeypatch: pytest.MonkeyPatch, enabled: bool
 ) -> None:
     from airbyte.mcp._rate_limiting import (
+        FIRESTORE_DATABASE_ENV,
         RATE_LIMIT_ENABLED_ENV,
-        RATE_LIMIT_FIRESTORE_DATABASE_ENV,
         ToolRateLimitMiddleware,
     )
     from airbyte.mcp._user_identity import AirbyteUserMiddleware
@@ -235,7 +235,7 @@ def test_main_installs_rate_limiter_before_identity(
     monkeypatch.setattr(http_main, "_require_http_auth", lambda auth: auth)
     monkeypatch.delenv(RATE_LIMIT_ENABLED_ENV, raising=False)
     if enabled:
-        monkeypatch.setenv(RATE_LIMIT_FIRESTORE_DATABASE_ENV, "test-db")
+        monkeypatch.setenv(FIRESTORE_DATABASE_ENV, "test-db")
         monkeypatch.setattr(
             "airbyte.mcp._rate_limiting.import_module", lambda _: object()
         )
@@ -270,10 +270,7 @@ def test_main_refuses_to_serve_without_shared_store(
     monkeypatch.setattr(http_main, "_require_http_auth", lambda auth: auth)
     for key in (
         _rate_limiting.RATE_LIMIT_ENABLED_ENV,
-        _rate_limiting.RATE_LIMIT_STORE_FACTORY_ENV,
         _rate_limiting.RATE_LIMIT_FIRESTORE_COLLECTION_ENV,
-        _rate_limiting.RATE_LIMIT_FIRESTORE_PROJECT_ENV,
-        _rate_limiting.RATE_LIMIT_FIRESTORE_DATABASE_ENV,
         _rate_limiting.FIRESTORE_PROJECT_ENV,
         _rate_limiting.FIRESTORE_DATABASE_ENV,
     ):

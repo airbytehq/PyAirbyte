@@ -45,20 +45,15 @@ Environment variables:
   principal. Defaults to 120.
 - `AIRBYTE_MCP_RATE_LIMIT_BURST_CAPACITY`: Requests allowed in an immediate burst
   per principal. Defaults to 20. The two numeric settings take positive integers.
-- `AIRBYTE_MCP_RATE_LIMIT_STORE_FACTORY`: Optional `package.module:callable`
-  that accepts `requests_per_minute` and `burst_capacity` and returns a rate
-  limit store. Takes precedence over Firestore configuration.
-- `AIRBYTE_MCP_RATE_LIMIT_FIRESTORE_COLLECTION`: Enable shared Firestore
-  buckets in a dedicated collection. Defaults to `cloud-mcp-rate-limits`
-  when a Firestore project or database is configured.
-- `AIRBYTE_MCP_RATE_LIMIT_FIRESTORE_PROJECT` and
-  `AIRBYTE_MCP_RATE_LIMIT_FIRESTORE_DATABASE`: Optional overrides for the
-  shared `AIRBYTE_MCP_FIRESTORE_PROJECT` and `AIRBYTE_MCP_FIRESTORE_DATABASE`
-  settings (otherwise inferred project and default database). Firestore
-  uses Application Default Credentials and requires the
-  `google-cloud-firestore` package. On shared-store errors, the limiter
-  temporarily uses per-process in-memory buckets. Enable a Firestore TTL policy
-  on the rate-limit collection's `expires_at` field to delete inactive buckets.
+- `AIRBYTE_MCP_RATE_LIMIT_FIRESTORE_COLLECTION`: Firestore collection for the
+  shared rate-limit buckets. Defaults to `cloud-mcp-rate-limits`. The buckets
+  live in the Firestore database named by `AIRBYTE_MCP_FIRESTORE_PROJECT` and
+  `AIRBYTE_MCP_FIRESTORE_DATABASE`, which the OAuth state store also reads;
+  set at least one of the three. Firestore uses Application Default
+  Credentials and requires the `google-cloud-firestore` package. On
+  shared-store errors, the limiter temporarily uses per-process in-memory
+  buckets. Enable a Firestore TTL policy on the rate-limit collection's
+  `expires_at` field to delete inactive buckets.
 - `AIRBYTE_MCP_LOG_FORMAT`: log output format, case-insensitive. Valid values:
   - `text` (default; also used when unset or blank): leaves the existing
     console logging untouched. Root loggers use the handler `airbyte_cdk`
