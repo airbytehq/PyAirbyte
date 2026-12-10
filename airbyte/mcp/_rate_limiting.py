@@ -38,6 +38,7 @@ logger = logging.getLogger(__name__)
 RATE_LIMIT_ENABLED_ENV = "AIRBYTE_MCP_RATE_LIMIT_ENABLED"
 RATE_LIMIT_REQUESTS_PER_MINUTE_ENV = "AIRBYTE_MCP_RATE_LIMIT_REQUESTS_PER_MINUTE"
 RATE_LIMIT_BURST_CAPACITY_ENV = "AIRBYTE_MCP_RATE_LIMIT_BURST_CAPACITY"
+LAUNCHDARKLY_SDK_KEY_ENV = "AIRBYTE_MCP_LAUNCHDARKLY_SDK_KEY"
 RATE_LIMIT_FIRESTORE_COLLECTION_ENV = "AIRBYTE_MCP_RATE_LIMIT_FIRESTORE_COLLECTION"
 FIRESTORE_PROJECT_ENV = "AIRBYTE_MCP_FIRESTORE_PROJECT"
 FIRESTORE_DATABASE_ENV = "AIRBYTE_MCP_FIRESTORE_DATABASE"
@@ -48,6 +49,12 @@ DEFAULT_MAX_PRINCIPALS = 4096
 _APPLICATION_REALM_SUFFIX = "/realms/_airbyte-application-clients"
 
 PrincipalKey = tuple[str, Literal["user", "application"], str]
+
+
+@dataclass(frozen=True)
+class _Budget:
+    requests_per_minute: int
+    burst_capacity: int
 
 
 def _claim(token: AccessToken, name: str) -> str | None:
@@ -75,7 +82,9 @@ def principal_digest(principal: PrincipalKey) -> str:
 class RateLimitStore(Protocol):
     """Atomically charge one request to a principal's bucket."""
 
-    async def consume(self, principal: PrincipalKey) -> float | None:
+    async def consume(
+        self, principal: PrincipalKey, *, budget: _Budget | None = None
+    ) -> float | None:
         """Return seconds until the next token on denial, or `None` on admission."""
 
 
@@ -110,26 +119,31 @@ class InMemoryRateLimitStore:
     ) -> None:
         if requests_per_minute < 1 or burst_capacity < 1 or max_principals < 1:
             raise ValueError("Rate, burst capacity, and principal capacity must be positive.")
-        self._refill_rate = requests_per_minute / 60
-        self._capacity = burst_capacity
+        self._budget = _Budget(requests_per_minute, burst_capacity)
         self._max_principals = max_principals
         self._clock = clock
         self._buckets: OrderedDict[PrincipalKey, _Bucket] = OrderedDict()
         self._lock = asyncio.Lock()
 
-    async def consume(self, principal: PrincipalKey) -> float | None:
+    async def consume(
+        self, principal: PrincipalKey, *, budget: _Budget | None = None
+    ) -> float | None:
         """Refill and charge a bucket under a single lock."""
+        budget = budget or self._budget
         async with self._lock:
             now = self._clock()
             bucket = self._buckets.get(principal)
             if bucket is None:
                 if len(self._buckets) >= self._max_principals:
                     self._buckets.popitem(last=False)
-                bucket = self._buckets[principal] = _Bucket(float(self._capacity), now)
+                bucket = self._buckets[principal] = _Bucket(float(budget.burst_capacity), now)
             else:
                 self._buckets.move_to_end(principal)
             return _charge_bucket(
-                bucket, now=now, refill_rate=self._refill_rate, capacity=self._capacity
+                bucket,
+                now=now,
+                refill_rate=budget.requests_per_minute / 60,
+                capacity=budget.burst_capacity,
             )
 
 
@@ -157,14 +171,14 @@ class FirestoreRateLimitStore:
         self._collection = collection
         self._project = project
         self._database = database
-        self._refill_rate = requests_per_minute / 60
-        self._capacity = burst_capacity
-        self._ttl = timedelta(seconds=max(3600, 2 * burst_capacity / self._refill_rate))
+        self._budget = _Budget(requests_per_minute, burst_capacity)
         self._client: Any = None
         self._client_lock = asyncio.Lock()
         self._abandoned: dict[str, asyncio.Task[float | None]] = {}
 
-    async def consume(self, principal: PrincipalKey) -> float | None:
+    async def consume(
+        self, principal: PrincipalKey, *, budget: _Budget | None = None
+    ) -> float | None:
         """Read and charge a bucket in a transaction, failing after one second.
 
         A timed-out transaction finishes its rollback in the background instead
@@ -174,7 +188,7 @@ class FirestoreRateLimitStore:
         document_id = principal_digest(principal)
         if document_id in self._abandoned:
             raise TimeoutError
-        task = asyncio.ensure_future(self._charge(document_id))
+        task = asyncio.ensure_future(self._charge(document_id, budget or self._budget))
         try:
             done, _ = await asyncio.wait({task}, timeout=self._TIMEOUT_SECONDS)
         except asyncio.CancelledError:
@@ -192,7 +206,9 @@ class FirestoreRateLimitStore:
         if not task.cancelled():
             task.exception()
 
-    async def _charge(self, document_id: str) -> float | None:
+    async def _charge(self, document_id: str, budget: _Budget) -> float | None:
+        capacity = budget.burst_capacity
+        refill_rate = budget.requests_per_minute / 60
         client = await self._get_client()
         document = client.collection(self._collection).document(document_id)
 
@@ -204,18 +220,17 @@ class FirestoreRateLimitStore:
             bucket = (
                 _Bucket(data["tokens"], data["updated_at"])
                 if data is not None
-                else _Bucket(float(self._capacity), now)
+                else _Bucket(float(capacity), now)
             )
-            delay = _charge_bucket(
-                bucket, now=now, refill_rate=self._refill_rate, capacity=self._capacity
-            )
+            delay = _charge_bucket(bucket, now=now, refill_rate=refill_rate, capacity=capacity)
             if delay is None:
+                ttl = timedelta(seconds=max(3600, 2 * capacity / refill_rate))
                 transaction.set(
                     document,
                     {
                         "tokens": bucket.tokens,
                         "updated_at": bucket.updated_at,
-                        "expires_at": datetime.fromtimestamp(now, UTC) + self._ttl,
+                        "expires_at": datetime.fromtimestamp(now, UTC) + ttl,
                     },
                 )
             return delay
@@ -264,21 +279,25 @@ class _FallbackRateLimitStore:
             self._probe_in_progress or self._clock() < self._retry_at
         )
 
-    async def consume(self, principal: PrincipalKey) -> float | None:
+    async def consume(
+        self, principal: PrincipalKey, *, budget: _Budget | None = None
+    ) -> float | None:
         if self._primary_paused():
-            return await self._fallback.consume(principal)
+            return await _consume_with_budget(self._fallback, principal, budget)
         async with self._principal_locks.setdefault(principal, asyncio.Lock()):
-            return await self._consume_with_breaker(principal)
+            return await self._consume_with_breaker(principal, budget)
 
-    async def _consume_with_breaker(self, principal: PrincipalKey) -> float | None:
+    async def _consume_with_breaker(
+        self, principal: PrincipalKey, budget: _Budget | None
+    ) -> float | None:
         probing = self._retry_at is not None
         if self._primary_paused():
-            return await self._fallback.consume(principal)
+            return await _consume_with_budget(self._fallback, principal, budget)
         if probing:
             self._probe_in_progress = True
 
         try:
-            result = await self._primary.consume(principal)
+            result = await _consume_with_budget(self._primary, principal, budget)
         except Exception:
             if self._retry_at is None:
                 self._retry_at = self._clock() + self._COOLDOWN_SECONDS
@@ -292,14 +311,77 @@ class _FallbackRateLimitStore:
         finally:
             if probing:
                 self._probe_in_progress = False
-        return await self._fallback.consume(principal)
+        return await _consume_with_budget(self._fallback, principal, budget)
+
+
+async def _consume_with_budget(
+    store: RateLimitStore, principal: PrincipalKey, budget: _Budget | None
+) -> float | None:
+    if budget is None:
+        return await store.consume(principal)
+    return await store.consume(principal, budget=budget)
+
+
+class _LaunchDarklyRateLimitConfig:
+    def __init__(self, sdk_key: str, *, enabled: bool, budget: _Budget) -> None:
+        try:
+            sdk = import_module("ldclient")
+            config = import_module("ldclient.config")
+        except ImportError as exc:
+            raise ValueError(
+                f"{LAUNCHDARKLY_SDK_KEY_ENV} requires the launchdarkly-server-sdk package."
+            ) from exc
+        self._client = sdk.LDClient(config.Config(sdk_key, send_events=False), start_wait=0)
+        self._context = sdk.Context
+        self._enabled = enabled
+        self._budget = budget
+        logger.info("LaunchDarkly is configured for MCP tool rate limits.")
+
+    def _variation(self, name: str, context: object, *, default: bool | int) -> object:
+        try:
+            return self._client.variation(name, context, default)
+        except Exception:
+            return default
+
+    def _positive_int(self, name: str, context: object, default: int) -> int:
+        value = self._variation(name, context, default=default)
+        return (
+            value
+            if isinstance(value, int) and not isinstance(value, bool) and value > 0
+            else default
+        )
+
+    def budget_for(self, principal: PrincipalKey) -> _Budget | None:
+        try:
+            context = (
+                self._context.builder(principal_digest(principal))
+                .kind("user")
+                .anonymous(anonymous=True)
+                .build()
+            )
+        except Exception:
+            return self._budget if self._enabled else None
+        enabled = self._variation("mcp-rate-limit-enabled", context, default=self._enabled)
+        if not (enabled if isinstance(enabled, bool) else self._enabled):
+            return None
+        return _Budget(
+            self._positive_int(
+                "mcp-rate-limit-requests-per-minute", context, self._budget.requests_per_minute
+            ),
+            self._positive_int(
+                "mcp-rate-limit-burst-capacity", context, self._budget.burst_capacity
+            ),
+        )
 
 
 class ToolRateLimitMiddleware(Middleware):
     """Charge tool calls and listings backed by a verified principal."""
 
-    def __init__(self, store: RateLimitStore) -> None:
+    def __init__(
+        self, store: RateLimitStore, *, config: _LaunchDarklyRateLimitConfig | None = None
+    ) -> None:
         self._store = store
+        self._config = config
 
     async def on_call_tool(
         self,
@@ -322,8 +404,13 @@ class ToolRateLimitMiddleware(Middleware):
     async def _charge_request(self) -> None:
         principal = verified_principal_key(get_access_token())
         if principal is not None:
+            budget = None
+            if self._config is not None:
+                budget = self._config.budget_for(principal)
+                if budget is None:
+                    return
             try:
-                retry_after = await self._store.consume(principal)
+                retry_after = await _consume_with_budget(self._store, principal, budget)
             except Exception:
                 logger.warning("MCP tool rate-limit store unavailable; allowing request.")
             else:
@@ -350,7 +437,9 @@ def build_tool_rate_limiter(
 ) -> ToolRateLimitMiddleware | None:
     """Build the default hosted middleware unless rate limiting is disabled."""
     source = os.environ if env is None else env
-    if not _str_to_bool(source.get(RATE_LIMIT_ENABLED_ENV), default=True):
+    enabled = _str_to_bool(source.get(RATE_LIMIT_ENABLED_ENV), default=False)
+    sdk_key = source.get(LAUNCHDARKLY_SDK_KEY_ENV, "").strip()
+    if not enabled and not sdk_key:
         logger.info("MCP tool rate limiting is disabled.")
         return None
     requests_per_minute = _positive_env_int(
@@ -363,7 +452,14 @@ def build_tool_rate_limiter(
     memory = InMemoryRateLimitStore(
         requests_per_minute=requests_per_minute, burst_capacity=burst_capacity
     )
-    return ToolRateLimitMiddleware(_FallbackRateLimitStore(primary, memory))
+    config = (
+        _LaunchDarklyRateLimitConfig(
+            sdk_key, enabled=enabled, budget=_Budget(requests_per_minute, burst_capacity)
+        )
+        if sdk_key
+        else None
+    )
+    return ToolRateLimitMiddleware(_FallbackRateLimitStore(primary, memory), config=config)
 
 
 def _build_shared_store(
@@ -376,7 +472,7 @@ def _build_shared_store(
         raise ValueError(
             "Hosted MCP rate limiting requires a shared store. Set "
             f"{FIRESTORE_DATABASE_ENV} or {FIRESTORE_PROJECT_ENV}, "
-            f"or set {RATE_LIMIT_ENABLED_ENV}=false."
+            f"or set {RATE_LIMIT_ENABLED_ENV}=false and unset {LAUNCHDARKLY_SDK_KEY_ENV}."
         )
     store = FirestoreRateLimitStore(
         requests_per_minute=requests_per_minute,

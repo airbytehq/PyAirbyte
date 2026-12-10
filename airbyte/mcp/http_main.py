@@ -39,12 +39,18 @@ Environment variables:
 - `AIRBYTE_MCP_HTTP_HOST`: Host interface to bind for the HTTP server. Defaults
   to `0.0.0.0`.
 - `AIRBYTE_MCP_RATE_LIMIT_ENABLED`: Rate limit authenticated tool calls and tool
-  listings against a shared budget. Defaults to on and requires a shared store;
-  set to `false` to disable.
+  listings against a shared budget. Defaults to off. Set to `true` to enable
+  without LaunchDarkly; enabling requires a configured shared store.
 - `AIRBYTE_MCP_RATE_LIMIT_REQUESTS_PER_MINUTE`: Sustained requests per verified
   principal. Defaults to 120.
 - `AIRBYTE_MCP_RATE_LIMIT_BURST_CAPACITY`: Requests allowed in an immediate burst
   per principal. Defaults to 20. The two numeric settings take positive integers.
+- `AIRBYTE_MCP_LAUNCHDARKLY_SDK_KEY`: Optional server-side SDK key. Requires
+  `launchdarkly-server-sdk` and a configured Firestore store, even when the
+  local enabled default is false. The flags `mcp-rate-limit-enabled`,
+  `mcp-rate-limit-requests-per-minute`, and `mcp-rate-limit-burst-capacity`
+  override the corresponding environment settings per request. Unavailable
+  or invalid flag values fall back to the environment settings.
 - `AIRBYTE_MCP_RATE_LIMIT_FIRESTORE_COLLECTION`: Firestore collection for the
   shared rate-limit buckets. Defaults to `cloud-mcp-rate-limits`. The buckets
   live in the Firestore database named by `AIRBYTE_MCP_FIRESTORE_PROJECT` and

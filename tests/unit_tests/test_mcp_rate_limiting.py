@@ -99,6 +99,7 @@ def test_configuration(
     monkeypatch.setattr(limits, "FirestoreRateLimitStore", create_store)
     middleware = limits.build_tool_rate_limiter({
         **env,
+        limits.RATE_LIMIT_ENABLED_ENV: "true",
         limits.FIRESTORE_DATABASE_ENV: "test-db",
     })
     assert middleware is not None
@@ -122,7 +123,10 @@ def test_configuration(
 @pytest.mark.parametrize("value", ["0", "-1", "not-a-number"])
 def test_invalid_configuration(key: str, value: str) -> None:
     with pytest.raises(ValueError, match=key):
-        limits.build_tool_rate_limiter({key: value})
+        limits.build_tool_rate_limiter({
+            limits.RATE_LIMIT_ENABLED_ENV: "true",
+            key: value,
+        })
     assert (
         limits.build_tool_rate_limiter({
             limits.RATE_LIMIT_ENABLED_ENV: " Off ",
@@ -219,6 +223,11 @@ def test_firestore_shares_atomic_buckets_across_instances(
         assert await stores[0].consume(PRINCIPAL) == 0.25
         now += 0.25
         assert await stores[1].consume(PRINCIPAL) is None
+        now += 0.5
+        override = limits._Budget(240, 2)
+        assert await stores[0].consume(PRINCIPAL, budget=override) is None
+        assert await stores[1].consume(PRINCIPAL, budget=override) is None
+        assert await stores[0].consume(PRINCIPAL, budget=override) == 0.25
 
     asyncio.run(exercise())
     assert writes == [
@@ -232,9 +241,19 @@ def test_firestore_shares_atomic_buckets_across_instances(
             "updated_at": 100.5,
             "expires_at": datetime.fromtimestamp(100.5, UTC) + timedelta(hours=1),
         },
+        {
+            "tokens": 1,
+            "updated_at": 101,
+            "expires_at": datetime.fromtimestamp(101, UTC) + timedelta(hours=1),
+        },
+        {
+            "tokens": 0,
+            "updated_at": 101,
+            "expires_at": datetime.fromtimestamp(101, UTC) + timedelta(hours=1),
+        },
     ]
     assert all("caller" not in key and len(key) == 64 for key in documents)
-    assert client.transaction.call_count == 4
+    assert client.transaction.call_count == 7
     assert client.collection.call_args.args == ("limits",)
     assert firestore.AsyncClient.call_count == 2
     firestore.AsyncClient.assert_called_with(
@@ -421,12 +440,15 @@ def test_shared_store_configuration(
     with pytest.raises(
         ValueError, match=f"{limits.RATE_LIMIT_ENABLED_ENV}=false"
     ) as error:
-        limits.build_tool_rate_limiter({})
+        limits.build_tool_rate_limiter({limits.RATE_LIMIT_ENABLED_ENV: "true"})
     assert limits.FIRESTORE_DATABASE_ENV in str(error.value)
     firestore.assert_not_called()
     assert not caplog.records
     assert (
-        limits.build_tool_rate_limiter({limits.FIRESTORE_DATABASE_ENV: "oauth-db"})
+        limits.build_tool_rate_limiter({
+            limits.RATE_LIMIT_ENABLED_ENV: "true",
+            limits.FIRESTORE_DATABASE_ENV: "oauth-db",
+        })
         is not None
     )
     firestore.assert_called_once_with(
@@ -440,6 +462,7 @@ def test_shared_store_configuration(
         "Firestore collection cloud-mcp-rate-limits in database oauth-db" in caplog.text
     )
     env = {
+        limits.RATE_LIMIT_ENABLED_ENV: "true",
         limits.RATE_LIMIT_FIRESTORE_COLLECTION_ENV: "limits",
         limits.FIRESTORE_PROJECT_ENV: "oauth-project",
         limits.FIRESTORE_DATABASE_ENV: "oauth-db",
@@ -463,7 +486,10 @@ def test_firestore_project_only_configuration(monkeypatch: pytest.MonkeyPatch) -
     firestore = Mock()
     monkeypatch.setattr(limits, "FirestoreRateLimitStore", firestore)
     assert (
-        limits.build_tool_rate_limiter({limits.FIRESTORE_PROJECT_ENV: "rate-project"})
+        limits.build_tool_rate_limiter({
+            limits.RATE_LIMIT_ENABLED_ENV: "true",
+            limits.FIRESTORE_PROJECT_ENV: "rate-project",
+        })
         is not None
     )
     firestore.assert_called_once_with(
@@ -481,7 +507,134 @@ def test_missing_optional_firestore_dependency(monkeypatch: pytest.MonkeyPatch) 
         RuntimeError, match="requires the google-cloud-firestore package"
     ):
         limits.build_tool_rate_limiter({
-            limits.RATE_LIMIT_FIRESTORE_COLLECTION_ENV: "limits"
+            limits.RATE_LIMIT_ENABLED_ENV: "true",
+            limits.RATE_LIMIT_FIRESTORE_COLLECTION_ENV: "limits",
+        })
+
+
+@pytest.fixture
+def launchdarkly_sdk(monkeypatch: pytest.MonkeyPatch) -> tuple[Mock, Mock]:
+    sdk = Mock()
+    builder = sdk.Context.builder.return_value
+    builder.kind.return_value = builder
+    builder.anonymous.return_value = builder
+    config = Mock()
+    modules = {"ldclient": sdk, "ldclient.config": config}
+    monkeypatch.setattr(limits, "import_module", modules.__getitem__)
+    return sdk, config
+
+
+@pytest.mark.parametrize("unreachable", [False, True])
+def test_launchdarkly_request_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+    launchdarkly_sdk: tuple[Mock, Mock],
+    unreachable: bool,
+) -> None:
+    sdk, config = launchdarkly_sdk
+    flags = {
+        "mcp-rate-limit-requests-per-minute": 60,
+        "mcp-rate-limit-burst-capacity": 1,
+    }
+    now = 0.0
+    client = sdk.LDClient.return_value
+    client.variation.side_effect = lambda name, _context, default: flags.get(
+        name, default
+    )
+    memory_class = limits.InMemoryRateLimitStore
+    memory = memory_class(requests_per_minute=120, burst_capacity=20, clock=lambda: now)
+    shared = AsyncMock(spec=limits.RateLimitStore)
+    shared.consume.side_effect = OSError() if unreachable else memory.consume
+    monkeypatch.setattr(limits, "FirestoreRateLimitStore", Mock(return_value=shared))
+    monkeypatch.setattr(limits, "InMemoryRateLimitStore", Mock(return_value=memory))
+    token = _token({"iss": ISSUER, "sub": "caller", "email": "caller@example.test"})
+    monkeypatch.setattr(limits, "get_access_token", lambda: token)
+    limiter = limits.build_tool_rate_limiter({
+        limits.LAUNCHDARKLY_SDK_KEY_ENV: "synthetic-sdk-key",
+        limits.FIRESTORE_DATABASE_ENV: "test-db",
+    })
+    assert limiter is not None
+    context = MiddlewareContext(message=CallToolRequestParams(name="tool"))
+    call_next = AsyncMock()
+
+    async def exercise() -> None:
+        nonlocal now
+        await limiter.on_call_tool(context, call_next)
+        shared.consume.assert_not_awaited()
+        flags["mcp-rate-limit-enabled"] = True
+        await limiter.on_call_tool(context, call_next)
+        with pytest.raises(MCPError, match="Retry in 1s"):
+            await limiter.on_call_tool(context, call_next)
+        now += 0.5
+        flags["mcp-rate-limit-requests-per-minute"] = 240
+        flags["mcp-rate-limit-burst-capacity"] = 2
+        await limiter.on_call_tool(context, call_next)
+        await limiter.on_call_tool(context, call_next)
+        with pytest.raises(MCPError, match="Retry in 1s"):
+            await limiter.on_call_tool(context, call_next)
+        flags["mcp-rate-limit-enabled"] = False
+        await limiter.on_call_tool(context, call_next)
+
+    asyncio.run(exercise())
+    assert call_next.await_count == 5
+    assert shared.consume.await_count == (1 if unreachable else 5)
+    config.Config.assert_called_once_with("synthetic-sdk-key", send_events=False)
+    sdk.LDClient.assert_called_once_with(config.Config.return_value, start_wait=0)
+    builder = sdk.Context.builder
+    assert builder.call_count == 7
+    for call in builder.call_args_list:
+        assert call.args == (limits.principal_digest(PRINCIPAL),)
+        assert not call.kwargs
+    assert builder.return_value.kind.call_args.args == ("user",)
+    builder.return_value.anonymous.assert_called_with(anonymous=True)
+    assert all(
+        call.args[1] is builder.return_value.build.return_value
+        for call in client.variation.call_args_list
+    )
+    assert "caller" not in repr(client.variation.call_args_list)
+    assert token.token not in repr(client.variation.call_args_list)
+
+
+@pytest.mark.parametrize("invalid", [None, False, 0, -1, 2.5, "60"])
+def test_launchdarkly_invalid_variations_use_env_defaults(
+    launchdarkly_sdk: tuple[Mock, Mock], invalid: object
+) -> None:
+    sdk, _ = launchdarkly_sdk
+    sdk.LDClient.return_value.variation.side_effect = (
+        lambda name, _context, _default: True
+        if name == "mcp-rate-limit-enabled"
+        else invalid
+    )
+    budget = limits._Budget(80, 7)
+    config = limits._LaunchDarklyRateLimitConfig(
+        "test-key", enabled=True, budget=budget
+    )
+    assert config.budget_for(PRINCIPAL) == budget
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_launchdarkly_errors_use_env_defaults(
+    launchdarkly_sdk: tuple[Mock, Mock], enabled: bool
+) -> None:
+    sdk, _ = launchdarkly_sdk
+    sdk.LDClient.return_value.variation.side_effect = RuntimeError("unavailable")
+    budget = limits._Budget(80, 7)
+    config = limits._LaunchDarklyRateLimitConfig(
+        "test-key", enabled=enabled, budget=budget
+    )
+    assert config.budget_for(PRINCIPAL) == (budget if enabled else None)
+
+
+def test_missing_optional_launchdarkly_dependency(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(limits, "FirestoreRateLimitStore", Mock())
+    monkeypatch.setattr(limits, "import_module", Mock(side_effect=ImportError))
+    with pytest.raises(
+        ValueError, match="requires the launchdarkly-server-sdk package"
+    ):
+        limits.build_tool_rate_limiter({
+            limits.FIRESTORE_DATABASE_ENV: "test-db",
+            limits.LAUNCHDARKLY_SDK_KEY_ENV: "test-key",
         })
 
 
