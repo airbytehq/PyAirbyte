@@ -329,7 +329,8 @@ class _LaunchDarklyRateLimitConfig:
             config = import_module("ldclient.config")
         except ImportError as exc:
             raise ValueError(
-                f"{LAUNCHDARKLY_SDK_KEY_ENV} requires the launchdarkly-server-sdk package."
+                f"{LAUNCHDARKLY_SDK_KEY_ENV} requires the launchdarkly-server-sdk package. "
+                "Install it with `pip install 'airbyte[launchdarkly]'`."
             ) from exc
         self._client = sdk.LDClient(config.Config(sdk_key, send_events=False), start_wait=0)
         self._context = sdk.Context

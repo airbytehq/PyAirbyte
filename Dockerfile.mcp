@@ -11,7 +11,7 @@ WORKDIR /app
 COPY pyproject.toml uv.lock README.md /app/
 COPY airbyte/ /app/airbyte/
 
-RUN uv sync --frozen --no-dev --extra firestore
+RUN uv sync --frozen --no-dev --extra firestore --extra launchdarkly
 
 RUN useradd -m -u 10001 appuser \
     && chown -R appuser:appuser /app

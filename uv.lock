@@ -213,6 +213,9 @@ datadog = [
 firestore = [
     { name = "google-cloud-firestore" },
 ]
+launchdarkly = [
+    { name = "launchdarkly-server-sdk" },
+]
 
 [package.dev-dependencies]
 dev = [
@@ -261,6 +264,7 @@ requires-dist = [
     { name = "httpx" },
     { name = "jinja2" },
     { name = "jsonschema", specifier = ">=4.18.0,<5.0" },
+    { name = "launchdarkly-server-sdk", marker = "extra == 'launchdarkly'", specifier = ">=9.0.0,<10.0" },
     { name = "mcp" },
     { name = "opentelemetry-exporter-otlp-proto-http", specifier = "==1.39.1" },
     { name = "opentelemetry-instrumentation-requests", specifier = "==0.60b1" },
@@ -290,7 +294,7 @@ requires-dist = [
     { name = "uuid7", specifier = ">=0.1.0,<1.0" },
     { name = "uv", specifier = ">=0.5.0,<0.9.0" },
 ]
-provides-extras = ["datadog", "firestore"]
+provides-extras = ["datadog", "firestore", "launchdarkly"]
 
 [package.metadata.requires-dev]
 dev = [
@@ -2392,6 +2396,34 @@ wheels = [
 ]
 
 [[package]]
+name = "launchdarkly-eventsource"
+version = "1.7.4"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "urllib3" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/ac/6c/60862f8143c8185e953410b30125ff37ce4720fac2042771ca00f115f840/launchdarkly_eventsource-1.7.4.tar.gz", hash = "sha256:0a608da152a53bd05f5b4a2486828f21d48cd25a56986e36a8e47a8e9975e309", size = 46060, upload-time = "2026-10-19T15:27:17.989Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/8c/e3/6dae165ff56bba3ad4fc76b2aa8c4606c577d2e33a9053dc147b03b045b6/launchdarkly_eventsource-1.7.4-py3-none-any.whl", hash = "sha256:42bbaee1741675199be193d99229ecb710a94089e74fc68b8c4edb90cddbdc5e", size = 29560, upload-time = "2026-10-19T15:27:16.988Z" },
+]
+
+[[package]]
+name = "launchdarkly-server-sdk"
+version = "9.21.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "certifi" },
+    { name = "launchdarkly-eventsource" },
+    { name = "pyrfc3339" },
+    { name = "semver" },
+    { name = "urllib3" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/dc/8f/19f0d703c84a9cfa5006557c99af2bac9bc03cd52c1b03eda7843d4faee4/launchdarkly_server_sdk-9.21.1.tar.gz", hash = "sha256:385d53fd1c3b7b87fd4ff5bf6015767784219ec98341bcb6341b16ab86f02676", size = 523719, upload-time = "2026-12-01T14:45:55.576Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/cc/64/eba8ba1d9ac2ea8a6d5e71b2a3261c28f6d4e96185fd019fb590fe671d77/launchdarkly_server_sdk-9.21.1-py3-none-any.whl", hash = "sha256:b042fe83982c439f2dd9c58f2f879d02a1ccb699ccd097e8dbb076d1c74ea3df", size = 326157, upload-time = "2026-12-01T14:45:54.419Z" },
+]
+
+[[package]]
 name = "logfire"
 version = "4.19.0"
 source = { registry = "https://pypi.org/simple" }
@@ -3991,6 +4023,15 @@ wheels = [
 ]
 
 [[package]]
+name = "pyrfc3339"
+version = "2.1.2"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/ab/b1/4c4a57a07bacead52ee3f16e8297dbcc84956592f6f7be8d89ba4302c668/pyrfc3339-2.1.2.tar.gz", hash = "sha256:87a8c8567da96b618e5604e9a9e9bf6eaaa9cf676181b78edb63d29a00f110f9", size = 14478, upload-time = "2026-11-28T17:34:32.951Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/cb/d1/f08592d6f900ba2445646aa21afe3be1ef5242b29f6fc62a0dcab05938eb/pyrfc3339-2.1.2-py3-none-any.whl", hash = "sha256:c2db465c924229de372e1480da8c32d9b9658b39485daa2fc5467e263f5eb3be", size = 6872, upload-time = "2026-11-28T17:34:32.017Z" },
+]
+
+[[package]]
 name = "pytest"
 version = "8.4.2"
 source = { registry = "https://pypi.org/simple" }
@@ -4630,6 +4671,15 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/81/a2/e0e3df581c10e400ac1026fbc28047ca00b6abc190f8b7df44c653c768b3/segment_analytics_python-2.3.5.tar.gz", hash = "sha256:eedaf6290e95025adf11cb73769dac662370ca2187fecdc6c66ddd96c508255a", size = 35950, upload-time = "2025-12-02T19:56:56.34Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/dd/ba/2b4873bc72240e6d59285147e3e1f32e00b55af81040dd30899bdb65b438/segment_analytics_python-2.3.5-py2.py3-none-any.whl", hash = "sha256:139f111ce0d6f5ec04ac881014f62ac238b8a74d8dacb81ab69822d428f8219e", size = 33478, upload-time = "2025-12-02T19:56:55.372Z" },
+]
+
+[[package]]
+name = "semver"
+version = "3.2.1"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/1c/4c/2a055b8b795e8df3c21f72a2a2ba0fb5e3b740d70d271add8738f1c67036/semver-3.2.1.tar.gz", hash = "sha256:0758c6e930eaa92d1fa6522cdfaed9f1d7d960e969e690a9438bbcf87fbe8cde", size = 298720, upload-time = "2026-12-06T07:29:12.889Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/3f/13/2c23d0ff6afa5e70478bf372a5e2e6289aafb45d9719c4bdaaf5763d25c1/semver-3.2.1-py3-none-any.whl", hash = "sha256:51f2a9e3d7104549ee62a6e8951a9bcec81d4b9b99b4525b268ce2d42f137278", size = 20346, upload-time = "2026-12-06T07:29:11.247Z" },
 ]
 
 [[package]]
