@@ -89,6 +89,7 @@ jobs:
       with:
         name: pytest-no-creds-test-logs
         path: /tmp/airbyte/logs/
+        retention-days: 3
 
   pytest-unit:
     name: Pytest (Unit, Python ${{ matrix.python-version }}, ${{ matrix.os }})
