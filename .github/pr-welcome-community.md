@@ -11,10 +11,10 @@ You can test this version of PyAirbyte using the following:
 
 ```bash
 # Run PyAirbyte CLI from this branch:
-uvx --from 'git+https://github.com/{{ .repo_name }}.git@{{ .branch_name }}' pyairbyte --help
+uvx --from 'git+https://github.com/{{ .repo_name }}.git@{{ .head_sha }}' pyairbyte --help
 
 # Install PyAirbyte from this branch for development:
-pip install 'git+https://github.com/{{ .repo_name }}.git@{{ .branch_name }}'
+pip install 'git+https://github.com/{{ .repo_name }}.git@{{ .head_sha }}'
 ```
 
 ### PR Slash Commands

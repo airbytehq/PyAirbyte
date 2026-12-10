@@ -112,7 +112,6 @@ workflows:
         - 'actions/checkout@v7.0.1'
         - 'github/gh-actions-lock@verify/v0.5.1'
     '.github/workflows/welcome-message.yml':
-        - 'aaronsteers/resolve-ci-vars-action@v0.1.6'
         - 'actions/checkout@v6.0.1'
         - 'chuhlomin/render-template@v1.10'
         - 'peter-evans/create-or-update-comment@v5.0.0'
