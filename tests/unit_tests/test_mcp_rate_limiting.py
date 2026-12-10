@@ -226,20 +226,35 @@ def test_firestore_shares_atomic_buckets_across_instances(
 
 def test_shared_store_denial_and_outage_fallback(
     caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     primary = AsyncMock(spec=limits.RateLimitStore)
     primary.consume.side_effect = [3, OSError("private details"), TimeoutError(), None]
     memory = limits.InMemoryRateLimitStore(
         requests_per_minute=60, burst_capacity=1, clock=lambda: 0
     )
-    store = limits._FallbackRateLimitStore(primary, memory)
+    now = 0.0
+    store = limits._FallbackRateLimitStore(primary, memory, clock=lambda: now)
 
     async def exercise() -> None:
+        nonlocal now
         assert await store.consume(PRINCIPAL) == 3
         assert await store.consume(PRINCIPAL) is None
+        now = 29
         assert await store.consume(PRINCIPAL) == 1
+        assert primary.consume.await_count == 2
+        now = 30
+        assert await store.consume(PRINCIPAL) == 1
+        now = 59
+        assert await store.consume(PRINCIPAL) == 1
+        assert primary.consume.await_count == 3
+        now = 60
         assert await store.consume(PRINCIPAL) is None
+        primary.consume.side_effect = [2, OSError()]
+        assert await store.consume(PRINCIPAL) == 2
+        assert await store.consume(PRINCIPAL) == 1
 
+    monkeypatch.setattr(limits.logger, "propagate", False)
     caplog.handler.setLevel(logging.WARNING)
     limits.logger.addHandler(caplog.handler)
     try:
@@ -247,7 +262,44 @@ def test_shared_store_denial_and_outage_fallback(
     finally:
         limits.logger.removeHandler(caplog.handler)
     assert "using in-memory limits" in caplog.text
+    assert caplog.text.count("using in-memory limits") == 2
     assert "private details" not in caplog.text
+
+
+def test_shared_store_allows_only_one_recovery_probe() -> None:
+    primary = AsyncMock(spec=limits.RateLimitStore)
+    fallback = AsyncMock(spec=limits.RateLimitStore)
+    fallback.consume.return_value = 1
+    now = 0.0
+    store = limits._FallbackRateLimitStore(primary, fallback, clock=lambda: now)
+
+    async def exercise() -> None:
+        nonlocal now
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def probe(principal: limits.PrincipalKey) -> None:
+            assert principal == PRINCIPAL
+            started.set()
+            await release.wait()
+
+        primary.consume.side_effect = OSError()
+        assert await store.consume(PRINCIPAL) == 1
+        now = 30
+        primary.consume.side_effect = probe
+        task = asyncio.create_task(store.consume(PRINCIPAL))
+        try:
+            await started.wait()
+            assert await store.consume(PRINCIPAL) == 1
+            assert primary.consume.await_count == 2
+        finally:
+            release.set()
+            await task
+        assert task.result() is None
+        assert await store.consume(PRINCIPAL) is None
+        assert primary.consume.await_count == 3
+
+    asyncio.run(exercise())
 
 
 def test_shared_store_configuration(monkeypatch: pytest.MonkeyPatch) -> None:

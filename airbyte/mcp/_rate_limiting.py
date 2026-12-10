@@ -202,15 +202,43 @@ class FirestoreRateLimitStore:
 
 
 class _FallbackRateLimitStore:
-    def __init__(self, primary: RateLimitStore, fallback: RateLimitStore) -> None:
+    _COOLDOWN_SECONDS = 30
+
+    def __init__(
+        self,
+        primary: RateLimitStore,
+        fallback: RateLimitStore,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
         self._primary = primary
         self._fallback = fallback
+        self._clock = clock
+        self._retry_at: float | None = None
+        self._probe_in_progress = False
 
     async def consume(self, principal: PrincipalKey) -> float | None:
+        probing = self._retry_at is not None
+        if self._retry_at is not None:
+            if self._probe_in_progress or self._clock() < self._retry_at:
+                return await self._fallback.consume(principal)
+            self._probe_in_progress = True
+
         try:
-            return await self._primary.consume(principal)
+            result = await self._primary.consume(principal)
         except Exception:
-            logger.warning("Shared MCP rate-limit store unavailable; using in-memory limits.")
+            if self._retry_at is None:
+                self._retry_at = self._clock() + self._COOLDOWN_SECONDS
+                logger.warning("Shared MCP rate-limit store unavailable; using in-memory limits.")
+            elif probing:
+                self._retry_at = self._clock() + self._COOLDOWN_SECONDS
+        else:
+            if probing:
+                self._retry_at = None
+            return result
+        finally:
+            if probing:
+                self._probe_in_progress = False
         return await self._fallback.consume(principal)
 
 
