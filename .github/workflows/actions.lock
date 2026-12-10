@@ -68,6 +68,7 @@ workflows:
         - 'actions/upload-artifact@v6.0.0'
         - 'actions/upload-code-coverage@v1.2.0'
         - 'astral-sh/setup-uv@v7.2.0'
+        - 'geekyeggo/delete-artifact@176a747ab7e287e3ff4787bf8a148716375ca118'
     '.github/workflows/python_pytest_secrets.yml':
         - 'actions/checkout@v6.0.1'
         - 'actions/upload-artifact@v6.0.0'
@@ -284,6 +285,11 @@ dependencies:
         commit: 'sha1-d0a4676d0e0b938bc201470d88276b7c74c712b3'
         owner_id: 44700269
         repo_id: 290227969
+    'geekyeggo/delete-artifact@176a747ab7e287e3ff4787bf8a148716375ca118':
+        ref: 'v6.0.0'
+        commit: 'sha1-176a747ab7e287e3ff4787bf8a148716375ca118'
+        owner_id: 1429781
+        repo_id: 258660849
     'github/codeql-action@v4.39.6':
         ref: 'v4.39.6'
         commit: 'sha1-819595899d1cfe1cc8699600736abce75d59edb3'

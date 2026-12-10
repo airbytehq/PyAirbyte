@@ -89,6 +89,7 @@ jobs:
       with:
         name: pytest-no-creds-test-logs
         path: /tmp/airbyte/logs/
+        retention-days: 3
 
   pytest-unit:
     name: Pytest (Unit, Python ${{ matrix.python-version }}, ${{ matrix.os }})
@@ -158,6 +159,7 @@ jobs:
     if: always() && needs.pytest-integration.result != 'skipped'
     runs-on: ubuntu-24.04
     permissions:
+      actions: write
       contents: read
       code-quality: write
       pull-requests: read
@@ -166,6 +168,7 @@ jobs:
       uses: actions/checkout@v6.0.1
       with:
         ref: ${{ github.event.pull_request.head.sha || github.sha }}
+        persist-credentials: false
     - name: Install uv
       uses: astral-sh/setup-uv@v7.2.0
       with:
@@ -205,6 +208,14 @@ jobs:
         language: Python
         label: code-coverage/pytest
         fail-on-error: false
+
+    - name: Delete combined coverage inputs on success
+      if: success() && needs.pytest-unit.result == 'success' && needs.pytest-integration.result == 'success'
+      continue-on-error: true
+      uses: geekyeggo/delete-artifact@176a747ab7e287e3ff4787bf8a148716375ca118 # v6.0.0
+      with:
+        name: coverage-data-*
+        failOnError: false
 
   dependency-analysis:
     name: Dependency Analysis with Deptry
