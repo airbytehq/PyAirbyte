@@ -140,9 +140,9 @@ still allowed. The delete guard still applies.
 ### Delete Guard
 
 Deletion tools only delete resources whose names contain `delete-me` or `deleteme` (case
-insensitive). To opt out, set `AIRBYTE_CLOUD_MCP_DISABLE_DELETE_GUARD=1` or send the
-`X-MCP-Disable-Delete-Guard: 1` request header; the same environment and header rules as the
-permission settings below apply. The stronger option is to disable deletions entirely with
+insensitive). Only the server operator can opt out by setting
+`AIRBYTE_CLOUD_MCP_DISABLE_DELETE_GUARD=1` in the server environment.
+The stronger option is to disable deletions entirely with
 `AIRBYTE_CLOUD_MCP_ALLOW_DESTRUCTIVE_TOOLS=0` or `X-MCP-Allow-Destructive-Tools: 0`.
 
 ## Airbyte Cloud Pipeline and External Access Permissions

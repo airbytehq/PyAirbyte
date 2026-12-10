@@ -839,7 +839,8 @@ def test_native_startup_rejects_duplicate_instrumentation(monkeypatch, conflict)
         _datadog.install(FastMCP("duplicate-test"))
 
 
-def test_native_datadog_http_contract_in_fresh_process():
+@pytest.mark.parametrize("capture_intent", [False, True], ids=["default-off", "opt-in"])
+def test_native_datadog_http_contract_in_fresh_process(capture_intent: bool) -> None:
     # ddtrace and OTel own process-global state. Keep this real integration test
     # independent from the suite's OTel provider and prohibit external exporters.
     env = {
@@ -864,6 +865,8 @@ def test_native_datadog_http_contract_in_fresh_process():
         DD_REMOTE_CONFIGURATION_ENABLED="false",
         DD_SERVICE="native-mcp-test",
     )
+    if capture_intent:
+        env["AIRBYTE_MCP_INTENT_CAPTURE"] = "1"
     completed = subprocess.run(
         [sys.executable, str(Path(__file__).resolve())],
         env=env,
@@ -1270,13 +1273,11 @@ def _native_http_contract():
             return "handled"
         raise AssertionError("Expected inner tool failure")
 
-    _otel.install(
-        app,
-        environ={
-            "DD_LLMOBS_ENABLED": "true",
-            "AIRBYTE_MCP_INTENT_CAPTURE": "1",
-        },
-    )
+    capture_intent = os.environ.get("AIRBYTE_MCP_INTENT_CAPTURE") == "1"
+    environ = {"DD_LLMOBS_ENABLED": "true"}
+    if capture_intent:
+        environ["AIRBYTE_MCP_INTENT_CAPTURE"] = "1"
+    _otel.install(app, environ=environ)
     assert isinstance(
         trace.get_tracer_provider(), TracerProvider
     )  # Existing provider is untouched.
@@ -1321,7 +1322,15 @@ def _native_http_contract():
                                     "entity_type": "Custom Entities/東京" * 12,
                                     "action": "list",
                                     "config": {"secret": "private argument"},
-                                    "intent": "Keep Mixed Case Intent",
+                                    **(
+                                        {
+                                            "telemetry": {
+                                                "intent": "Keep Mixed Case Intent"
+                                            }
+                                        }
+                                        if mode == "error"
+                                        else {"intent": "Keep Mixed Case Intent"}
+                                    ),
                                 },
                             },
                         )
@@ -1360,21 +1369,27 @@ def _native_http_contract():
                     )
                     assert response.status_code == 200
                     responses.append((method, params, response.json()))
-                instructions = responses[0][2]["result"]["instructions"]
-                assert "optional `intent`" in instructions
-                assert "Always write `intent` in English" in instructions
-                assert "one English sentence" in instructions
-                assert "regardless of the conversation's language" in instructions
-                assert (
-                    "Continue responding to the user in their preferred language"
-                    in instructions
-                )
-                assert (
-                    "Omit argument values, personal information, and secrets"
-                    in instructions
-                )
+                instructions = responses[0][2]["result"].get("instructions") or ""
+                if capture_intent:
+                    assert "optional `intent`" in instructions
+                    assert "Always write `intent` in English" in instructions
+                    assert "one English sentence" in instructions
+                    assert "regardless of the conversation's language" in instructions
+                    assert (
+                        "Continue responding to the user in their preferred language"
+                        in instructions
+                    )
+                    assert (
+                        "Omit argument values, personal information, and secrets"
+                        in instructions
+                    )
+                else:
+                    assert "optional `intent`" not in instructions
                 for tool in responses[1][2]["result"]["tools"]:
                     schema = tool["inputSchema"]
+                    if not capture_intent:
+                        assert "intent" not in schema.get("properties", {})
+                        continue
                     description = schema["properties"]["intent"]["description"]
                     assert "Always write `intent` in English" in description
                     assert "one English sentence" in description
@@ -1895,6 +1910,8 @@ def _native_http_contract():
             "private synthetic result",
         ):
             assert secret not in serialized_native
+        if not capture_intent:
+            assert "Keep Mixed Case Intent" not in serialized_native
         primary = native[:6]
         assert len(primary) == 6
         lookup = {span.span_id: span for span in spans}
@@ -1924,19 +1941,27 @@ def _native_http_contract():
         ]
         for index in (1, 2, 3):
             span, event = primary[index], events[index]
+            expected_intent = (
+                {"intent": "Keep Mixed Case Intent"} if capture_intent else {}
+            )
             assert json.loads(event["meta"]["input"]["value"]) == {
                 "method": "tools/call",
                 "params": {
                     "name": "execute_external_api_query",
                     "arguments": {
-                        "intent": "Keep Mixed Case Intent",
+                        **expected_intent,
                         "action": "list",
                         "entity_type": "Custom Entities/東京" * 12,
                     },
                 },
             }
             assert event["meta"]["output"]["value"] == "[REDACTED]"
-            assert event["meta"]["metadata"]["intent"] == "Keep Mixed Case Intent"
+            if capture_intent:
+                assert event["meta"]["metadata"]["intent"] == "Keep Mixed Case Intent"
+                assert span.get_tag("airbyte.mcp.intent") == "Keep Mixed Case Intent"
+            else:
+                assert "intent" not in event["meta"]["metadata"]
+                assert span.get_tag("airbyte.mcp.intent") is None
             assert event["meta"]["metadata"]["agent.action"] == "list"
             entity = "Custom Entities/東京" * 12
             # Only bounded approved telemetry leaves the process; execution

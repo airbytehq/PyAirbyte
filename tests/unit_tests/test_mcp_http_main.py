@@ -195,6 +195,7 @@ def test_main_sets_hosted_instructions(monkeypatch: pytest.MonkeyPatch) -> None:
     """`main()` swaps in hosted instructions even though `app` was built in stdio mode."""
     from airbyte.mcp import server
 
+    monkeypatch.setattr(http_main, "_require_http_auth", lambda auth: auth)
     monkeypatch.setattr(http_main.app, "instructions", http_main.app.instructions)
     monkeypatch.setattr(http_main.app, "middleware", list(http_main.app.middleware))
     monkeypatch.setattr(http_main, "set_hosted_mcp_mode", lambda: None)

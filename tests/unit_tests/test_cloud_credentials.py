@@ -10,6 +10,8 @@ from unittest.mock import MagicMock
 import pytest
 import requests
 from airbyte_api import models
+from fastmcp import Context
+from fastmcp.server.auth import AccessToken
 
 from airbyte import constants
 from airbyte._util import api_util
@@ -46,6 +48,8 @@ from airbyte.exceptions import (
     AirbyteLibInputError,
 )
 from airbyte.mcp import cloud as mcp_cloud
+from airbyte.mcp import _tool_utils as mcp_tool_utils
+from airbyte.mcp.server import app as mcp_app
 from airbyte.secrets.base import SecretString
 
 
@@ -1786,6 +1790,71 @@ def test_mcp_get_cloud_client_uses_configured_workspace(
     client = mcp_cloud._get_cloud_client(None)
 
     assert client.default_workspace_id == "workspace-id"
+
+
+@pytest.mark.parametrize("verified_bearer", ["verified-caller-token", "", None])
+def test_hosted_mcp_cloud_credentials_require_verified_bearer(
+    verified_bearer: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(constants, "_HOSTED_MCP_MODE_ENABLED", True)
+    monkeypatch.setenv(constants.CLOUD_BEARER_TOKEN_ENV_VAR, "deployment-token")
+    monkeypatch.setenv(constants.CLOUD_CLIENT_ID_ENV_VAR, "deployment-client")
+    monkeypatch.setenv(constants.CLOUD_CLIENT_SECRET_ENV_VAR, "deployment-secret")
+    monkeypatch.setattr(
+        mcp_tool_utils,
+        "get_http_headers",
+        lambda **_: {"authorization": "Bearer raw-request-token"},
+    )
+    token = (
+        AccessToken(token=verified_bearer, client_id="caller", scopes=[])
+        if verified_bearer is not None
+        else None
+    )
+    monkeypatch.setattr(mcp_tool_utils, "get_access_token", lambda: token)
+    ctx = Context(mcp_app)
+
+    if not verified_bearer:
+        with pytest.raises(
+            AirbyteLibInputError, match="require a verified access token"
+        ):
+            mcp_cloud._get_cloud_client(ctx)
+        return
+
+    client = mcp_cloud._get_cloud_client(ctx)
+
+    assert client.bearer_token == verified_bearer
+    assert client.client_id is None
+    assert client.client_secret is None
+
+
+@pytest.mark.parametrize(
+    "use_bearer", [True, False], ids=["bearer", "client-credentials"]
+)
+def test_stdio_mcp_cloud_credentials_still_resolve_from_env(
+    use_bearer: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(constants, "_HOSTED_MCP_MODE_ENABLED", False)
+    monkeypatch.delenv(constants.CLOUD_BEARER_TOKEN_ENV_VAR, raising=False)
+    monkeypatch.delenv(constants.CLOUD_CLIENT_ID_ENV_VAR, raising=False)
+    monkeypatch.delenv(constants.CLOUD_CLIENT_SECRET_ENV_VAR, raising=False)
+    if use_bearer:
+        monkeypatch.setenv(constants.CLOUD_BEARER_TOKEN_ENV_VAR, "Bearer local-token")
+    else:
+        monkeypatch.setenv(constants.CLOUD_CLIENT_ID_ENV_VAR, "local-client")
+        monkeypatch.setenv(constants.CLOUD_CLIENT_SECRET_ENV_VAR, "local-secret")
+
+    client = mcp_cloud._get_cloud_client(Context(mcp_app))
+
+    if use_bearer:
+        assert client.bearer_token == "local-token"
+        assert client.client_id is None
+        assert client.client_secret is None
+    else:
+        assert client.bearer_token is None
+        assert client.client_id == "local-client"
+        assert client.client_secret == "local-secret"
 
 
 def test_mcp_describe_cloud_organization_resolves_without_arguments(

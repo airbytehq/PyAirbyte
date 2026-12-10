@@ -10,6 +10,7 @@
 # tool / helper definitions as a redundant "API Documentation" list.
 __all__: list[str] = []
 
+import re
 from collections.abc import Callable
 from datetime import datetime
 from http import HTTPStatus
@@ -73,6 +74,7 @@ from airbyte.constants import (
     MCP_CONFIG_CONFIG_API_URL,
     MCP_CONFIG_ORGANIZATION_ID,
     MCP_CONFIG_WORKSPACE_ID,
+    is_hosted_mcp_mode,
 )
 from airbyte.destinations.util import get_noop_destination
 from airbyte.exceptions import (
@@ -109,6 +111,7 @@ from airbyte.mcp._scope import (
 from airbyte.mcp._tool_utils import (
     AIRBYTE_CLOUD_WORKSPACE_ID_IS_SET,
     _insiders_mode,
+    _resolve_transport_bearer_token,
     airbyte_readonly_mode_enabled,
     check_guid_created_in_session,
     delete_guard_disabled,
@@ -122,6 +125,7 @@ from airbyte.mcp._trace_attributes import agent_action_attributes
 from airbyte.mcp._user_identity import forget_cached_airbyte_user
 from airbyte.registry import (
     ApiDocsUrl,  # Needed at runtime for Pydantic field types.
+    ConnectorMetadata,
     get_connector_metadata,
     get_connector_metadata_by_definition_id,
 )
@@ -335,6 +339,11 @@ def _get_typed_cloud_connector(
     return connector.as_cloud_destination()
 
 
+_CANONICAL_CONNECTOR_NAME_RE: Final[re.Pattern[str]] = re.compile(
+    r"^(source|destination)-[a-z0-9-]+$"
+)
+
+
 def _infer_connector_type_from_name(connector_name: str) -> ConnectorType:
     """Infer the connector type from a canonical connector name like `source-faker`."""
     if connector_name.startswith("source-"):
@@ -349,6 +358,42 @@ def _infer_connector_type_from_name(connector_name: str) -> ConnectorType:
         ),
         context={"connector_name": connector_name},
     )
+
+
+def _validate_registry_connector_name(
+    connector_name: str,
+    expected_type: ConnectorType,
+) -> ConnectorMetadata:
+    """Validate a registry connector name against the canonical pattern and registry."""
+    if not _CANONICAL_CONNECTOR_NAME_RE.fullmatch(connector_name):
+        raise AirbyteLibInputError(
+            message=(
+                f"Invalid connector name '{connector_name}'. "
+                "Expected a canonical name matching `^(source|destination)-[a-z0-9-]+$`."
+            ),
+            guidance=(
+                "Pass a registered connector name such as `source-postgres` or "
+                "`destination-snowflake`."
+            ),
+            context={"connector_name": connector_name},
+        )
+    expected_prefix = f"{expected_type.value}-"
+    if not connector_name.startswith(expected_prefix):
+        raise AirbyteLibInputError(
+            message=f"`{connector_name}` is not a {expected_type} connector.",
+            guidance=f"Pass a `{expected_type}-*` connector name.",
+            context={"connector_name": connector_name},
+        )
+    metadata = get_connector_metadata(connector_name)
+    if metadata is None:
+        raise AirbyteConnectorNotRegisteredError(connector_name=connector_name)
+    if metadata.connector_type is not None and metadata.connector_type != expected_type:
+        raise AirbyteLibInputError(
+            message=f"`{connector_name}` is not a {expected_type} connector.",
+            guidance=f"Pass a `{expected_type}-*` connector name.",
+            context={"connector_name": connector_name},
+        )
+    return metadata
 
 
 class CloudConnectionResult(BaseModel):
@@ -666,13 +711,8 @@ def _get_cloud_workspace(
 ) -> CloudWorkspace:
     """Get an authenticated CloudWorkspace.
 
-    Resolves credentials from multiple sources via MCP config args in order:
-    1. HTTP headers (when running as MCP server with HTTP/SSE transport)
-    2. Environment variables
-
-    The ctx parameter provides access to MCP config values that are resolved
-    from HTTP headers or environment variables based on the config args
-    defined in server.py.
+    Uses the caller's verified token in hosted mode and MCP config credentials
+    outside hosted mode.
     """
     client = _get_cloud_client(ctx, organization_id=organization_id)
     resolved_workspace_id = workspace_id or client.resolve_default_workspace_id()
@@ -734,15 +774,31 @@ def _get_cloud_workspace_for_resource(
     return _get_cloud_workspace(ctx)
 
 
+def _resolve_cloud_credentials(ctx: Context) -> tuple[str, str | None, str | None]:
+    """Return the Cloud bearer token, client ID, and client secret for this call."""
+    if is_hosted_mcp_mode():
+        bearer_token = _resolve_transport_bearer_token()
+        if not bearer_token:
+            raise AirbyteLibInputError(
+                message="Hosted MCP Cloud calls require a verified access token.",
+                guidance="Authenticate with the MCP server and retry.",
+            )
+        return bearer_token, None, None
+
+    return (
+        get_mcp_config(ctx, MCP_CONFIG_BEARER_TOKEN),
+        get_mcp_config(ctx, MCP_CONFIG_CLIENT_ID),
+        get_mcp_config(ctx, MCP_CONFIG_CLIENT_SECRET),
+    )
+
+
 def _get_cloud_client(
     ctx: Context,
     *,
     organization_id: str | None = None,
 ) -> CloudClient:
-    """Get an authenticated `CloudClient` from MCP config."""
-    bearer_token = get_mcp_config(ctx, MCP_CONFIG_BEARER_TOKEN)
-    client_id = get_mcp_config(ctx, MCP_CONFIG_CLIENT_ID)
-    client_secret = get_mcp_config(ctx, MCP_CONFIG_CLIENT_SECRET)
+    """Get a `CloudClient` using transport-appropriate credentials and MCP config."""
+    bearer_token, client_id, client_secret = _resolve_cloud_credentials(ctx)
     api_url = get_mcp_config(ctx, MCP_CONFIG_API_URL)
     config_api_url = get_mcp_config(ctx, MCP_CONFIG_CONFIG_API_URL)
     workspace_id = get_mcp_config(ctx, MCP_CONFIG_WORKSPACE_ID)
@@ -864,15 +920,18 @@ def deploy_connector(  # noqa: PLR0913  # Mirrors the API surface.
 
     if custom_definition_id is not None:
         resolved_type = ConnectorType.SOURCE
+        connector_metadata: ConnectorMetadata | None = None
     else:
         assert connector_name is not None
         resolved_type = connector_type or _infer_connector_type_from_name(connector_name)
+        connector_metadata = _validate_registry_connector_name(connector_name, resolved_type)
     if defer_credentials:
         return _deploy_deferred_to_cloud(
             ctx,
             connector_type=resolved_type,
             name=name,
             connector_name=connector_name,
+            connector_metadata=connector_metadata,
             custom_definition_id=custom_definition_id,
             workspace_id=workspace_id,
             config=config,
@@ -932,6 +991,7 @@ def _deploy_deferred_to_cloud(  # noqa: PLR0913
     connector_type: ConnectorType,
     name: str,
     connector_name: str | None,
+    connector_metadata: ConnectorMetadata | None = None,
     custom_definition_id: str | None,
     workspace_id: str | None,
     config: dict | str | None,
@@ -948,14 +1008,12 @@ def _deploy_deferred_to_cloud(  # noqa: PLR0913
         definition_id = custom_definition_id
     else:
         assert connector_name is not None
-        metadata = get_connector_metadata(connector_name)
-        if metadata is None or metadata.definition_id is None:
+        metadata = connector_metadata or _validate_registry_connector_name(
+            connector_name,
+            connector_type,
+        )
+        if metadata.definition_id is None:
             raise AirbyteConnectorNotRegisteredError(connector_name=connector_name)
-        if metadata.connector_type != connector_type:
-            raise AirbyteLibInputError(
-                message=f"`{connector_name}` is not a {connector_type} connector.",
-                guidance=f"Pass a `{connector_type}-*` connector name.",
-            )
         definition_id = metadata.definition_id
     config_dict = resolve_connector_config(config=config)
 
@@ -4014,7 +4072,7 @@ def permanently_delete_custom_source_definition(
 
     # Delete guard is on unless the opt-in AIRBYTE_CLOUD_MCP_DISABLE_DELETE_GUARD setting
     # disables it.
-    definition.permanently_delete(delete_guard=not delete_guard_disabled(ctx))
+    definition.permanently_delete(delete_guard=not delete_guard_disabled())
     return f"Successfully deleted custom source definition '{actual_name}' (ID: {definition_id})"
 
 
@@ -4084,12 +4142,12 @@ def permanently_delete_connector(
     if resolved_type == ConnectorType.SOURCE:
         workspace.permanently_delete_source(
             source=connector_id,
-            delete_guard=not delete_guard_disabled(ctx),
+            delete_guard=not delete_guard_disabled(),
         )
     else:
         workspace.permanently_delete_destination(
             destination=connector_id,
-            delete_guard=not delete_guard_disabled(ctx),
+            delete_guard=not delete_guard_disabled(),
         )
     return f"Successfully deleted {resolved_type.value} '{actual_name}' (ID: {connector_id})"
 
@@ -4167,7 +4225,7 @@ def permanently_delete_connection(
     # Delete guard is on unless the opt-in AIRBYTE_CLOUD_MCP_DISABLE_DELETE_GUARD setting
     # disables it.
     workspace.permanently_delete_connection(
-        delete_guard=not delete_guard_disabled(ctx),
+        delete_guard=not delete_guard_disabled(),
         connection=connection_id,
         cascade_delete_source=cascade_delete_source,
         cascade_delete_destination=cascade_delete_destination,
