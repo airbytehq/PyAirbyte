@@ -13,6 +13,7 @@ import pkgutil
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from importlib import import_module
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
@@ -162,6 +163,7 @@ class FirestoreRateLimitStore:
         self._database = database
         self._refill_rate = requests_per_minute / 60
         self._capacity = burst_capacity
+        self._ttl = timedelta(seconds=max(3600, 2 * burst_capacity / self._refill_rate))
         self._client: Any = None
         self._client_lock = asyncio.Lock()
 
@@ -186,7 +188,12 @@ class FirestoreRateLimitStore:
                 )
                 if delay is None:
                     transaction.set(
-                        document, {"tokens": bucket.tokens, "updated_at": bucket.updated_at}
+                        document,
+                        {
+                            "tokens": bucket.tokens,
+                            "updated_at": bucket.updated_at,
+                            "expires_at": datetime.fromtimestamp(now, UTC) + self._ttl,
+                        },
                     )
                 return delay
 
@@ -298,6 +305,7 @@ def build_tool_rate_limiter(
     """Build the default hosted middleware unless rate limiting is disabled."""
     source = os.environ if env is None else env
     if not _str_to_bool(source.get(RATE_LIMIT_ENABLED_ENV), default=True):
+        logger.info("MCP tool rate limiting is disabled.")
         return None
     requests_per_minute = _positive_env_int(
         source, RATE_LIMIT_REQUESTS_PER_MINUTE_ENV, DEFAULT_REQUESTS_PER_MINUTE
@@ -305,18 +313,16 @@ def build_tool_rate_limiter(
     burst_capacity = _positive_env_int(
         source, RATE_LIMIT_BURST_CAPACITY_ENV, DEFAULT_BURST_CAPACITY
     )
+    primary = _build_shared_store(source, requests_per_minute, burst_capacity)
     memory = InMemoryRateLimitStore(
         requests_per_minute=requests_per_minute, burst_capacity=burst_capacity
     )
-    primary = _build_shared_store(source, requests_per_minute, burst_capacity)
-    return ToolRateLimitMiddleware(
-        _FallbackRateLimitStore(primary, memory) if primary is not None else memory
-    )
+    return ToolRateLimitMiddleware(_FallbackRateLimitStore(primary, memory))
 
 
 def _build_shared_store(
     env: Mapping[str, str], requests_per_minute: int, burst_capacity: int
-) -> RateLimitStore | None:
+) -> RateLimitStore:
     factory_spec = env.get(RATE_LIMIT_STORE_FACTORY_ENV, "").strip()
     if factory_spec:
         message = (
@@ -328,23 +334,35 @@ def _build_shared_store(
             raise ValueError(message) from exc
         if not callable(factory):
             raise ValueError(message)
-        return cast("_RateLimitStoreFactory", factory)(
+        store = cast("_RateLimitStoreFactory", factory)(
             requests_per_minute=requests_per_minute, burst_capacity=burst_capacity
         )
+        logger.info("MCP tool rate limiting is configured with store factory %s.", factory_spec)
+        return store
 
     collection = env.get(RATE_LIMIT_FIRESTORE_COLLECTION_ENV, "").strip()
     database = env.get(RATE_LIMIT_FIRESTORE_DATABASE_ENV, "").strip()
     configured_database = env.get(FIRESTORE_DATABASE_ENV, "").strip()
-    if not (collection or database or configured_database):
-        return None
     project = (
         env.get(RATE_LIMIT_FIRESTORE_PROJECT_ENV, "").strip()
         or env.get(FIRESTORE_PROJECT_ENV, "").strip()
     )
-    return FirestoreRateLimitStore(
+    if not (collection or database or configured_database or project):
+        raise ValueError(
+            "Hosted MCP rate limiting requires a shared store. Set "
+            f"{RATE_LIMIT_FIRESTORE_DATABASE_ENV}, {FIRESTORE_DATABASE_ENV}, "
+            f"or {RATE_LIMIT_STORE_FACTORY_ENV}; or set {RATE_LIMIT_ENABLED_ENV}=false."
+        )
+    store = FirestoreRateLimitStore(
         requests_per_minute=requests_per_minute,
         burst_capacity=burst_capacity,
         collection=collection or DEFAULT_FIRESTORE_COLLECTION,
         project=project or None,
         database=database or configured_database or None,
     )
+    logger.info(
+        "MCP tool rate limiting is configured with Firestore collection %s in database %s.",
+        collection or DEFAULT_FIRESTORE_COLLECTION,
+        database or configured_database or "(default)",
+    )
+    return store

@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, Mock
@@ -90,8 +90,11 @@ def test_configuration(
     def create_store(**kwargs: Any) -> limits.InMemoryRateLimitStore:
         return store_class(**kwargs, clock=lambda: now)
 
-    monkeypatch.setattr(limits, "InMemoryRateLimitStore", create_store)
-    middleware = limits.build_tool_rate_limiter(env)
+    monkeypatch.setattr(limits.pkgutil, "resolve_name", lambda _: create_store)
+    middleware = limits.build_tool_rate_limiter({
+        **env,
+        limits.RATE_LIMIT_STORE_FACTORY_ENV: "test.store:build",
+    })
     assert middleware is not None
 
     async def check_configuration() -> None:
@@ -150,8 +153,8 @@ def test_bounded_lru_and_concurrent_admission() -> None:
 def test_firestore_shares_atomic_buckets_across_instances(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    documents: dict[str, dict[str, float]] = {}
-    writes: list[dict[str, float]] = []
+    documents: dict[str, dict[str, float | datetime]] = {}
+    writes: list[dict[str, float | datetime]] = []
     now = 100.0
     lock = asyncio.Lock()
 
@@ -166,7 +169,9 @@ def test_firestore_shares_atomic_buckets_across_instances(
                 to_dict=lambda: documents.get(key),
             )
 
-        def set_document(ref: SimpleNamespace, data: dict[str, float]) -> None:
+        def set_document(
+            ref: SimpleNamespace, data: dict[str, float | datetime]
+        ) -> None:
             assert lock.locked()
             assert ref is reference
             documents[key] = data
@@ -211,8 +216,16 @@ def test_firestore_shares_atomic_buckets_across_instances(
 
     asyncio.run(exercise())
     assert writes == [
-        {"tokens": 0, "updated_at": 100},
-        {"tokens": 0, "updated_at": 100.5},
+        {
+            "tokens": 0,
+            "updated_at": 100,
+            "expires_at": datetime.fromtimestamp(100, UTC) + timedelta(hours=1),
+        },
+        {
+            "tokens": 0,
+            "updated_at": 100.5,
+            "expires_at": datetime.fromtimestamp(100.5, UTC) + timedelta(hours=1),
+        },
     ]
     assert all("caller" not in key and len(key) == 64 for key in documents)
     assert client.transaction.call_count == 4
@@ -302,15 +315,27 @@ def test_shared_store_allows_only_one_recovery_probe() -> None:
     asyncio.run(exercise())
 
 
-def test_shared_store_configuration(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_shared_store_configuration(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
     firestore = Mock()
     factory = Mock()
     resolve = Mock(return_value=factory)
     monkeypatch.setattr(limits, "FirestoreRateLimitStore", firestore)
     monkeypatch.setattr(limits.pkgutil, "resolve_name", resolve)
 
-    assert limits.build_tool_rate_limiter({}) is not None
+    monkeypatch.setattr(limits.logger, "propagate", False)
+    monkeypatch.setattr(limits.logger, "handlers", [caplog.handler])
+    caplog.set_level(logging.INFO, logger=limits.logger.name)
+
+    with pytest.raises(
+        ValueError, match=f"{limits.RATE_LIMIT_ENABLED_ENV}=false"
+    ) as error:
+        limits.build_tool_rate_limiter({})
+    assert limits.RATE_LIMIT_FIRESTORE_DATABASE_ENV in str(error.value)
+    assert limits.RATE_LIMIT_STORE_FACTORY_ENV in str(error.value)
     firestore.assert_not_called()
+    assert not caplog.records
     assert (
         limits.build_tool_rate_limiter({limits.FIRESTORE_DATABASE_ENV: "oauth-db"})
         is not None
@@ -321,6 +346,9 @@ def test_shared_store_configuration(monkeypatch: pytest.MonkeyPatch) -> None:
         collection=limits.DEFAULT_FIRESTORE_COLLECTION,
         project=None,
         database="oauth-db",
+    )
+    assert (
+        "Firestore collection cloud-mcp-rate-limits in database oauth-db" in caplog.text
     )
     env = {
         limits.RATE_LIMIT_FIRESTORE_COLLECTION_ENV: "limits",
@@ -342,6 +370,7 @@ def test_shared_store_configuration(monkeypatch: pytest.MonkeyPatch) -> None:
     assert limits.build_tool_rate_limiter(env) is not None
     resolve.assert_called_once_with("example.store:build")
     factory.assert_called_once_with(requests_per_minute=120, burst_capacity=20)
+    assert "store factory example.store:build" in caplog.text
     assert firestore.call_count == 2
     resolve.side_effect = ImportError
     with pytest.raises(ValueError, match=limits.RATE_LIMIT_STORE_FACTORY_ENV):
@@ -349,6 +378,25 @@ def test_shared_store_configuration(monkeypatch: pytest.MonkeyPatch) -> None:
     assert (
         limits.build_tool_rate_limiter({**env, limits.RATE_LIMIT_ENABLED_ENV: "0"})
         is None
+    )
+    assert "MCP tool rate limiting is disabled." in caplog.text
+
+
+@pytest.mark.parametrize(
+    "key", [limits.FIRESTORE_PROJECT_ENV, limits.RATE_LIMIT_FIRESTORE_PROJECT_ENV]
+)
+def test_firestore_project_only_configuration(
+    monkeypatch: pytest.MonkeyPatch, key: str
+) -> None:
+    firestore = Mock()
+    monkeypatch.setattr(limits, "FirestoreRateLimitStore", firestore)
+    assert limits.build_tool_rate_limiter({key: "rate-project"}) is not None
+    firestore.assert_called_once_with(
+        requests_per_minute=120,
+        burst_capacity=20,
+        collection=limits.DEFAULT_FIRESTORE_COLLECTION,
+        project="rate-project",
+        database=None,
     )
 
 

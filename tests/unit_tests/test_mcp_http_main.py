@@ -195,6 +195,7 @@ def test_main_sets_hosted_instructions(monkeypatch: pytest.MonkeyPatch) -> None:
     """`main()` swaps in hosted instructions even though `app` was built in stdio mode."""
     from airbyte.mcp import server
 
+    monkeypatch.setenv("AIRBYTE_MCP_RATE_LIMIT_ENABLED", "false")
     monkeypatch.setattr(http_main.app, "instructions", http_main.app.instructions)
     monkeypatch.setattr(http_main.app, "middleware", list(http_main.app.middleware))
     monkeypatch.setattr(http_main, "set_hosted_mcp_mode", lambda: None)
@@ -225,12 +226,18 @@ def test_main_installs_rate_limiter_before_identity(
 ) -> None:
     from airbyte.mcp._rate_limiting import (
         RATE_LIMIT_ENABLED_ENV,
+        RATE_LIMIT_FIRESTORE_DATABASE_ENV,
         ToolRateLimitMiddleware,
     )
     from airbyte.mcp._user_identity import AirbyteUserMiddleware
 
     monkeypatch.delenv(RATE_LIMIT_ENABLED_ENV, raising=False)
-    if not enabled:
+    if enabled:
+        monkeypatch.setenv(RATE_LIMIT_FIRESTORE_DATABASE_ENV, "test-db")
+        monkeypatch.setattr(
+            "airbyte.mcp._rate_limiting.import_module", lambda _: object()
+        )
+    else:
         monkeypatch.setenv(RATE_LIMIT_ENABLED_ENV, "0")
     monkeypatch.setattr(http_main.app, "instructions", http_main.app.instructions)
     monkeypatch.setattr(http_main.app, "middleware", list(http_main.app.middleware))
@@ -251,6 +258,34 @@ def test_main_installs_rate_limiter_before_identity(
         assert not any(
             isinstance(mw, ToolRateLimitMiddleware) for mw in http_main.app.middleware
         )
+
+
+def test_main_refuses_to_serve_without_shared_store(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from airbyte.mcp import _rate_limiting
+
+    for key in (
+        _rate_limiting.RATE_LIMIT_ENABLED_ENV,
+        _rate_limiting.RATE_LIMIT_STORE_FACTORY_ENV,
+        _rate_limiting.RATE_LIMIT_FIRESTORE_COLLECTION_ENV,
+        _rate_limiting.RATE_LIMIT_FIRESTORE_PROJECT_ENV,
+        _rate_limiting.RATE_LIMIT_FIRESTORE_DATABASE_ENV,
+        _rate_limiting.FIRESTORE_PROJECT_ENV,
+        _rate_limiting.FIRESTORE_DATABASE_ENV,
+    ):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(http_main, "configure_logging", lambda _: {})
+    monkeypatch.setattr(
+        http_main,
+        "run_mcp_http_server",
+        lambda *args, **kwargs: pytest.fail("should not serve"),
+    )
+
+    with pytest.raises(
+        ValueError, match="Hosted MCP rate limiting requires a shared store"
+    ):
+        http_main.main()
 
 
 def test_stdio_instructions_keep_local_guidance() -> None:

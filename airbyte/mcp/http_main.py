@@ -40,7 +40,8 @@ Environment variables:
 - `AIRBYTE_MCP_HTTP_HOST`: Host interface to bind for the HTTP server. Defaults
   to `0.0.0.0`.
 - `AIRBYTE_MCP_RATE_LIMIT_ENABLED`: Rate limit authenticated tool calls and tool
-  listings against a shared budget. Defaults to on; set to `0` to disable.
+  listings against a shared budget. Defaults to on and requires a shared store;
+  set to `false` to disable.
 - `AIRBYTE_MCP_RATE_LIMIT_REQUESTS_PER_MINUTE`: Sustained requests per verified
   principal. Defaults to 120.
 - `AIRBYTE_MCP_RATE_LIMIT_BURST_CAPACITY`: Requests allowed in an immediate burst
@@ -50,14 +51,15 @@ Environment variables:
   limit store. Takes precedence over Firestore configuration.
 - `AIRBYTE_MCP_RATE_LIMIT_FIRESTORE_COLLECTION`: Enable shared Firestore
   buckets in a dedicated collection. Defaults to `cloud-mcp-rate-limits`
-  when either the rate-limit or shared Firestore database is configured.
+  when a Firestore project or database is configured.
 - `AIRBYTE_MCP_RATE_LIMIT_FIRESTORE_PROJECT` and
   `AIRBYTE_MCP_RATE_LIMIT_FIRESTORE_DATABASE`: Optional overrides for the
   shared `AIRBYTE_MCP_FIRESTORE_PROJECT` and `AIRBYTE_MCP_FIRESTORE_DATABASE`
   settings (otherwise inferred project and default database). Firestore
   uses Application Default Credentials and requires the
-  `google-cloud-firestore` package. With no shared store, or on a shared
-  store request failure, the limiter uses per-process in-memory buckets.
+  `google-cloud-firestore` package. On shared-store errors, the limiter
+  temporarily uses per-process in-memory buckets. Enable a Firestore TTL policy
+  on the rate-limit collection's `expires_at` field to delete inactive buckets.
 - `AIRBYTE_MCP_LOG_FORMAT`: log output format, case-insensitive. Valid values:
   - `text` (default; also used when unset or blank): leaves the existing
     console logging untouched. Root loggers use the handler `airbyte_cdk`
@@ -315,11 +317,12 @@ def main() -> None:
 
     log_format = resolve_log_format()
     uvicorn_config = configure_logging(log_format)
+    rate_limiter = build_tool_rate_limiter()
     set_hosted_mcp_mode()
     check_unsupported_env_vars()
     app.instructions = build_mcp_server_instructions(hosted=True)
     install(app)
-    if rate_limiter := build_tool_rate_limiter():
+    if rate_limiter is not None:
         app.middleware.insert(0, rate_limiter)
     if log_format == "json":
         apply_json_logger_overrides()
