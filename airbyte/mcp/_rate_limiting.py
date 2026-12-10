@@ -136,6 +136,8 @@ class InMemoryRateLimitStore:
 class FirestoreRateLimitStore:
     """Shared buckets using one Firestore document per verified principal."""
 
+    _TIMEOUT_SECONDS = 1.0
+
     def __init__(
         self,
         *,
@@ -159,38 +161,65 @@ class FirestoreRateLimitStore:
         self._ttl = timedelta(seconds=max(3600, 2 * burst_capacity / self._refill_rate))
         self._client: Any = None
         self._client_lock = asyncio.Lock()
+        self._abandoned: dict[str, asyncio.Task[float | None]] = {}
 
     async def consume(self, principal: PrincipalKey) -> float | None:
-        """Read and charge a bucket in a transaction with a one-second timeout."""
-        async with asyncio.timeout(1):
-            client = await self._get_client()
-            document = client.collection(self._collection).document(principal_digest(principal))
+        """Read and charge a bucket in a transaction, failing after one second.
 
-            @self._firestore.async_transactional
-            async def charge(transaction: Any) -> float | None:  # noqa: ANN401
-                snapshot = await document.get(transaction=transaction)
-                now = snapshot.read_time.timestamp()
-                data = snapshot.to_dict()
-                bucket = (
-                    _Bucket(data["tokens"], data["updated_at"])
-                    if data is not None
-                    else _Bucket(float(self._capacity), now)
-                )
-                delay = _charge_bucket(
-                    bucket, now=now, refill_rate=self._refill_rate, capacity=self._capacity
-                )
-                if delay is None:
-                    transaction.set(
-                        document,
-                        {
-                            "tokens": bucket.tokens,
-                            "updated_at": bucket.updated_at,
-                            "expires_at": datetime.fromtimestamp(now, UTC) + self._ttl,
-                        },
-                    )
-                return delay
+        A timed-out transaction finishes its rollback in the background instead
+        of delaying the caller. Until it does, that principal's requests fail
+        fast rather than open a second transaction on the same document.
+        """
+        document_id = principal_digest(principal)
+        if document_id in self._abandoned:
+            raise TimeoutError
+        task = asyncio.ensure_future(self._charge(document_id))
+        try:
+            done, _ = await asyncio.wait({task}, timeout=self._TIMEOUT_SECONDS)
+        except asyncio.CancelledError:
+            task.cancel()
+            raise
+        if task in done:
+            return task.result()
+        task.cancel()
+        self._abandoned[document_id] = task
+        task.add_done_callback(lambda finished: self._forget(document_id, finished))
+        raise TimeoutError
 
-            return await charge(client.transaction())
+    def _forget(self, document_id: str, task: asyncio.Task[float | None]) -> None:
+        del self._abandoned[document_id]
+        if not task.cancelled():
+            task.exception()
+
+    async def _charge(self, document_id: str) -> float | None:
+        client = await self._get_client()
+        document = client.collection(self._collection).document(document_id)
+
+        @self._firestore.async_transactional
+        async def charge(transaction: Any) -> float | None:  # noqa: ANN401
+            snapshot = await document.get(transaction=transaction)
+            now = snapshot.read_time.timestamp()
+            data = snapshot.to_dict()
+            bucket = (
+                _Bucket(data["tokens"], data["updated_at"])
+                if data is not None
+                else _Bucket(float(self._capacity), now)
+            )
+            delay = _charge_bucket(
+                bucket, now=now, refill_rate=self._refill_rate, capacity=self._capacity
+            )
+            if delay is None:
+                transaction.set(
+                    document,
+                    {
+                        "tokens": bucket.tokens,
+                        "updated_at": bucket.updated_at,
+                        "expires_at": datetime.fromtimestamp(now, UTC) + self._ttl,
+                    },
+                )
+            return delay
+
+        return await charge(client.transaction())
 
     async def _get_client(self) -> Any:  # noqa: ANN401
         async with self._client_lock:
