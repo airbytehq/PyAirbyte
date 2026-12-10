@@ -116,6 +116,7 @@ from airbyte.mcp._tool_utils import (
     check_guid_created_in_session,
     delete_guard_disabled,
     destructive_tools_allowed,
+    external_access_allowed,
     mcp_tool,
     pipeline_changes_allowed,
     register_guid_created_in_session,
@@ -1726,6 +1727,7 @@ def _describe_cloud_connector(  # noqa: PLR0912  # Too many branches
     with_replication_details: bool,
     with_direct_access_guidance: bool,
     with_data_replication_docs: bool,
+    allow_external_access: bool = True,
 ) -> CloudConnectorDetailsResult:
     """Assemble the `describe_connector` MCP tool's result for a deployed connector."""
     connector_type = connector.connector_type
@@ -1752,7 +1754,8 @@ def _describe_cloud_connector(  # noqa: PLR0912  # Too many branches
         warnings.append(_feature_lookup_warning(error))
 
     if (
-        result.enabled_features != FEATURES_UNKNOWN
+        allow_external_access
+        and result.enabled_features != FEATURES_UNKNOWN
         and ConnectorFeature.DIRECT_ACCESS in result.enabled_features
         and connector.workspace._has_context_layer_api()  # noqa: SLF001
     ):
@@ -1784,7 +1787,12 @@ def _describe_cloud_connector(  # noqa: PLR0912  # Too many branches
         except AirbyteCloudError as error:
             warnings.append(f"Connection listing failed: {_caught_error_text(error)}")
 
-    if with_direct_access_guidance:
+    if not allow_external_access and (with_direct_access_guidance or with_data_replication_docs):
+        warnings.append(
+            "Connector docs were not fetched: external access is disabled by the MCP server policy."
+        )
+
+    if allow_external_access and with_direct_access_guidance:
         try:
             docs = connector.get_direct_access_guidance()
         except (AirbyteLibError, requests.RequestException) as error:
@@ -1792,7 +1800,7 @@ def _describe_cloud_connector(  # noqa: PLR0912  # Too many branches
         else:
             result.direct_access_guidance = render_connector_docs_result(docs)
 
-    if with_data_replication_docs:
+    if allow_external_access and with_data_replication_docs:
         try:
             result.data_replication_docs = connector.get_data_replication_docs()
         except (AirbyteLibError, requests.RequestException) as error:
@@ -1883,6 +1891,7 @@ def describe_connector(
         with_replication_details=with_replication_details,
         with_direct_access_guidance=with_direct_access_guidance,
         with_data_replication_docs=with_data_replication_docs,
+        allow_external_access=external_access_allowed(ctx) is not False,
     )
 
 

@@ -42,6 +42,7 @@ from airbyte.cloud.models import (
 )
 from airbyte.constants import (
     MCP_ALLOW_DESTRUCTIVE_TOOLS_ENV_VAR,
+    MCP_ALLOW_EXTERNAL_ACCESS_ENV_VAR,
     MCP_ALLOW_PIPELINE_CHANGES_ENV_VAR,
     MCP_DISABLE_DELETE_GUARD_ENV_VAR,
     MCP_INSIDERS_ENV_VAR,
@@ -64,6 +65,7 @@ from airbyte.exceptions import (
     AirbyteCloudError,
     AirbyteConnectorInUseError,
     AirbyteConnectorNotRegisteredError,
+    AirbyteDestructiveToolsDisabledError,
     AirbyteExternalAccessNotEnabledError,
     AirbyteLibInputError,
     AirbyteMissingResourceError,
@@ -3018,6 +3020,7 @@ def test_describe_cloud_connector_forwards_id_and_toggles(
     details = _describe_details()
     describe = MagicMock(return_value=details)
     monkeypatch.setattr(cloud_mcp, "_describe_cloud_connector", describe)
+    monkeypatch.setattr(cloud_mcp, "external_access_allowed", lambda _ctx: True)
     connector = object()
     get_connector = MagicMock(return_value=connector)
     workspace = SimpleNamespace(get_connector=get_connector)
@@ -3042,6 +3045,7 @@ def test_describe_cloud_connector_forwards_id_and_toggles(
         with_replication_details=True,
         with_direct_access_guidance=True,
         with_data_replication_docs=True,
+        allow_external_access=True,
     )
     assert result is details
 
@@ -3068,6 +3072,7 @@ def test_describe_cloud_connector_explicit_type_skips_lookup(
     details = _describe_details()
     describe = MagicMock(return_value=details)
     monkeypatch.setattr(cloud_mcp, "_describe_cloud_connector", describe)
+    monkeypatch.setattr(cloud_mcp, "external_access_allowed", lambda _ctx: True)
     connector = object()
     typed_getter = MagicMock(return_value=connector)
     get_connector = MagicMock()
@@ -3098,6 +3103,7 @@ def test_describe_cloud_connector_explicit_type_skips_lookup(
         with_replication_details=True,
         with_direct_access_guidance=True,
         with_data_replication_docs=True,
+        allow_external_access=True,
     )
     assert result is details
 
@@ -3403,6 +3409,48 @@ def test_describe_helper_with_direct_access_guidance() -> None:
     assert result.direct_access_guidance.skill_id == "connector:github"
     assert result.direct_access_guidance.title == "GitHub"
     assert "Use it." in result.direct_access_guidance.content
+
+
+@pytest.mark.parametrize("request_docs", [False, True])
+def test_describe_connector_skips_docs_when_external_access_is_denied(
+    monkeypatch: pytest.MonkeyPatch, request_docs: bool
+) -> None:
+    monkeypatch.setenv(MCP_ALLOW_EXTERNAL_ACCESS_ENV_VAR, "0")
+    connector = _DescribedConnector(
+        enabled_features=frozenset({ConnectorFeature.DIRECT_ACCESS})
+    )
+    connector.workspace._has_context_layer_api = lambda: True
+    inspect_docs = MagicMock()
+    get_guidance = MagicMock()
+    get_replication_docs = MagicMock()
+    monkeypatch.setattr(connector, "_context_layer_inspect", inspect_docs)
+    monkeypatch.setattr(connector, "get_direct_access_guidance", get_guidance)
+    monkeypatch.setattr(connector, "get_data_replication_docs", get_replication_docs)
+    workspace = SimpleNamespace(get_connector=MagicMock(return_value=connector))
+    monkeypatch.setattr(cloud_mcp, "_get_cloud_workspace", lambda *_args: workspace)
+
+    result = cloud_mcp.describe_connector(
+        cast(Context, object()),
+        connector_id=connector.connector_id,
+        workspace_id="workspace-1",
+        with_config=True,
+        with_replication_details=False,
+        with_direct_access_guidance=request_docs,
+        with_data_replication_docs=request_docs,
+    )
+
+    assert result.connector_name == connector.name
+    assert result.enabled_features == [ConnectorFeature.DIRECT_ACCESS]
+    assert result.config == connector.config
+    assert result.direct_access_guidance is None
+    assert result.data_replication_docs is None
+    assert (
+        any("external access is disabled" in warning for warning in result.warnings)
+        is request_docs
+    )
+    inspect_docs.assert_not_called()
+    get_guidance.assert_not_called()
+    get_replication_docs.assert_not_called()
 
 
 def test_describe_helper_fallback_guidance_names_no_tools() -> None:
@@ -4018,6 +4066,77 @@ def test_create_connector_builder_project_returns_credential_next_steps(
         f"save it: {test_source_url}",
     ]
     assert without_test_source.next_steps == []
+
+
+@pytest.mark.parametrize(
+    ("server_policy", "request_policy", "run_full_sync", "denied"),
+    [
+        ("0", "1", True, True),
+        ("1", "0", True, True),
+        ("0", "1", False, False),
+        ("1", "1", True, False),
+    ],
+)
+def test_builder_readiness_enforces_destructive_policy_only_for_full_sync(
+    monkeypatch: pytest.MonkeyPatch,
+    server_policy: str,
+    request_policy: str,
+    run_full_sync: bool,
+    denied: bool,
+) -> None:
+    monkeypatch.setenv(MCP_ALLOW_DESTRUCTIVE_TOOLS_ENV_VAR, server_policy)
+    ctx = cast(
+        Context,
+        SimpleNamespace(
+            x_mcp_server_config=SimpleNamespace(get_config=lambda _: request_policy)
+        ),
+    )
+    readiness = MagicMock(
+        return_value=_builder_models.ConnectorBuilderReadinessReport(
+            checks=[], next_steps=[], streams=[]
+        )
+    )
+    project = SimpleNamespace(
+        builder_project_id="bp",
+        connector_builder_project_url="https://example.com/bp",
+        _run_readiness_checks=readiness,
+    )
+    workspace = SimpleNamespace(
+        get_connector_builder_project=MagicMock(return_value=project)
+    )
+    get_workspace = MagicMock(return_value=workspace)
+    check_created = MagicMock()
+    monkeypatch.setattr(connector_builder_mcp, "_get_cloud_workspace", get_workspace)
+    monkeypatch.setattr(
+        connector_builder_mcp,
+        "_check_builder_project_created_in_session",
+        check_created,
+    )
+    if denied:
+        with pytest.raises(
+            AirbyteDestructiveToolsDisabledError, match="Destructive tools are disabled"
+        ):
+            connector_builder_mcp.run_connector_builder_readiness_checks(
+                ctx,
+                ["users"],
+                builder_project_id="bp",
+                workspace_id="ws",
+                run_full_sync=run_full_sync,
+            )
+        get_workspace.assert_not_called()
+        readiness.assert_not_called()
+        return
+
+    result = connector_builder_mcp.run_connector_builder_readiness_checks(
+        ctx,
+        ["users"],
+        builder_project_id="bp",
+        workspace_id="ws",
+        run_full_sync=run_full_sync,
+    )
+    assert result.builder_project_id == "bp"
+    assert readiness.call_args.kwargs["run_full_sync"] is run_full_sync
+    assert check_created.called is run_full_sync
 
 
 def test_connector_builder_tools_return_read_warnings(
