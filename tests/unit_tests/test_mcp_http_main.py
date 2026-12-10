@@ -265,7 +265,7 @@ def test_main_installs_rate_limiter_before_identity(
 
 
 @pytest.mark.parametrize(
-    "opt_in", ["AIRBYTE_MCP_RATE_LIMIT_ENABLED", "AIRBYTE_MCP_LAUNCHDARKLY_SDK_KEY"]
+    "opt_in", ["AIRBYTE_MCP_RATE_LIMIT_ENABLED", "LAUNCHDARKLY_SDK_KEY"]
 )
 def test_main_refuses_to_serve_without_shared_store(
     monkeypatch: pytest.MonkeyPatch,

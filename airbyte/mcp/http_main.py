@@ -45,7 +45,7 @@ Environment variables:
   principal. Defaults to 120.
 - `AIRBYTE_MCP_RATE_LIMIT_BURST_CAPACITY`: Requests allowed in an immediate burst
   per principal. Defaults to 20. The two numeric settings take positive integers.
-- `AIRBYTE_MCP_LAUNCHDARKLY_SDK_KEY`: Optional server-side SDK key. Requires
+- `LAUNCHDARKLY_SDK_KEY`: Optional server-side SDK key. Requires
   `launchdarkly-server-sdk` and a configured Firestore store, even when the
   local enabled default is false. The flags `mcp-rate-limit-enabled`,
   `mcp-rate-limit-requests-per-minute`, and `mcp-rate-limit-burst-capacity`
