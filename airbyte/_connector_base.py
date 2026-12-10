@@ -6,6 +6,7 @@ from __future__ import annotations
 import abc
 import json
 import sys
+from contextlib import suppress
 from pathlib import Path
 from time import sleep
 from typing import TYPE_CHECKING, Any, Literal
@@ -34,7 +35,12 @@ from airbyte._util.telemetry import (
 )
 from airbyte._util.temp_files import as_temp_files
 from airbyte.logs import new_passthrough_file_logger
-from airbyte.secrets.hydration import hydrate_secrets
+from airbyte.secrets.hydration import (
+    _collect_secret_paths,
+    _contains_secret_values,
+    _redact_secret_paths,
+    hydrate_secrets,
+)
 
 
 if TYPE_CHECKING:
@@ -125,7 +131,7 @@ class ConnectorBase(abc.ABC):
         is called.
         """
         if validate:
-            self.validate_config(hydrate_secrets(config))
+            self.validate_config(config)
 
         self._config_dict = config
 
@@ -149,7 +155,15 @@ class ConnectorBase(abc.ABC):
 
         This will have secrets hydrated, so it can be passed to the connector.
         """
-        return hydrate_secrets(self.get_config())
+        raw_config = self.get_config()
+        spec_schema: dict[str, Any] | None = None
+        if self._spec is not None:
+            spec_schema = self._spec.connectionSpecification
+        elif _contains_secret_values(raw_config):
+            with suppress(Exception):
+                spec_schema = self._get_spec(force_refresh=False).connectionSpecification
+
+        return hydrate_secrets(raw_config, spec_json_schema=spec_schema)
 
     @property
     def config_hash(self) -> str | None:
@@ -161,7 +175,12 @@ class ConnectorBase(abc.ABC):
             return None
 
         try:
-            return one_way_hash(hydrate_secrets(self._config_dict))
+            spec_schema = (
+                self._spec.connectionSpecification if self._spec is not None else None
+            )
+            return one_way_hash(
+                hydrate_secrets(self._config_dict, spec_json_schema=spec_schema)
+            )
         except Exception:
             # This can fail if there are unhashable values in the config,
             # or unexpected data types. In this case, return None.
@@ -173,22 +192,39 @@ class ConnectorBase(abc.ABC):
         If config is not provided, the already-set config will be validated.
         """
         spec = self._get_spec(force_refresh=False)
-        config = hydrate_secrets(config) if config else self._hydrated_config
+        raw_config = config if config is not None else self.get_config()
+        secret_paths = _collect_secret_paths(raw_config)
+        hydrated_config = hydrate_secrets(
+            raw_config,
+            spec_json_schema=spec.connectionSpecification,
+        )
 
         try:
-            jsonschema.validate(config, spec.connectionSpecification)
+            jsonschema.validate(hydrated_config, spec.connectionSpecification)
             log_config_validation_result(
                 name=self.name,
                 state=EventState.SUCCEEDED,
             )
         except jsonschema.ValidationError as ex:
+            error_path = tuple(ex.path)
+            redacted_instance = (
+                _redact_secret_paths(ex.instance, secret_paths, prefix=error_path)
+                if secret_paths
+                else ex.instance
+            )
+            error_message = ex.message
+            if secret_paths and (
+                error_path in secret_paths
+                or any(p[: len(error_path)] == error_path for p in secret_paths)
+            ):
+                error_message = "Validation failed for a redacted secret value."
             validation_ex = exc.AirbyteConnectorValidationFailedError(
                 connector_name=self.name,
                 message="The provided config is not valid.",
                 context={
-                    "error_message": ex.message,
+                    "error_message": error_message,
                     "error_path": ex.path,
-                    "error_instance": ex.instance,
+                    "error_instance": redacted_instance,
                     "error_schema": ex.schema,
                 },
             )
@@ -197,6 +233,8 @@ class ConnectorBase(abc.ABC):
                 state=EventState.FAILED,
                 exception=validation_ex,
             )
+            if secret_paths:
+                raise validation_ex from None
             raise validation_ex from ex
 
     def _get_spec(self, *, force_refresh: bool = False) -> ConnectorSpecification:
