@@ -15,6 +15,7 @@ from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
 from fastmcp.exceptions import DisabledError, NotFoundError
+from fastmcp.server.dependencies import get_access_token, get_http_request
 from fastmcp.server.middleware import Middleware
 from fastmcp.telemetry import suppress_fastmcp_telemetry
 from fastmcp_extensions._telemetry_middleware import unwrap_tool_error  # noqa: PLC2701
@@ -41,6 +42,7 @@ from airbyte.mcp._error_handling import (
     tool_error_trace_message,
 )
 from airbyte.mcp._otel import _arg_key, _env, _flag
+from airbyte.mcp._rate_limiting import principal_digest, verified_principal_key
 from airbyte.mcp._scope import current_call_scope, scope_from_request
 from airbyte.mcp._trace_attributes import agent_action_attributes
 from airbyte.version import get_version
@@ -138,10 +140,7 @@ def _call_id_digest(request_id: object) -> str:
 
 
 def _request_trace_attributes() -> dict[str, str]:
-    from fastmcp.server.dependencies import (  # noqa: PLC0415
-        get_http_headers,
-        get_http_request,
-    )
+    from fastmcp.server.dependencies import get_http_headers  # noqa: PLC0415
 
     from airbyte.mcp._telemetry import (  # noqa: PLC0415
         _SESSION_ID_STATE_KEY,
@@ -192,6 +191,15 @@ def _request_trace_attributes() -> dict[str, str]:
     if session := attrs.get("airbyte.mcp.session_id"):
         attrs["gen_ai.conversation.id"] = session
     return attrs
+
+
+def _request_user_id_hash() -> str | None:
+    try:
+        get_http_request()
+        principal = verified_principal_key(get_access_token())
+    except (RuntimeError, TypeError):
+        return None
+    return principal_digest(principal) if principal is not None else None
 
 
 def _exception_attributes(error: BaseException) -> dict[str, str]:
@@ -606,6 +614,8 @@ def _annotate_request(span: Span, ctx: ServerRequestContext[Any], *, llmobs: boo
                 client_version=f"{client['name']}_{client['version']}",
             )
     attrs = _request_trace_attributes()
+    if user_id_hash := _request_user_id_hash():
+        attrs["airbyte.mcp.user_id_hash"] = user_id_hash
     if tool_call:
         try:
             from fastmcp.server.dependencies import get_context  # noqa: PLC0415

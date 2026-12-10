@@ -61,6 +61,8 @@ dependencies = [
 
 [project.optional-dependencies]
 datadog = ["ddtrace>=4.15.2,<5.0"]
+firestore = ["google-cloud-firestore>=2.13.0,<3.0"]
+launchdarkly = ["launchdarkly-server-sdk>=9.0.0,<10.0"]
 
 [dependency-groups]
 dev = [
@@ -224,5 +226,8 @@ DEP002 = [
   "sqlalchemy-bigquery",
   # Used as subprocess tool, not imported directly:
   "uv",
+  # Imported lazily by the hosted MCP rate limiter:
+  "google-cloud-firestore",
+  "launchdarkly-server-sdk",
 ]
 DEP003 = []

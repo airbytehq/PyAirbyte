@@ -195,6 +195,7 @@ def test_main_sets_hosted_instructions(monkeypatch: pytest.MonkeyPatch) -> None:
     """`main()` swaps in hosted instructions even though `app` was built in stdio mode."""
     from airbyte.mcp import server
 
+    monkeypatch.setenv("AIRBYTE_MCP_RATE_LIMIT_ENABLED", "false")
     monkeypatch.setattr(http_main, "_require_http_auth", lambda auth: auth)
     monkeypatch.setattr(http_main.app, "instructions", http_main.app.instructions)
     monkeypatch.setattr(http_main.app, "middleware", list(http_main.app.middleware))
@@ -218,6 +219,81 @@ def test_main_sets_hosted_instructions(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "Deletion guard" in instructions
     assert "Read-only mode" in instructions
     assert "list_organizations" in instructions
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_main_installs_rate_limiter_before_identity(
+    monkeypatch: pytest.MonkeyPatch, enabled: bool
+) -> None:
+    from airbyte.mcp._rate_limiting import (
+        FIRESTORE_DATABASE_ENV,
+        LAUNCHDARKLY_SDK_KEY_ENV,
+        RATE_LIMIT_ENABLED_ENV,
+        ToolRateLimitMiddleware,
+    )
+    from airbyte.mcp._user_identity import AirbyteUserMiddleware
+
+    monkeypatch.setattr(http_main, "_require_http_auth", lambda auth: auth)
+    monkeypatch.delenv(RATE_LIMIT_ENABLED_ENV, raising=False)
+    monkeypatch.delenv(LAUNCHDARKLY_SDK_KEY_ENV, raising=False)
+    monkeypatch.delenv(FIRESTORE_DATABASE_ENV, raising=False)
+    if enabled:
+        monkeypatch.setenv(RATE_LIMIT_ENABLED_ENV, "true")
+        monkeypatch.setenv(FIRESTORE_DATABASE_ENV, "test-db")
+        monkeypatch.setattr(
+            "airbyte.mcp._rate_limiting.import_module", lambda _: object()
+        )
+    monkeypatch.setattr(http_main.app, "instructions", http_main.app.instructions)
+    monkeypatch.setattr(http_main.app, "middleware", list(http_main.app.middleware))
+    monkeypatch.setattr(http_main, "set_hosted_mcp_mode", lambda: None)
+    monkeypatch.setattr("airbyte.mcp._otel.install", lambda app: None)
+    monkeypatch.setattr(http_main, "run_mcp_http_server", lambda app, **kwargs: None)
+
+    assert not any(
+        isinstance(mw, ToolRateLimitMiddleware) for mw in http_main.app.middleware
+    )
+    http_main.main()
+    if enabled:
+        assert isinstance(http_main.app.middleware[0], ToolRateLimitMiddleware)
+        assert any(
+            isinstance(mw, AirbyteUserMiddleware) for mw in http_main.app.middleware[1:]
+        )
+    else:
+        assert not any(
+            isinstance(mw, ToolRateLimitMiddleware) for mw in http_main.app.middleware
+        )
+
+
+@pytest.mark.parametrize(
+    "opt_in", ["AIRBYTE_MCP_RATE_LIMIT_ENABLED", "LAUNCHDARKLY_SDK_KEY"]
+)
+def test_main_refuses_to_serve_without_shared_store(
+    monkeypatch: pytest.MonkeyPatch,
+    opt_in: str,
+) -> None:
+    from airbyte.mcp import _rate_limiting
+
+    monkeypatch.setattr(http_main, "_require_http_auth", lambda auth: auth)
+    for key in (
+        _rate_limiting.RATE_LIMIT_ENABLED_ENV,
+        _rate_limiting.LAUNCHDARKLY_SDK_KEY_ENV,
+        _rate_limiting.RATE_LIMIT_FIRESTORE_COLLECTION_ENV,
+        _rate_limiting.FIRESTORE_PROJECT_ENV,
+        _rate_limiting.FIRESTORE_DATABASE_ENV,
+    ):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv(opt_in, "true")
+    monkeypatch.setattr(http_main, "configure_logging", lambda _: {})
+    monkeypatch.setattr(
+        http_main,
+        "run_mcp_http_server",
+        lambda *args, **kwargs: pytest.fail("should not serve"),
+    )
+
+    with pytest.raises(
+        ValueError, match="Hosted MCP rate limiting requires a shared store"
+    ):
+        http_main.main()
 
 
 def test_stdio_instructions_keep_local_guidance() -> None:

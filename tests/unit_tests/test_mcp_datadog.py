@@ -1092,6 +1092,7 @@ def _native_http_contract():
     import httpx
     import requests
     from fastmcp import FastMCP
+    from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
     from fastmcp.tools import ToolResult
     from opentelemetry import trace
     from opentelemetry.sdk.trace import TracerProvider
@@ -2049,6 +2050,79 @@ def _native_http_contract():
         for span_id, correlation in correlations[:3]:
             assert str(span_id) == correlation["dd.span_id"]
         asyncio.run(_native_distributed_context_contract(app))
+        assert all(s.get_tag("airbyte.mcp.user_id_hash") is None for s in spans)
+
+        async def verify_authenticated_request_spans():
+            issuer = "https://issuer.example/realms/airbyte"
+            raw_user = "sentinel-raw-user-id"
+            email = "sentinel-private@example.test"
+
+            def claims(subject, token_issuer=issuer):
+                return {
+                    "iss": token_issuer,
+                    "sub": subject,
+                    "email": email,
+                    "client_id": "test-client",
+                }
+
+            app.auth = StaticTokenVerifier({
+                "sentinel-first-token": claims(raw_user),
+                "sentinel-rotated-token": claims(raw_user),
+                "sentinel-other-user-token": claims("sentinel-other-user"),
+                "sentinel-other-issuer-token": claims(raw_user, f"{issuer}-sso"),
+            })
+            raw = app.http_app(path="/mcp", stateless_http=True, json_response=True)
+            observed = []
+            async with (
+                raw.router.lifespan_context(raw),
+                httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=raw), base_url="http://testserver"
+                ) as client,
+            ):
+                for index, (method, bearer) in enumerate([
+                    ("tools/list", "sentinel-first-token"),
+                    ("tools/call", "sentinel-rotated-token"),
+                    ("tools/list", "sentinel-other-user-token"),
+                    ("tools/list", "sentinel-other-issuer-token"),
+                ]):
+                    response = await client.post(
+                        "/mcp",
+                        headers={
+                            "accept": "application/json, text/event-stream",
+                            "authorization": f"Bearer {bearer}",
+                        },
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": index + 1,
+                            "method": method,
+                            "params": {"name": "run_local_sql_query"}
+                            if method == "tools/call"
+                            else {},
+                        },
+                    )
+                    assert response.status_code == 200 and "result" in response.json()
+                    span = next(s for s in reversed(spans) if s.name == f"mcp.{method}")
+                    digest = span.get_tag("airbyte.mcp.user_id_hash")
+                    assert digest is not None and len(digest) == 64
+                    int(digest, 16)
+                    assert all(
+                        value not in str(span.get_tags())
+                        for value in (raw_user, email, bearer)
+                    )
+                    if method == "tools/call":
+                        metadata = span._get_ctx_item("_llmobs.cached_event")["meta"][
+                            "metadata"
+                        ]
+                        assert metadata["user_id_hash"] == digest
+                        assert all(
+                            value not in str(metadata)
+                            for value in (raw_user, email, bearer)
+                        )
+                    observed.append(digest)
+            assert observed[0] == observed[1]
+            assert len(set(observed)) == 3
+
+        asyncio.run(verify_authenticated_request_spans())
         print(
             "Native Datadog HTTP, payload, redaction, hierarchy, logs, and fault contracts passed"
         )

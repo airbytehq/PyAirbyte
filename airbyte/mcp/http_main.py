@@ -38,6 +38,28 @@ Environment variables:
   `example.com:8443` also allows `example.com` on any port.
 - `AIRBYTE_MCP_HTTP_HOST`: Host interface to bind for the HTTP server. Defaults
   to `0.0.0.0`.
+- `AIRBYTE_MCP_RATE_LIMIT_ENABLED`: Rate limit authenticated tool calls and tool
+  listings against a shared budget. Defaults to off. Set to `true` to enable
+  without LaunchDarkly; enabling requires a configured shared store.
+- `AIRBYTE_MCP_RATE_LIMIT_REQUESTS_PER_MINUTE`: Sustained requests per verified
+  principal. Defaults to 120.
+- `AIRBYTE_MCP_RATE_LIMIT_BURST_CAPACITY`: Requests allowed in an immediate burst
+  per principal. Defaults to 20. The two numeric settings take positive integers.
+- `LAUNCHDARKLY_SDK_KEY`: Optional server-side SDK key. Requires
+  `launchdarkly-server-sdk` and a configured Firestore store, even when the
+  local enabled default is false. The flags `mcp-rate-limit-enabled`,
+  `mcp-rate-limit-requests-per-minute`, and `mcp-rate-limit-burst-capacity`
+  override the corresponding environment settings per request. Unavailable
+  or invalid flag values fall back to the environment settings.
+- `AIRBYTE_MCP_RATE_LIMIT_FIRESTORE_COLLECTION`: Firestore collection for the
+  shared rate-limit buckets. Defaults to `cloud-mcp-rate-limits`. The buckets
+  live in the Firestore database named by `AIRBYTE_MCP_FIRESTORE_PROJECT` and
+  `AIRBYTE_MCP_FIRESTORE_DATABASE`, which the OAuth state store also reads;
+  set at least one of the three. Firestore uses Application Default
+  Credentials and requires the `google-cloud-firestore` package. On
+  shared-store errors, the limiter temporarily uses per-process in-memory
+  buckets. Enable a Firestore TTL policy on the rate-limit collection's
+  `expires_at` field to delete inactive buckets.
 - `AIRBYTE_MCP_LOG_FORMAT`: log output format, case-insensitive. Valid values:
   - `text` (default; also used when unset or blank): leaves the existing
     console logging untouched. Root loggers use the handler `airbyte_cdk`
@@ -168,6 +190,7 @@ from airbyte.mcp._logging import (
     configure_logging,
     resolve_log_format,
 )
+from airbyte.mcp._rate_limiting import build_tool_rate_limiter
 from airbyte.mcp._telemetry import McpRequestTelemetryMiddleware
 from airbyte.mcp._transport_security import (
     HTTP_HOST_ENV,
@@ -302,10 +325,13 @@ def main() -> None:
     log_format = resolve_log_format()
     auth = _require_http_auth(app.auth)
     uvicorn_config = configure_logging(log_format)
+    rate_limiter = build_tool_rate_limiter()
     set_hosted_mcp_mode()
     check_unsupported_env_vars()
     app.instructions = build_mcp_server_instructions(hosted=True)
     install(app)
+    if rate_limiter is not None:
+        app.middleware.insert(0, rate_limiter)
     if log_format == "json":
         apply_json_logger_overrides()
 
