@@ -304,6 +304,53 @@ def test_firestore_timeout_does_not_wait_for_rollback(
     asyncio.run(exercise())
 
 
+def test_cancelled_firestore_call_blocks_principal_until_rollback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transaction_started = asyncio.Event()
+    rollback_started = asyncio.Event()
+    finish_rollback = asyncio.Event()
+
+    def transactional(callback: Any) -> Any:
+        async def invoke(transaction: Mock) -> float | None:
+            transaction_started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                rollback_started.set()
+                await finish_rollback.wait()
+                raise
+            return await callback(transaction)
+
+        return invoke
+
+    firestore = SimpleNamespace(
+        AsyncClient=Mock(return_value=Mock()), async_transactional=transactional
+    )
+    monkeypatch.setattr(limits, "import_module", Mock(return_value=firestore))
+
+    async def exercise() -> None:
+        store = limits.FirestoreRateLimitStore(
+            requests_per_minute=120, burst_capacity=20, collection="limits"
+        )
+        await store._get_client()
+        caller = asyncio.ensure_future(store.consume(PRINCIPAL))
+        await asyncio.wait_for(transaction_started.wait(), 1)
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+        await asyncio.wait_for(rollback_started.wait(), 1)
+        assert list(store._abandoned) == [limits.principal_digest(PRINCIPAL)]
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(store.consume(PRINCIPAL), 0.5)
+        finish_rollback.set()
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert not store._abandoned
+
+    asyncio.run(exercise())
+
+
 def test_fallback_store_sends_one_request_per_principal_to_primary() -> None:
     in_flight: dict[limits.PrincipalKey, int] = {}
     peaks: dict[limits.PrincipalKey, int] = {}

@@ -181,8 +181,8 @@ class FirestoreRateLimitStore:
     ) -> float | None:
         """Read and charge a bucket in a transaction, failing after one second.
 
-        A timed-out transaction finishes its rollback in the background instead
-        of delaying the caller. Until it does, that principal's requests fail
+        A timed-out or cancelled transaction finishes its rollback in the
+        background instead of delaying the caller. Until it does, that principal's requests fail
         fast rather than open a second transaction on the same document.
         """
         document_id = principal_digest(principal)
@@ -192,14 +192,17 @@ class FirestoreRateLimitStore:
         try:
             done, _ = await asyncio.wait({task}, timeout=self._TIMEOUT_SECONDS)
         except asyncio.CancelledError:
-            task.cancel()
+            self._abandon(document_id, task)
             raise
         if task in done:
             return task.result()
+        self._abandon(document_id, task)
+        raise TimeoutError
+
+    def _abandon(self, document_id: str, task: asyncio.Task[float | None]) -> None:
         task.cancel()
         self._abandoned[document_id] = task
         task.add_done_callback(lambda finished: self._forget(document_id, finished))
-        raise TimeoutError
 
     def _forget(self, document_id: str, task: asyncio.Task[float | None]) -> None:
         del self._abandoned[document_id]
