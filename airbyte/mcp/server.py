@@ -50,6 +50,7 @@ Cloud API bearer.
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 import os
 import pkgutil
@@ -57,6 +58,7 @@ import sys
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Protocol
 
+from fastmcp.server.auth.oidc_proxy import OIDCProxy
 from fastmcp_extensions import (
     JWTAuthConfig,
     OIDCAuthConfig,
@@ -229,6 +231,32 @@ MCP_SERVER_URL_ENV = "MCP_SERVER_URL"
 OIDC_CLIENT_ID_ENV = "AIRBYTE_MCP_OIDC_CLIENT_ID"
 OIDC_CLIENT_SECRET_ENV = "AIRBYTE_MCP_OIDC_CLIENT_SECRET"
 OIDC_CONFIG_URL_ENV = "AIRBYTE_MCP_OIDC_CONFIG_URL"
+ALLOWED_CLIENT_REDIRECT_URIS_ENV = "AIRBYTE_MCP_ALLOWED_CLIENT_REDIRECT_URIS"
+
+DEFAULT_ALLOWED_CLIENT_REDIRECT_URIS = [
+    "https://claude.ai/api/mcp/auth_callback",
+    "https://chatgpt.com/connector_platform_oauth_redirect",
+    "https://chatgpt.com/connector/oauth/*",
+    "cursor://anysphere.cursor-mcp/oauth/callback",
+    "https://www.cursor.com/agents/mcp/oauth/callback",
+    "https://www.cursor.com/bot/mcp/oauth/callback",
+    "https://vscode.dev/redirect",
+    "https://insiders.vscode.dev/redirect",
+    "https://api.devin.ai/mcp/oauth/callback",
+    "https://www.perplexity.ai/rest/connections/oauth_callback",
+    "https://enterprise.perplexity.ai/rest/connections/oauth_callback",
+    "https://www.perplexity.com/rest/connections/oauth_callback",
+    "https://enterprise.perplexity.com/rest/connections/oauth_callback",
+    "https://callback.mistral.ai/v1/integrations_auth/oauth2_callback",
+    "https://antigravity.google/oauth-callback",
+    "https://antigravity.google.com/oauth/callback",
+    "https://vertexaisearch.cloud.google.com/oauth-redirect",
+    "https://oauth-redirect.googleusercontent.com/r/*",
+    "https://oauth-redirect.googleusercontent.com/a/*",
+    "http://localhost",
+    "http://127.0.0.1",
+    "http://[::1]",
+]
 
 # Upstream authorize scopes requested for the interactive OIDC flow, also
 # advertised to clients via DCR/`.well-known` and enforced on the verified
@@ -311,6 +339,28 @@ def _env_or_default(name: str, default: str) -> str:
     """
     value = os.getenv(name, "").strip()
     return value or default
+
+
+def _resolve_allowed_client_redirect_uris() -> list[str]:
+    """Resolve callback patterns, replacing defaults when the env var is set."""
+    configured = os.getenv(ALLOWED_CLIENT_REDIRECT_URIS_ENV)
+    if configured is None:
+        return DEFAULT_ALLOWED_CLIENT_REDIRECT_URIS.copy()
+    return [entry.strip() for entry in configured.split(",") if entry.strip()]
+
+
+def _make_oidc_proxy_factory(
+    *, sso_config: SsoRealmConfig | None, allowed_client_redirect_uris: list[str]
+) -> functools.partial[OIDCProxy]:
+    factory = (
+        make_sso_proxy_factory(sso_config)
+        if sso_config is not None
+        else OIDCProxy
+    )
+    return functools.partial(
+        factory,
+        allowed_client_redirect_uris=allowed_client_redirect_uris,
+    )
 
 
 def _resolve_client_storage(*, encryption_source_material: str) -> AsyncKeyValue | None:
@@ -491,7 +541,10 @@ def _create_auth() -> AuthProvider | None:
             extra_authorize_params=AIRBYTE_CLOUD_EXTRA_AUTHORIZE_PARAMS,
             # Swaps in the realm-per-login proxy only when SSO is configured;
             # the stock `OIDCProxy` is built otherwise.
-            proxy_factory=make_sso_proxy_factory(sso_config) if sso_config else None,
+            proxy_factory=_make_oidc_proxy_factory(
+                sso_config=sso_config,
+                allowed_client_redirect_uris=_resolve_allowed_client_redirect_uris(),
+            ),
         )
 
     return build_mcp_auth(oidc=oidc, jwt=jwt_configs or None, base_url=base_url)
