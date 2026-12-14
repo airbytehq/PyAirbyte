@@ -352,11 +352,7 @@ def _resolve_allowed_client_redirect_uris() -> list[str]:
 def _make_oidc_proxy_factory(
     *, sso_config: SsoRealmConfig | None, allowed_client_redirect_uris: list[str]
 ) -> functools.partial[OIDCProxy]:
-    factory = (
-        make_sso_proxy_factory(sso_config)
-        if sso_config is not None
-        else OIDCProxy
-    )
+    factory = make_sso_proxy_factory(sso_config) if sso_config is not None else OIDCProxy
     return functools.partial(
         factory,
         allowed_client_redirect_uris=allowed_client_redirect_uris,

@@ -664,7 +664,9 @@ def test_create_auth_redirect_uri_allowlist_env_replaces_defaults(
     server._create_auth()
     factory = captured["oidc"].proxy_factory
     assert isinstance(factory, functools.partial)
-    assert factory.keywords["allowed_client_redirect_uris"] == ["https://example.test/cb"]
+    assert factory.keywords["allowed_client_redirect_uris"] == [
+        "https://example.test/cb"
+    ]
 
 
 def test_default_redirect_uri_allowlist_rejects_unlisted_uri() -> None:
