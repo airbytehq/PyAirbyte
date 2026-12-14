@@ -64,13 +64,18 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 import httpx
 import requests
 from fastmcp.server.auth import TokenVerifier
-from fastmcp.server.auth.oauth_proxy.models import OAuthTransaction
+from fastmcp.server.auth.oauth_proxy.models import (
+    OAuthTransaction,
+    ProxyDCRClient,
+    _matches_registered_redirect_uri,  # noqa: PLC2701
+)
 from fastmcp.server.auth.oauth_proxy.ui import create_error_html
 from fastmcp.server.auth.oidc_proxy import OIDCConfiguration, OIDCProxy
 from fastmcp.server.auth.providers.jwt import JWTVerifier
 from fastmcp.server.auth.redirect_validation import build_client_redirect
 from fastmcp.utilities.ui import create_secure_html_response
 from mcp.server.auth.provider import TokenError
+from mcp.shared.auth import InvalidRedirectUriError
 from pydantic import BaseModel
 from starlette.responses import RedirectResponse
 from starlette.routing import Route
@@ -95,6 +100,7 @@ if TYPE_CHECKING:
     from mcp.server.auth.provider import AccessToken as SdkAccessToken
     from mcp.server.auth.provider import AuthorizationParams, RefreshToken
     from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
+    from pydantic import AnyUrl
     from starlette.requests import Request
     from starlette.responses import HTMLResponse, Response
 
@@ -740,7 +746,35 @@ def check_fastmcp_compatibility() -> None:
         raise RuntimeError(msg)
 
 
-class AirbyteSsoOidcProxy(OIDCProxy):
+class AirbyteProxyDCRClient(ProxyDCRClient):
+    """Require registered and deployment-allowed redirect URIs."""
+
+    def validate_redirect_uri(self, redirect_uri: AnyUrl | None) -> AnyUrl:
+        """Validate against this client's registrations and proxy allowlist."""
+        validated = super().validate_redirect_uri(redirect_uri)
+        if not _matches_registered_redirect_uri(validated, self.redirect_uris):
+            msg = "Redirect URI is not registered for this client."
+            raise InvalidRedirectUriError(msg)
+        return validated
+
+
+class AirbyteOIDCProxy(OIDCProxy):
+    """`OIDCProxy` with per-client and deployment-wide redirect validation."""
+
+    async def get_client(self, client_id: str) -> OAuthClientInformationFull | None:
+        """Use intersection-aware validation for stored DCR clients."""
+        client = await super().get_client(client_id)
+        if (
+            not isinstance(client, ProxyDCRClient)
+            or client.allowed_redirect_uri_patterns is None
+            or client.cimd_document is not None
+            or client.allow_unregistered_redirect_uris
+        ):
+            return client
+        return AirbyteProxyDCRClient.model_validate(client.model_dump())
+
+
+class AirbyteSsoOidcProxy(AirbyteOIDCProxy):
     """`OIDCProxy` whose upstream realm is chosen per login on an identifier-entry page.
 
     Constructed like `OIDCProxy` plus `sso_config`. The default realm (the one from

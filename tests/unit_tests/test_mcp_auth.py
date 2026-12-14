@@ -30,6 +30,7 @@ from airbyte.mcp import _otel
 from airbyte.mcp import http_main
 from airbyte.mcp import server
 from airbyte.mcp._sso_auth import (
+    AirbyteOIDCProxy,
     AirbyteSsoOidcProxy,
     InvalidRealmIdentifierError,
     SsoRealmConfig,
@@ -638,14 +639,14 @@ def _set_interactive_oidc_env(monkeypatch: MonkeyPatch) -> None:
 def test_create_auth_without_sso_template_builds_stock_proxy(
     monkeypatch: MonkeyPatch,
 ) -> None:
-    """No template means no `proxy_factory`, so `build_mcp_auth` uses `OIDCProxy` itself."""
+    """Without a template, the proxy validates redirects without SSO routing."""
     _clear_all_auth_env(monkeypatch)
     _set_interactive_oidc_env(monkeypatch)
     captured = _capture_build_mcp_auth(monkeypatch)
     server._create_auth()
     factory = captured["oidc"].proxy_factory
     assert isinstance(factory, functools.partial)
-    assert factory.func is OIDCProxy
+    assert factory.func is AirbyteOIDCProxy
     assert factory.keywords["allowed_client_redirect_uris"] == (
         server.DEFAULT_ALLOWED_CLIENT_REDIRECT_URIS
     )
@@ -688,7 +689,7 @@ def test_create_auth_blank_sso_template_is_unset(monkeypatch: MonkeyPatch) -> No
     server._create_auth()
     factory = captured["oidc"].proxy_factory
     assert isinstance(factory, functools.partial)
-    assert factory.func is OIDCProxy
+    assert factory.func is AirbyteOIDCProxy
     assert factory.keywords["allowed_client_redirect_uris"] == (
         server.DEFAULT_ALLOWED_CLIENT_REDIRECT_URIS
     )

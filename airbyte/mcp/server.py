@@ -58,7 +58,6 @@ import sys
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Protocol
 
-from fastmcp.server.auth.oidc_proxy import OIDCProxy
 from fastmcp_extensions import (
     JWTAuthConfig,
     OIDCAuthConfig,
@@ -76,6 +75,7 @@ if TYPE_CHECKING:
 
     from fastmcp import FastMCP
     from fastmcp.server.auth import AuthProvider
+    from fastmcp.server.auth.oidc_proxy import OIDCProxy
     from key_value.aio.protocols.key_value import AsyncKeyValue
     from starlette.requests import Request
 
@@ -91,7 +91,11 @@ from airbyte.mcp._error_handling import (
 )
 from airbyte.mcp._policy_middleware import PolicyGuardMiddleware
 from airbyte.mcp._scope import CallScopeMiddleware, call_scope_properties
-from airbyte.mcp._sso_auth import SsoRealmConfig, make_sso_proxy_factory
+from airbyte.mcp._sso_auth import (
+    AirbyteOIDCProxy,
+    SsoRealmConfig,
+    make_sso_proxy_factory,
+)
 from airbyte.mcp._telemetry import ServerConnectedTelemetryMiddleware, request_properties
 from airbyte.mcp._tool_utils import (
     AIRBYTE_EXCLUDE_MODULES_CONFIG_ARG,
@@ -352,7 +356,7 @@ def _resolve_allowed_client_redirect_uris() -> list[str]:
 def _make_oidc_proxy_factory(
     *, sso_config: SsoRealmConfig | None, allowed_client_redirect_uris: list[str]
 ) -> functools.partial[OIDCProxy]:
-    factory = make_sso_proxy_factory(sso_config) if sso_config is not None else OIDCProxy
+    factory = make_sso_proxy_factory(sso_config) if sso_config is not None else AirbyteOIDCProxy
     return functools.partial(
         factory,
         allowed_client_redirect_uris=allowed_client_redirect_uris,
@@ -535,8 +539,6 @@ def _create_auth() -> AuthProvider | None:
             # "consent disabled" warning that `False` logs on every startup.
             require_authorization_consent="external",
             extra_authorize_params=AIRBYTE_CLOUD_EXTRA_AUTHORIZE_PARAMS,
-            # Swaps in the realm-per-login proxy only when SSO is configured;
-            # the stock `OIDCProxy` is built otherwise.
             proxy_factory=_make_oidc_proxy_factory(
                 sso_config=sso_config,
                 allowed_client_redirect_uris=_resolve_allowed_client_redirect_uris(),
