@@ -789,6 +789,15 @@ def test_version_history_reuses_registry_dates(
                 "8.0.0-rc.1": {
                     "generated": {"git": {"commit_timestamp": "2026-08-01T00:00:00Z"}},
                 },
+                "2.0.0": {
+                    "generated": {"git": {"commit_timestamp": "2026-03-01T00:00:00Z"}},
+                },
+                "1.0.0": {
+                    "generated": {"git": {"commit_timestamp": "2026-02-01T00:00:00Z"}},
+                },
+                "0.0.0": {
+                    "generated": {"git": {"commit_timestamp": "2025-12-31T00:00:00Z"}},
+                },
             },
         },
     )
@@ -799,6 +808,9 @@ def test_version_history_reuses_registry_dates(
         for version, date in [
             ("8.0.0-rc.1", "2026-08-02"),
             ("7.2.1", "2026-07-13"),
+            ("3.0.0", "2026-04-01"),
+            ("2.0.0", "2026-03-02"),
+            ("1.0.0", "2026-02-02"),
             ("0.0.0", "2026-01-01"),
         ]
     )
@@ -823,6 +835,9 @@ def test_version_history_reuses_registry_dates(
     assert [version.release_date for version in cold] == [
         "2026-08-01",
         expected_date,
+        "2026-04-01",
+        "2026-03-01",
+        "2026-02-01",
         "2026-01-01",
     ]
     assert warm == cold
