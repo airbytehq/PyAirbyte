@@ -48,9 +48,11 @@ from pydantic import AnyUrl
 from starlette.applications import Starlette
 from starlette.testclient import TestClient
 
+
 from airbyte.exceptions import AirbyteCloudError, AirbyteMissingResourceError
 from airbyte.mcp import _sso_auth as sso
 from airbyte.mcp import _sso_login_page as login_page
+from airbyte.mcp import server
 from airbyte.mcp._oidc_token_signing import (
     AirbyteOidcProxy,
     OidcAccessTokenSigningConfig,
@@ -787,6 +789,102 @@ def harness(monkeypatch: MonkeyPatch) -> Iterator[_Harness]:
         yield _Harness(proxy, client, user_lookup_calls)
 
 
+def _route_authorize_params(client_id: str, redirect_uri: str) -> dict[str, str]:
+    return {
+        "response_type": "code",
+        "client_id": client_id,
+        "redirect_uri": redirect_uri,
+        "state": "state",
+        "scope": "openid",
+        "code_challenge": "client-challenge",
+        "code_challenge_method": "S256",
+    }
+
+
+@pytest.mark.parametrize("with_sso", [False, True], ids=["oidc", "sso"])
+def test_redirect_policy_on_auth_routes(
+    monkeypatch: MonkeyPatch, with_sso: bool
+) -> None:
+    _patch_default_discovery(monkeypatch)
+    monkeypatch.setenv(server.MCP_SERVER_URL_ENV, BASE_URL)
+    monkeypatch.setenv(server.OIDC_CLIENT_ID_ENV, CLIENT_ID)
+    monkeypatch.setenv(server.OIDC_CLIENT_SECRET_ENV, CLIENT_SECRET)
+    monkeypatch.setenv(server.OIDC_CONFIG_URL_ENV, DEFAULT_CONFIG_URL)
+    if with_sso:
+        monkeypatch.setenv(server.SSO_OIDC_CONFIG_URL_TEMPLATE_ENV, TEMPLATE)
+    else:
+        monkeypatch.delenv(server.SSO_OIDC_CONFIG_URL_TEMPLATE_ENV, raising=False)
+    store = MemoryStore()
+    monkeypatch.setattr(server, "_resolve_client_storage", lambda **_: store)
+
+    allowed = "https://allowed.example/cb"
+    other = "https://other.example/cb"
+    pathless = "https://pathless.example"
+    unlisted = "https://unlisted.example/cb"
+    monkeypatch.setenv(server.ALLOWED_CLIENT_REDIRECT_URIS_ENV, unlisted)
+    old_auth = server._create_auth()
+    assert old_auth is not None
+    with TestClient(
+        Starlette(routes=old_auth.get_routes("/mcp")), base_url=BASE_URL
+    ) as client:
+        registration = client.post("/register", json={"redirect_uris": [unlisted]})
+        assert registration.status_code == 201
+        old_id = registration.json()["client_id"]
+
+    monkeypatch.setenv(
+        server.ALLOWED_CLIENT_REDIRECT_URIS_ENV,
+        f"{allowed},{other},{pathless},http://localhost",
+    )
+    auth = server._create_auth()
+    assert auth is not None
+    assert isinstance(auth, sso.AirbyteSsoOidcProxy) == with_sso
+    login_url = (
+        f"{BASE_URL}{sso.SSO_LOGIN_PATH}"
+        if with_sso
+        else f"{DEFAULT_ISSUER}/protocol/openid-connect/auth"
+    )
+    with TestClient(
+        Starlette(routes=auth.get_routes("/mcp")),
+        base_url=BASE_URL,
+        follow_redirects=False,
+    ) as client:
+        registration = client.post("/register", json={"redirect_uris": [unlisted]})
+        assert registration.status_code == 400
+        assert registration.json()["error"] == "invalid_redirect_uri"
+        assert "location" not in registration.headers
+
+        registration = client.post(
+            "/register", json={"redirect_uris": [allowed, pathless, MCP_REDIRECT_URI]}
+        )
+        assert registration.status_code == 201
+        client_id = registration.json()["client_id"]
+
+        for registered_id, callback in [
+            (client_id, other),
+            (client_id, unlisted),
+            (old_id, unlisted),
+            (CLIENT_ID, unlisted),
+            (client_id, "http://localhost:5678/different"),
+        ]:
+            response = client.get(
+                "/authorize", params=_route_authorize_params(registered_id, callback)
+            )
+            assert response.status_code == 400
+            assert "location" not in response.headers
+
+        for registered_id, callback in [
+            (client_id, allowed),
+            (client_id, pathless),
+            (client_id, "http://localhost:5678/cb"),
+            (CLIENT_ID, allowed),
+        ]:
+            response = client.get(
+                "/authorize", params=_route_authorize_params(registered_id, callback)
+            )
+            assert response.status_code == 302
+            assert response.headers["location"].startswith(login_url)
+
+
 def _login_default(h: _Harness) -> tuple[str, httpx.Response]:
     txn_id = h.start_login()
     _, csrf = h.get_login_page(txn_id)
@@ -1398,7 +1496,12 @@ def test_rs256_browser_token_and_refresh(
     issuer = _issuer("acme") if sso_choice == "sso" else DEFAULT_ISSUER
     fake = _stub_signed_idp(monkeypatch, idp_key, issuer)
     public_url = f"{BASE_URL}/cloud-mcp"
-    proxy = _make_proxy(monkeypatch, signing_config=signing_config, base_url=public_url)
+    proxy = _make_proxy(
+        monkeypatch,
+        signing_config=signing_config,
+        base_url=public_url,
+        allowed_client_redirect_uris=server.DEFAULT_ALLOWED_CLIENT_REDIRECT_URIS,
+    )
     auth = MultiAuth(
         server=proxy, verifiers=[JWTVerifier(jwks_uri="https://headless.example/jwks")]
     )

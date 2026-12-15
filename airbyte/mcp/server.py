@@ -50,12 +50,12 @@ Cloud API bearer.
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 import os
 import pkgutil
 import sys
 from contextlib import asynccontextmanager
-from functools import partial
 from typing import TYPE_CHECKING, Protocol
 
 from fastmcp_extensions import (
@@ -75,6 +75,7 @@ if TYPE_CHECKING:
 
     from fastmcp import FastMCP
     from fastmcp.server.auth import AuthProvider
+    from fastmcp.server.auth.oidc_proxy import OIDCProxy
     from key_value.aio.protocols.key_value import AsyncKeyValue
     from starlette.requests import Request
 
@@ -88,10 +89,14 @@ from airbyte.mcp._error_handling import (
     AgentErrorTextMiddleware,
     format_user_facing_error,
 )
-from airbyte.mcp._oidc_token_signing import AirbyteOidcProxy, OidcAccessTokenSigningConfig
+from airbyte.mcp._oidc_token_signing import OidcAccessTokenSigningConfig
 from airbyte.mcp._policy_middleware import PolicyGuardMiddleware
 from airbyte.mcp._scope import CallScopeMiddleware, call_scope_properties
-from airbyte.mcp._sso_auth import SsoRealmConfig, make_sso_proxy_factory
+from airbyte.mcp._sso_auth import (
+    AirbyteOIDCProxy,
+    SsoRealmConfig,
+    make_sso_proxy_factory,
+)
 from airbyte.mcp._telemetry import ServerConnectedTelemetryMiddleware, request_properties
 from airbyte.mcp._tool_utils import (
     AIRBYTE_EXCLUDE_MODULES_CONFIG_ARG,
@@ -233,6 +238,30 @@ OIDC_CLIENT_ID_ENV = "AIRBYTE_MCP_OIDC_CLIENT_ID"
 OIDC_CLIENT_SECRET_ENV = "AIRBYTE_MCP_OIDC_CLIENT_SECRET"
 OIDC_CONFIG_URL_ENV = "AIRBYTE_MCP_OIDC_CONFIG_URL"
 OIDC_RSA_PRIVATE_KEY_ENV = "AIRBYTE_MCP_OIDC_RSA_PRIVATE_KEY"
+ALLOWED_CLIENT_REDIRECT_URIS_ENV = "AIRBYTE_MCP_ALLOWED_CLIENT_REDIRECT_URIS"
+
+DEFAULT_ALLOWED_CLIENT_REDIRECT_URIS = [
+    "https://claude.ai/api/mcp/auth_callback",
+    "https://chatgpt.com/connector_platform_oauth_redirect",
+    "https://chatgpt.com/connector/oauth/*",
+    "cursor://anysphere.cursor-mcp/oauth/callback",
+    "https://www.cursor.com/agents/mcp/oauth/callback",
+    "https://www.cursor.com/bot/mcp/oauth/callback",
+    "https://vscode.dev/redirect",
+    "https://insiders.vscode.dev/redirect",
+    "https://api.devin.ai/mcp/oauth/callback",
+    "https://www.perplexity.ai/rest/connections/oauth_callback",
+    "https://enterprise.perplexity.ai/rest/connections/oauth_callback",
+    "https://www.perplexity.com/rest/connections/oauth_callback",
+    "https://enterprise.perplexity.com/rest/connections/oauth_callback",
+    "https://callback.mistral.ai/v1/integrations_auth/oauth2_callback",
+    "https://antigravity.google/oauth-callback",
+    "https://antigravity.google.com/oauth/callback",
+    "https://vertexaisearch.cloud.google.com/oauth-redirect",
+    "http://localhost",
+    "http://127.0.0.1",
+    "http://[::1]",
+]
 
 # Upstream authorize scopes requested for the interactive OIDC flow, also
 # advertised to clients via DCR/`.well-known` and enforced on the verified
@@ -315,6 +344,28 @@ def _env_or_default(name: str, default: str) -> str:
     """
     value = os.getenv(name, "").strip()
     return value or default
+
+
+def _resolve_allowed_client_redirect_uris() -> list[str]:
+    """Resolve callback patterns, replacing defaults when the env var is set."""
+    configured = os.getenv(ALLOWED_CLIENT_REDIRECT_URIS_ENV)
+    if configured is None:
+        return DEFAULT_ALLOWED_CLIENT_REDIRECT_URIS.copy()
+    return [entry.strip() for entry in configured.split(",") if entry.strip()]
+
+
+def _make_oidc_proxy_factory(
+    *,
+    sso_config: SsoRealmConfig | None,
+    allowed_client_redirect_uris: list[str],
+    signing_config: OidcAccessTokenSigningConfig | None,
+) -> functools.partial[OIDCProxy]:
+    factory = make_sso_proxy_factory(sso_config) if sso_config is not None else AirbyteOIDCProxy
+    return functools.partial(
+        factory,
+        allowed_client_redirect_uris=allowed_client_redirect_uris,
+        signing_config=signing_config,
+    )
 
 
 def _resolve_client_storage(*, encryption_source_material: str) -> AsyncKeyValue | None:
@@ -501,14 +552,6 @@ def _create_auth() -> AuthProvider | None:  # noqa: PLR0914
                 "an OpenID Connect discovery URL."
             )
             raise ValueError(msg)
-        proxy_factory = None
-        if sso_config is not None:
-            if signing_config is None:
-                proxy_factory = make_sso_proxy_factory(sso_config)
-            else:
-                proxy_factory = make_sso_proxy_factory(sso_config, signing_config=signing_config)
-        elif signing_config is not None:
-            proxy_factory = partial(AirbyteOidcProxy, signing_config=signing_config)
         oidc = OIDCAuthConfig(
             config_url=config_url,
             client_id=oidc_client_id,
@@ -522,7 +565,11 @@ def _create_auth() -> AuthProvider | None:  # noqa: PLR0914
             # "consent disabled" warning that `False` logs on every startup.
             require_authorization_consent="external",
             extra_authorize_params=AIRBYTE_CLOUD_EXTRA_AUTHORIZE_PARAMS,
-            proxy_factory=proxy_factory,
+            proxy_factory=_make_oidc_proxy_factory(
+                sso_config=sso_config,
+                allowed_client_redirect_uris=_resolve_allowed_client_redirect_uris(),
+                signing_config=signing_config,
+            ),
         )
 
     return build_mcp_auth(oidc=oidc, jwt=jwt_configs or None, base_url=base_url)

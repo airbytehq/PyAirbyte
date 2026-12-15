@@ -29,14 +29,15 @@ from cryptography.hazmat.primitives.serialization import (
 from fastmcp.server.auth import MultiAuth
 from fastmcp.server.auth.oidc_proxy import OIDCProxy
 from fastmcp.server.auth.providers.jwt import JWTVerifier
+from fastmcp.server.auth.redirect_validation import validate_redirect_uri
 from fastmcp_extensions import JWTAuthConfig, OIDCAuthConfig
 
 from airbyte.mcp import _client_credentials as client_credentials
 from airbyte.mcp import _otel
 from airbyte.mcp import http_main
 from airbyte.mcp import server
-from airbyte.mcp._oidc_token_signing import AirbyteOidcProxy
 from airbyte.mcp._sso_auth import (
+    AirbyteOIDCProxy,
     AirbyteSsoOidcProxy,
     InvalidRealmIdentifierError,
     SsoRealmConfig,
@@ -56,6 +57,7 @@ _ALL_AUTH_ENV = (
     server.OIDC_CONFIG_URL_ENV,
     server.OIDC_RSA_PRIVATE_KEY_ENV,
     server.USER_ID_HASH_KEY_ENV,
+    server.ALLOWED_CLIENT_REDIRECT_URIS_ENV,
     server.OIDC_CLIENT_STORAGE_FACTORY_ENV,
     server.SSO_OIDC_CONFIG_URL_TEMPLATE_ENV,
     server.SSO_IDP_HINT_ENV,
@@ -647,12 +649,46 @@ def _set_interactive_oidc_env(monkeypatch: MonkeyPatch) -> None:
 def test_create_auth_without_sso_template_builds_stock_proxy(
     monkeypatch: MonkeyPatch,
 ) -> None:
-    """No template means no `proxy_factory`, so `build_mcp_auth` uses `OIDCProxy` itself."""
+    """Without a template, the proxy validates redirects without SSO routing."""
     _clear_all_auth_env(monkeypatch)
     _set_interactive_oidc_env(monkeypatch)
     captured = _capture_build_mcp_auth(monkeypatch)
     server._create_auth()
-    assert captured["oidc"].proxy_factory is None
+    factory = captured["oidc"].proxy_factory
+    assert isinstance(factory, functools.partial)
+    assert factory.func is AirbyteOIDCProxy
+    assert factory.keywords["allowed_client_redirect_uris"] == (
+        server.DEFAULT_ALLOWED_CLIENT_REDIRECT_URIS
+    )
+
+
+def test_create_auth_redirect_uri_allowlist_env_replaces_defaults(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    _clear_all_auth_env(monkeypatch)
+    _set_interactive_oidc_env(monkeypatch)
+    monkeypatch.setenv(
+        server.ALLOWED_CLIENT_REDIRECT_URIS_ENV,
+        " https://example.test/cb, ",
+    )
+    captured = _capture_build_mcp_auth(monkeypatch)
+    server._create_auth()
+    factory = captured["oidc"].proxy_factory
+    assert isinstance(factory, functools.partial)
+    assert factory.keywords["allowed_client_redirect_uris"] == [
+        "https://example.test/cb"
+    ]
+
+
+def test_default_redirect_uri_allowlist_rejects_unlisted_uri() -> None:
+    assert not validate_redirect_uri(
+        "https://attacker.example/cb",
+        server.DEFAULT_ALLOWED_CLIENT_REDIRECT_URIS,
+    )
+    assert validate_redirect_uri(
+        "http://localhost:49152/callback",
+        server.DEFAULT_ALLOWED_CLIENT_REDIRECT_URIS,
+    )
 
 
 def test_create_auth_blank_sso_template_is_unset(monkeypatch: MonkeyPatch) -> None:
@@ -661,7 +697,12 @@ def test_create_auth_blank_sso_template_is_unset(monkeypatch: MonkeyPatch) -> No
     monkeypatch.setenv(server.SSO_OIDC_CONFIG_URL_TEMPLATE_ENV, "   ")
     captured = _capture_build_mcp_auth(monkeypatch)
     server._create_auth()
-    assert captured["oidc"].proxy_factory is None
+    factory = captured["oidc"].proxy_factory
+    assert isinstance(factory, functools.partial)
+    assert factory.func is AirbyteOIDCProxy
+    assert factory.keywords["allowed_client_redirect_uris"] == (
+        server.DEFAULT_ALLOWED_CLIENT_REDIRECT_URIS
+    )
 
 
 _ENCODED_HASH_KEY = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
@@ -675,7 +716,7 @@ def rsa_private_key() -> rsa.RSAPrivateKey:
 @pytest.mark.parametrize(
     ("sso", "key_format", "proxy_class"),
     [
-        (False, PrivateFormat.PKCS8, AirbyteOidcProxy),
+        (False, PrivateFormat.PKCS8, AirbyteOIDCProxy),
         (True, PrivateFormat.TraditionalOpenSSL, AirbyteSsoOidcProxy),
     ],
 )
@@ -684,7 +725,7 @@ def test_create_auth_rsa_factory(
     rsa_private_key: rsa.RSAPrivateKey,
     sso: bool,
     key_format: PrivateFormat,
-    proxy_class: type[AirbyteOidcProxy],
+    proxy_class: type[AirbyteOIDCProxy],
 ) -> None:
     _clear_all_auth_env(monkeypatch)
     _set_interactive_oidc_env(monkeypatch)
@@ -695,11 +736,17 @@ def test_create_auth_rsa_factory(
     ).decode()
     monkeypatch.setenv(server.OIDC_RSA_PRIVATE_KEY_ENV, pem)
     monkeypatch.setenv(server.USER_ID_HASH_KEY_ENV, _ENCODED_HASH_KEY)
+    monkeypatch.setenv(
+        server.ALLOWED_CLIENT_REDIRECT_URIS_ENV, "https://example.test/cb"
+    )
     captured = _capture_build_mcp_auth(monkeypatch)
     server._create_auth()
     factory = captured["oidc"].proxy_factory
     assert isinstance(factory, functools.partial)
     assert factory.func is proxy_class
+    assert factory.keywords["allowed_client_redirect_uris"] == [
+        "https://example.test/cb"
+    ]
     assert factory.keywords["signing_config"].user_hash_key == bytes(range(32))
     assert pem not in repr(factory)
 
@@ -774,6 +821,9 @@ def test_create_auth_sso_template_installs_realm_proxy_factory(
     factory = oidc.proxy_factory
     assert isinstance(factory, functools.partial)
     assert factory.func is AirbyteSsoOidcProxy
+    assert factory.keywords["allowed_client_redirect_uris"] == (
+        server.DEFAULT_ALLOWED_CLIENT_REDIRECT_URIS
+    )
     config = factory.keywords["sso_config"]
     assert isinstance(config, SsoRealmConfig)
     assert config.discovery_url_template == _SSO_TEMPLATE
