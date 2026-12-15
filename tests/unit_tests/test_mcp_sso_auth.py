@@ -1577,6 +1577,9 @@ def test_rs256_browser_token_and_refresh(
         assert verified is not None and verified.token == fake.access_token
         assert rotated_claims["user_id_hash"] == hash_user_id(verified, key=_HASH_KEY)
         assert rotated_claims["user_id_hash"] != claims["user_id_hash"]
+        assert (
+            client.portal.call(proxy.load_access_token, tokens["access_token"]) is None
+        )
         refresh_claims = proxy.jwt_issuer.verify_token(
             rotated["refresh_token"], expected_token_use="refresh"
         )

@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
+from fastmcp.server.auth import AccessToken
 from fastmcp.server.auth.jwt_issuer import JWTIssuer
 from fastmcp.server.auth.oidc_proxy import OIDCProxy
 from joserfc import jwt
@@ -27,7 +28,7 @@ from airbyte.mcp._user_id_hash import hash_user_id
 
 if TYPE_CHECKING:
     from fastmcp.server.auth.oauth_proxy.upstream import AsyncOAuth2Client
-    from mcp.server.auth.provider import AccessToken, AuthorizationCode, RefreshToken
+    from mcp.server.auth.provider import AuthorizationCode, RefreshToken
     from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
     from starlette.requests import Request
 
@@ -307,13 +308,18 @@ class SignedOidcProxy(OIDCProxy):
             self._signing_grant.reset(grant)
 
     async def load_access_token(self, token: str) -> AccessToken | None:
-        """Require any transparent refresh to retain the client token's identity."""
+        """Require the backing upstream token to match the signed client identity."""
         active_grant = _Grant(refresh=True)
         grant = self._signing_grant.set(active_grant)
         try:
             verified = await super().load_access_token(token)
             # FastMCP may accept the previous bearer after a proactive refresh fails.
-            return None if active_grant.rejected else verified
+            if active_grant.rejected or not isinstance(verified, AccessToken):
+                return None
+            digest = hash_user_id(verified, key=self._signing_config.user_hash_key)
+            return (
+                verified if digest is not None and digest == active_grant.expected_digest else None
+            )
         finally:
             self._signing_grant.reset(grant)
 
