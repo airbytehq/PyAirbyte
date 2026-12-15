@@ -298,12 +298,14 @@ def format_validation_error(error: ValidationError) -> str:
 
 
 _INPUT_VALUE = re.compile(r"input_value=(?:'[^']*'|\"[^\"]*\"|[^\s,\])]+)")
-_HEADER_TOKEN = r"""[^\s'"`,)\]}]+"""
 _BASIC_AUTH = re.compile(
-    rf"(?<![\w-])(Authorization:[ \t]*Basic[ \t]+){_HEADER_TOKEN}", re.IGNORECASE
+    r"""(?<![\w-])(Authorization:[ \t]*Basic[ \t]+)[^\s\\'"`,)\]}]+""",
+    re.IGNORECASE,
 )
 _SECRET_HEADER = re.compile(
-    rf"(?<![\w-])((?:Client-Secret|X-Api-Key):[ \t]*){_HEADER_TOKEN}", re.IGNORECASE
+    r"""(?<![\w-])((?:Client-Secret|X-Api-Key):[ \t]*)"""
+    r"""(?:(["'])(?:\\[^\r\n]|(?!\2)[^\\\r\n])*\2|(?:Bearer[ \t]+)?[^\s\\'"`]+)""",
+    re.IGNORECASE,
 )
 _JSON_PASSWORD = re.compile(r'("password"[ \t\r\n]*:[ \t\r\n]*")(?:[^"\\\x00-\x1f]|\\[^\r\n])*"')
 _BEARER_TOKEN = re.compile(r"Bearer\s+[^\s'\")]+", re.IGNORECASE)
@@ -316,7 +318,7 @@ def redact_agent_text(text: str) -> str:
     text = _INPUT_VALUE.sub("input_value=<redacted>", text)
     text = _JSON_PASSWORD.sub(r'\1<redacted>"', text)
     text = _BASIC_AUTH.sub(r"\1<redacted>", text)
-    text = _SECRET_HEADER.sub(r"\1<redacted>", text)
+    text = _SECRET_HEADER.sub(r"\1\2<redacted>\2", text)
     text = _BEARER_TOKEN.sub("Bearer <redacted>", text)
     text = _URL_CREDENTIALS.sub(r"\1<redacted>@", text)
     return _URL_QUERY.sub(r"\1", text)

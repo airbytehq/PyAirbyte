@@ -488,8 +488,19 @@ def test_redact_agent_text_keeps_connection_error_id_and_url() -> None:
             "(aUtHoRiZaTiOn:\tbAsIc YTpiYw==), request denied",
             "(aUtHoRiZaTiOn:\tbAsIc <redacted>), request denied",
         ),
-        ("[cLiEnT-sEcReT: fake-secret]", "[cLiEnT-sEcReT: <redacted>]"),
-        ("{X-API-KEY:\tfake-key}", "{X-API-KEY:\t<redacted>}"),
+        ("cLiEnT-sEcReT: fake-secret", "cLiEnT-sEcReT: <redacted>"),
+        ("X-API-KEY:\tfake-key", "X-API-KEY:\t<redacted>"),
+        ("X-Api-Key: Bearer fake-key", "X-Api-Key: <redacted>"),
+        ("Client-Secret: Bearer fake-secret", "Client-Secret: <redacted>"),
+        (
+            'X-Api-Key: "fake key", request denied',
+            'X-Api-Key: "<redacted>", request denied',
+        ),
+        (r"Client-Secret: 'fake\'secret'", "Client-Secret: '<redacted>'"),
+        (
+            "Client-Secret: fake)secret\r\nRetry the request",
+            "Client-Secret: <redacted>\r\nRetry the request",
+        ),
         (
             'Error: {"password" : "fake password", "user": "alice"}',
             'Error: {"password" : "<redacted>", "user": "alice"}',
@@ -499,9 +510,9 @@ def test_redact_agent_text_keeps_connection_error_id_and_url() -> None:
             'Error: {"password":"<redacted>", "retry": false}',
         ),
         (
-            "Authorization: Basic YTpiYw==, Client-Secret: fake-secret, X-Api-Key: fake-key"
+            "Authorization: Basic YTpiYw==\nClient-Secret: fake-secret\nX-Api-Key: fake-key"
             '\nBody: {"password": "fake password"}',
-            "Authorization: Basic <redacted>, Client-Secret: <redacted>, X-Api-Key: <redacted>"
+            "Authorization: Basic <redacted>\nClient-Secret: <redacted>\nX-Api-Key: <redacted>"
             '\nBody: {"password": "<redacted>"}',
         ),
     ],
@@ -527,6 +538,17 @@ def test_redact_agent_text_keeps_nontarget_text(text: str) -> None:
     assert redact_agent_text(text) == text
 
 
+@pytest.mark.parametrize("prefix", ["X-Api-Key:", "Authorization: Basic"])
+def test_redact_agent_text_preserves_quoted_header_diagnostics_in_json(
+    prefix: str,
+) -> None:
+    text = json.dumps({"message": f'Invalid "{prefix} demo" header'})
+
+    assert json.loads(redact_agent_text(text)) == {
+        "message": f'Invalid "{prefix} <redacted>" header'
+    }
+
+
 def test_real_middleware_redacts_credentials_in_tool_error() -> None:
     server = _server_with_agent_error_text()
 
@@ -534,13 +556,13 @@ def test_real_middleware_redacts_credentials_in_tool_error() -> None:
     def broken() -> str:
         raise AirbyteLibInputError(
             message="Request denied (Authorization: Basic YTpiYw==); "
-            "Client-Secret: fake-secret, X-Api-Key: fake-key, "
+            "Client-Secret: fake-secret\nX-Api-Key: fake-key\n"
             'body: {"password": "fake password", "user": "alice"}'
         )
 
     assert _call_error(server, "broken") == (
         "Request denied (Authorization: Basic <redacted>); "
-        "Client-Secret: <redacted>, X-Api-Key: <redacted>, "
+        "Client-Secret: <redacted>\nX-Api-Key: <redacted>\n"
         'body: {"password": "<redacted>", "user": "alice"}'
     )
 
