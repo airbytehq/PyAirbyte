@@ -11,10 +11,12 @@ import logging
 import re
 import sys
 import unicodedata
+from contextlib import suppress
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
 from fastmcp.exceptions import DisabledError, NotFoundError
+from fastmcp.server.dependencies import get_access_token, get_http_request
 from fastmcp.server.middleware import Middleware
 from fastmcp.telemetry import suppress_fastmcp_telemetry
 from fastmcp_extensions._telemetry_middleware import unwrap_tool_error  # noqa: PLC2701
@@ -24,6 +26,7 @@ from fastmcp_extensions.otel._extras import (
     error_stack,  # noqa: PLC2701
 )
 from fastmcp_extensions.otel.middleware import arg_trace_attributes
+from fastmcp_extensions.server_config import get_mcp_config
 from mcp.types import (
     CallToolResult,
     InitializeRequest,
@@ -33,6 +36,7 @@ from mcp.types import (
 )
 from opentelemetry.instrumentation.requests import RequestsInstrumentor
 
+from airbyte.constants import MCP_CONFIG_WORKSPACE_ID, is_hosted_mcp_mode
 from airbyte.mcp._error_handling import (
     MCP_TOOL_USER_FACING_ERRORS,
     classify_mcp_tool_error,
@@ -41,8 +45,9 @@ from airbyte.mcp._error_handling import (
     tool_error_trace_message,
 )
 from airbyte.mcp._otel import _arg_key, _env, _flag
-from airbyte.mcp._scope import current_call_scope, scope_from_request
+from airbyte.mcp._scope import _as_uuid, current_call_scope, scope_from_request
 from airbyte.mcp._trace_attributes import agent_action_attributes
+from airbyte.mcp._user_id_hash import hash_user_id
 from airbyte.version import get_version
 
 
@@ -138,10 +143,7 @@ def _call_id_digest(request_id: object) -> str:
 
 
 def _request_trace_attributes() -> dict[str, str]:
-    from fastmcp.server.dependencies import (  # noqa: PLC0415
-        get_http_headers,
-        get_http_request,
-    )
+    from fastmcp.server.dependencies import get_http_headers  # noqa: PLC0415
 
     from airbyte.mcp._telemetry import (  # noqa: PLC0415
         _SESSION_ID_STATE_KEY,
@@ -467,7 +469,7 @@ def install(app: FastMCP, *, environ: Mapping[str, str] | None = None) -> None:
     index = next(
         i for i, item in enumerate(middleware) if isinstance(item, FastMCPServerMiddleware)
     )
-    middleware.insert(index, _DatadogRequestMiddleware(environ=environ))
+    middleware.insert(index, _DatadogRequestMiddleware(app=app, environ=environ))
     if _flag(environ, "AIRBYTE_MCP_INTENT_CAPTURE") and (
         INTENT_INSTRUCTIONS_SENTENCE.strip() not in (app.instructions or "")
     ):
@@ -586,7 +588,33 @@ def _annotate_attributes(
         LLMObs.annotate(span, metadata=metadata)
 
 
-def _annotate_request(span: Span, ctx: ServerRequestContext[Any], *, llmobs: bool = True) -> None:
+def _hosted_request_attributes(method: str, app: FastMCP | None) -> dict[str, str]:
+    if not is_hosted_mcp_mode():
+        return {}
+    try:
+        get_http_request()
+    except RuntimeError:
+        return {}
+
+    attrs: dict[str, str] = {}
+    if (key := _arg_key()) is not None:
+        with suppress(TypeError):
+            if digest := hash_user_id(get_access_token(), key=key):
+                attrs["airbyte.mcp.user_id_hash"] = digest
+    if method == "tools/list" and app is not None:
+        with suppress(AttributeError, KeyError, RuntimeError, ValueError):
+            if workspace := _as_uuid(get_mcp_config(app, MCP_CONFIG_WORKSPACE_ID)):
+                attrs["airbyte.mcp.workspace_id"] = workspace
+    return attrs
+
+
+def _annotate_request(
+    span: Span,
+    ctx: ServerRequestContext[Any],
+    *,
+    llmobs: bool = True,
+    app: FastMCP | None = None,
+) -> None:
     """Annotate protocol identity without copying tool arguments into the SDK."""
     request_types = {
         "initialize": InitializeRequest,
@@ -606,6 +634,7 @@ def _annotate_request(span: Span, ctx: ServerRequestContext[Any], *, llmobs: boo
                 client_version=f"{client['name']}_{client['version']}",
             )
     attrs = _request_trace_attributes()
+    attrs.update(_hosted_request_attributes(ctx.method, app))
     if tool_call:
         try:
             from fastmcp.server.dependencies import get_context  # noqa: PLC0415
@@ -661,7 +690,10 @@ def _annotate_request(span: Span, ctx: ServerRequestContext[Any], *, llmobs: boo
 
 
 class _DatadogRequestMiddleware:
-    def __init__(self, *, environ: Mapping[str, str] | None = None) -> None:
+    def __init__(
+        self, *, app: FastMCP | None = None, environ: Mapping[str, str] | None = None
+    ) -> None:
+        self.app = app
         self.distributed_tracing = _env(environ).get(
             "DD_MCP_DISTRIBUTED_TRACING", "true"
         ).lower() in {"true", "1"}
@@ -738,7 +770,7 @@ class _DatadogRequestMiddleware:
                 # Per-tool APM trace metrics group by resource; keep it bounded.
                 span.resource = name if name in _TOOL_MODULES else "unknown_tool"
             span.set_metric("_dd.measured", 1)
-            _annotate_request(span, ctx, llmobs=tool_call)
+            _annotate_request(span, ctx, llmobs=tool_call, app=self.app)
         except Exception:
             logger.debug("Datadog request attributes unavailable")
         try:
