@@ -54,8 +54,8 @@ from airbyte.mcp import _sso_auth as sso
 from airbyte.mcp import _sso_login_page as login_page
 from airbyte.mcp import server
 from airbyte.mcp._oidc_token_signing import (
-    AirbyteOidcProxy,
     OidcAccessTokenSigningConfig,
+    SignedOidcProxy,
 )
 from airbyte.mcp._transport_security import HostOriginGuardMiddleware
 from airbyte.mcp._user_id_hash import hash_user_id
@@ -1403,7 +1403,7 @@ def _signed_idp_token(
 
 
 def _browser_code(
-    client: TestClient, portal: Any, proxy: AirbyteOidcProxy, *, sso_choice: str | None
+    client: TestClient, portal: Any, proxy: SignedOidcProxy, *, sso_choice: str | None
 ) -> str:
     portal.call(
         proxy.register_client,
@@ -1685,7 +1685,7 @@ def test_rs256_transparent_refresh_requires_same_identity(
     proxy = (
         _make_proxy(monkeypatch, **proxy_kwargs)
         if with_sso
-        else AirbyteOidcProxy(**proxy_kwargs)
+        else SignedOidcProxy(**proxy_kwargs)
     )
     with TestClient(
         Starlette(routes=proxy.get_routes("/mcp")), base_url=BASE_URL
@@ -1722,7 +1722,20 @@ def test_rs256_transparent_refresh_requires_same_identity(
             return {**response, "refresh_token": "rotated", "expires_in": 3600}
 
         monkeypatch.setattr(fake, "refresh_token", rotate)
+        verify_count = 0
+        verify = proxy.jwt_issuer.verify_token
+
+        def count_verify(
+            token: str, expected_token_use: str = "access"
+        ) -> dict[str, Any]:
+            nonlocal verify_count
+            if token == access_token:
+                verify_count += 1
+            return verify(token, expected_token_use=expected_token_use)
+
+        monkeypatch.setattr(proxy.jwt_issuer, "verify_token", count_verify)
         verified = client.portal.call(proxy.load_access_token, access_token)
+        assert verify_count == 1
         assert [call["url"] for call in fake.refresh_calls] == [
             f"{issuer}/protocol/openid-connect/token"
         ]
@@ -1747,7 +1760,7 @@ def test_plain_rs256_rejected_authorization_code(
 ) -> None:
     fake = _stub_signed_idp(monkeypatch, idp_key, DEFAULT_ISSUER)
     _patch_default_discovery(monkeypatch)
-    proxy = AirbyteOidcProxy(**_proxy_kwargs(signing_config=signing_config))
+    proxy = SignedOidcProxy(**_proxy_kwargs(signing_config=signing_config))
     if failure == "missing_access":
 
         async def no_token(**_kwargs: Any) -> dict[str, Any]:
@@ -1777,7 +1790,7 @@ def test_plain_rs256_refresh_requires_an_access_token(
 ) -> None:
     fake = _stub_signed_idp(monkeypatch, idp_key, DEFAULT_ISSUER)
     _patch_default_discovery(monkeypatch)
-    proxy = AirbyteOidcProxy(**_proxy_kwargs(signing_config=signing_config))
+    proxy = SignedOidcProxy(**_proxy_kwargs(signing_config=signing_config))
 
     async def no_token(**_kwargs: Any) -> dict[str, Any]:
         return {"expires_in": 300, "refresh_token": "rejected-rotation"}
@@ -1804,7 +1817,7 @@ def test_rsa_only_proxy_checks_fastmcp_compatibility(
 ) -> None:
     monkeypatch.delattr(fastmcp_proxy_module.OAuthProxy, "_extract_upstream_claims")
     with pytest.raises(RuntimeError, match="_extract_upstream_claims"):
-        AirbyteOidcProxy(**_proxy_kwargs(signing_config=signing_config))
+        SignedOidcProxy(**_proxy_kwargs(signing_config=signing_config))
 
 
 def test_sso_callback_allows_linked_airbyte_user(

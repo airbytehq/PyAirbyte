@@ -131,11 +131,18 @@ class Rs256AccessTokenIssuer(JWTIssuer):
     """Sign access tokens with RSA while keeping refresh tokens symmetric."""
 
     def __init__(
-        self, issuer: str, audience: str, signing_key: bytes, config: OidcAccessTokenSigningConfig
+        self,
+        issuer: str,
+        audience: str,
+        signing_key: bytes,
+        config: OidcAccessTokenSigningConfig,
+        *,
+        signing_grant: ContextVar[_Grant | None] | None = None,
     ) -> None:
         super().__init__(issuer, audience, signing_key)
         self._config = config
         self._kid = config.public_jwk["kid"]
+        self._signing_grant = signing_grant
 
     def issue_access_token(
         self,
@@ -205,6 +212,8 @@ class Rs256AccessTokenIssuer(JWTIssuer):
         ):
             msg = "Invalid RS256 access token claims"
             raise JoseError(msg)
+        if self._signing_grant is not None and (grant := self._signing_grant.get()) is not None:
+            grant.expected_digest = claims[_HASH_CLAIM]
         return claims
 
 
@@ -220,7 +229,7 @@ class _Grant:
     rejected: bool = False
 
 
-class AirbyteOidcProxy(OIDCProxy):
+class SignedOidcProxy(OIDCProxy):
     """OIDC proxy with RSA access-token signing."""
 
     def __init__(
@@ -242,7 +251,11 @@ class AirbyteOidcProxy(OIDCProxy):
         super().set_mcp_path(mcp_path)
         issuer = self.jwt_issuer
         self._jwt_issuer = Rs256AccessTokenIssuer(
-            issuer.issuer, issuer.audience, self._jwt_signing_key, self._signing_config
+            issuer.issuer,
+            issuer.audience,
+            self._jwt_signing_key,
+            self._signing_config,
+            signing_grant=self._signing_grant,
         )
 
     def get_routes(self, mcp_path: str | None = None) -> list[Route]:
@@ -295,11 +308,7 @@ class AirbyteOidcProxy(OIDCProxy):
 
     async def load_access_token(self, token: str) -> AccessToken | None:
         """Require any transparent refresh to retain the client token's identity."""
-        try:
-            digest = self.jwt_issuer.verify_token(token)[_HASH_CLAIM]
-        except JoseError:
-            return None
-        active_grant = _Grant(refresh=True, expected_digest=digest)
+        active_grant = _Grant(refresh=True)
         grant = self._signing_grant.set(active_grant)
         try:
             verified = await super().load_access_token(token)
@@ -332,6 +341,7 @@ class AirbyteOidcProxy(OIDCProxy):
             active_grant.digest = digest
             return response
 
+        # FastMCP 4.1.6 stores refresh responses before its claims hook, so check here.
         client.refresh_token = validated_refresh  # type: ignore[method-assign]
         return client
 

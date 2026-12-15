@@ -88,7 +88,7 @@ from airbyte.constants import (
 )
 from airbyte.mcp._oidc_token_signing import (
     SIGNING_FASTMCP_METHODS,
-    AirbyteOidcProxy,
+    SignedOidcProxy,
     missing_fastmcp_methods,
 )
 from airbyte.mcp._sso_login_page import CHOICE_DEFAULT, CHOICE_SSO, render_login_page
@@ -781,7 +781,7 @@ class AirbyteProxyDCRClient(ProxyDCRClient):
         return validated
 
 
-class AirbyteOIDCProxy(AirbyteOidcProxy):
+class AirbyteOIDCProxy(SignedOidcProxy):
     """`OIDCProxy` with per-client and deployment-wide redirect validation."""
 
     async def get_client(self, client_id: str) -> OAuthClientInformationFull | None:
