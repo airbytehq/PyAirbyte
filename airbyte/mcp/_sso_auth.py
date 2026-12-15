@@ -58,6 +58,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from http import HTTPStatus
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlencode, urlsplit
 
@@ -249,6 +250,7 @@ class SsoRealmConfig:
     reserved_realms: frozenset[str] = frozenset()
     login_path: str = SSO_LOGIN_PATH
     discovery_timeout_seconds: float = 10.0
+    max_concurrent_discovery_fetches: int = 16
     discovery_cache_ttl_seconds: float = 3600.0
     negative_cache_ttl_seconds: float = 60.0
     max_cached_realms: int = 512
@@ -257,6 +259,9 @@ class SsoRealmConfig:
         _validate_discovery_url_template(self.discovery_url_template)
         if not self.login_path.startswith("/"):
             msg = "login_path must start with '/'"
+            raise ValueError(msg)
+        if self.max_concurrent_discovery_fetches < 1:
+            msg = "max_concurrent_discovery_fetches must be at least 1"
             raise ValueError(msg)
 
     @property
@@ -384,9 +389,17 @@ class SsoRealmRegistry:
         """Create a registry; `fetch` and `clock` are injectable for tests."""
         self._config = config
         self._fetch: DiscoveryFetch = fetch or self._default_fetch
+        self._discovery_client: httpx.AsyncClient | None = None
+        self._discovery_slots = asyncio.Semaphore(config.max_concurrent_discovery_fetches)
         self._clock = clock
         self._cache: OrderedDict[str, _CacheEntry] = OrderedDict()
         self._locks: dict[str, asyncio.Lock] = {}
+
+    async def aclose(self) -> None:
+        """Close the discovery client, if one was opened."""
+        if self._discovery_client is not None:
+            await self._discovery_client.aclose()
+            self._discovery_client = None
 
     @property
     def config(self) -> SsoRealmConfig:
@@ -468,9 +481,14 @@ class SsoRealmRegistry:
             self._cache.popitem(last=False)
 
     async def _discover(self, realm: str) -> RealmEndpoints | None:
+        if self._discovery_slots.locked():
+            msg = "SSO realm discovery is at capacity"
+            raise RealmDiscoveryUnavailableError(msg)
+
         url = self.discovery_url_for(realm)
         try:
-            response = await self._fetch(url)
+            async with self._discovery_slots:
+                response = await self._fetch(url)
         except httpx.HTTPError as exc:
             msg = f"Discovery request for SSO realm {realm!r} failed: {exc}"
             raise RealmDiscoveryUnavailableError(msg) from exc
@@ -526,8 +544,14 @@ class SsoRealmRegistry:
         raise RealmDiscoveryUnavailableError(msg)
 
     async def _default_fetch(self, url: str) -> httpx.Response:
-        async with httpx.AsyncClient(timeout=self._config.discovery_timeout_seconds) as client:
-            return await client.get(url)
+        if self._discovery_client is None:
+            limit = self._config.max_concurrent_discovery_fetches
+            self._discovery_client = httpx.AsyncClient(
+                timeout=self._config.discovery_timeout_seconds,
+                limits=httpx.Limits(max_connections=limit, max_keepalive_connections=limit),
+                cookies=CookieJar(policy=DefaultCookiePolicy(allowed_domains=())),
+            )
+        return await self._discovery_client.get(url)
 
 
 class MultiRealmTokenVerifier(TokenVerifier):
@@ -829,6 +853,10 @@ class AirbyteSsoOidcProxy(AirbyteOIDCProxy):
             )
             raise RuntimeError(msg)
         self._sso_choice_store = _SsoChoiceStore(self._client_storage)
+
+    async def close_discovery_client(self) -> None:
+        """Close the shared discovery client at server shutdown."""
+        await self._registry.aclose()
 
     # -- Realm-aware views of the upstream configuration ---------------------------------
     # `OAuthProxy.__init__` sets these four as plain attributes. Replacing them with
