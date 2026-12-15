@@ -1268,20 +1268,12 @@ class AirbyteSsoOidcProxy(AirbyteOIDCProxy):
     ) -> RealmEndpoints | None:
         return await self._endpoints_for_issuer(_peek_issuer(upstream_token_set.access_token))
 
-    async def _endpoints_for_proxy_token(
-        self, token: str, *, token_use: str
-    ) -> RealmEndpoints | None:
+    async def _endpoints_for_proxy_refresh_token(self, token: str) -> RealmEndpoints | None:
         """Resolve the realm behind a FastMCP-issued token via its JTI mapping."""
         try:
-            jti = self.jwt_issuer.verify_token(token, expected_token_use=token_use)["jti"]
-            mapping = await self._jti_mapping_store.get(key=jti)
-            upstream = (
-                await self._upstream_token_store.get(key=mapping.upstream_token_id)
-                if mapping
-                else None
-            )
+            upstream = await self._load_refresh_upstream_token(token)
         except Exception as exc:
-            logger.debug("Could not resolve the SSO realm for a %s token: %s", token_use, exc)
+            logger.debug("Could not resolve the SSO realm for a refresh token: %s", exc)
             return None
         if upstream is None:
             return None
@@ -1296,11 +1288,12 @@ class AirbyteSsoOidcProxy(AirbyteOIDCProxy):
         with realm_context(endpoints):
             return await super()._try_transparent_refresh(upstream_token_set)
 
-    async def exchange_refresh_token(
+    async def _exchange_refresh_token(
         self,
         client: OAuthClientInformationFull,
         refresh_token: RefreshToken,
         scopes: list[str],
+        upstream: UpstreamTokenSet,
     ) -> OAuthToken:
         """Refresh against the realm that issued the upstream token.
 
@@ -1309,14 +1302,12 @@ class AirbyteSsoOidcProxy(AirbyteOIDCProxy):
         attempted against the default realm.
         """
         try:
-            endpoints = await self._endpoints_for_proxy_token(
-                refresh_token.token, token_use="refresh"
-            )
+            endpoints = await self._endpoints_for_upstream_token(upstream)
         except RealmDiscoveryUnavailableError as exc:
             logger.warning("Refusing token refresh: %s", exc)
             raise TokenError("invalid_grant", f"Upstream refresh failed: {exc}") from exc
         with realm_context(endpoints):
-            return await super().exchange_refresh_token(client, refresh_token, scopes)
+            return await super()._exchange_refresh_token(client, refresh_token, scopes, upstream)
 
     async def revoke_token(self, token: SdkAccessToken | RefreshToken) -> None:
         """Revoke against the realm that issued the upstream token.
@@ -1328,7 +1319,7 @@ class AirbyteSsoOidcProxy(AirbyteOIDCProxy):
         try:
             endpoints = await self._endpoints_for_issuer(_peek_issuer(token.token))
             if endpoints is None:
-                endpoints = await self._endpoints_for_proxy_token(token.token, token_use="refresh")
+                endpoints = await self._endpoints_for_proxy_refresh_token(token.token)
         except RealmDiscoveryUnavailableError as exc:
             # Keep FastMCP's local cleanup, skip the upstream call, and never aim
             # it at the default realm.

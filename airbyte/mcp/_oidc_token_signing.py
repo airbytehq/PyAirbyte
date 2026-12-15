@@ -29,6 +29,7 @@ from airbyte.mcp._user_id_hash import hash_user_id, hash_verified_user_claims
 
 
 if TYPE_CHECKING:
+    from fastmcp.server.auth.oauth_proxy.models import UpstreamTokenSet
     from fastmcp.server.auth.oauth_proxy.upstream import AsyncOAuth2Client
     from mcp.server.auth.provider import AuthorizationCode, RefreshToken
     from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
@@ -323,18 +324,30 @@ class SignedOidcProxy(OIDCProxy):
         self, client: OAuthClientInformationFull, refresh_token: RefreshToken, scopes: list[str]
     ) -> OAuthToken:
         """Require the refreshed identity to match the original grant."""
+        upstream = await self._load_refresh_upstream_token(refresh_token.token)
+        if upstream is None:
+            raise TokenError("invalid_grant", _IDENTITY_ERROR)
+        return await self._exchange_refresh_token(client, refresh_token, scopes, upstream)
+
+    async def _load_refresh_upstream_token(self, token: str) -> UpstreamTokenSet | None:
         try:
-            jti = self.jwt_issuer.verify_token(refresh_token.token, expected_token_use="refresh")[
-                "jti"
-            ]
+            jti = self.jwt_issuer.verify_token(token, expected_token_use="refresh")["jti"]
         except (JoseError, KeyError, TypeError) as exc:
             raise TokenError("invalid_grant", "Invalid refresh token") from exc
         mapping = await self._jti_mapping_store.get(key=jti)
-        upstream = (
+        return (
             await self._upstream_token_store.get(key=mapping.upstream_token_id) if mapping else None
         )
+
+    async def _exchange_refresh_token(
+        self,
+        client: OAuthClientInformationFull,
+        refresh_token: RefreshToken,
+        scopes: list[str],
+        upstream: UpstreamTokenSet,
+    ) -> OAuthToken:
         # Stored access tokens were verified before storage and may now be expired.
-        claims = peek_jwt_claims(upstream.access_token) if upstream else None
+        claims = peek_jwt_claims(upstream.access_token)
         expected_digest = hash_verified_user_claims(
             claims or {}, key=self._signing_config.user_hash_key
         )

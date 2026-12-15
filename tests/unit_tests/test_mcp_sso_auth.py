@@ -19,6 +19,7 @@ import json
 import re
 import time
 from typing import TYPE_CHECKING, Any
+from unittest.mock import AsyncMock, Mock
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
@@ -2127,6 +2128,14 @@ def test_refresh_token_exchange_uses_the_issuing_realm(
         proxy_refresh = proxy.jwt_issuer.issue_refresh_token(
             client_id=MCP_CLIENT_ID, scopes=SCOPES, jti="refresh-jti", expires_in=3600
         )
+        verify = Mock(wraps=proxy.jwt_issuer.verify_token)
+        mapping_store = proxy._jti_mapping_store  # noqa: SLF001
+        upstream_store = proxy._upstream_token_store  # noqa: SLF001
+        get_mapping = AsyncMock(wraps=mapping_store.get)
+        get_upstream = AsyncMock(wraps=upstream_store.get)
+        monkeypatch.setattr(proxy.jwt_issuer, "verify_token", verify)
+        monkeypatch.setattr(mapping_store, "get", get_mapping)
+        monkeypatch.setattr(upstream_store, "get", get_upstream)
         result = await proxy.exchange_refresh_token(
             client,
             RefreshToken(
@@ -2138,6 +2147,9 @@ def test_refresh_token_exchange_uses_the_issuing_realm(
             SCOPES,
         )
         assert result.access_token
+        assert verify.call_count == 2
+        assert get_mapping.await_count == 2
+        assert get_upstream.await_count == 2
         return fake.refresh_calls
 
     calls = asyncio.run(scenario())
