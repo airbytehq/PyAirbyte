@@ -15,11 +15,10 @@ from typing import Any, Self, cast
 
 import requests
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 
 from airbyte import exceptions as exc
 from airbyte._registry_utils import (
-    fetch_registry_version_date,
     parse_changelog_html,
     registry_entry_commit_date,
 )
@@ -148,6 +147,8 @@ class ConnectorMetadata(BaseModel):
     github_issue_label: str | None = None
     """GitHub issue label for the connector."""
 
+    _release_candidate_dates: dict[str, str] = PrivateAttr(default_factory=dict)
+
     @property
     def default_install_type(self) -> InstallType:
         """Return the default install type for the connector."""
@@ -213,7 +214,7 @@ def _registry_entry_to_connector_metadata(entry: dict) -> ConnectorMetadata:
         if x
     }
 
-    return ConnectorMetadata(
+    metadata = ConnectorMetadata(
         name=name,
         display_name=entry.get("name"),
         connector_type=connector_type,
@@ -231,6 +232,13 @@ def _registry_entry_to_connector_metadata(entry: dict) -> ConnectorMetadata:
         release_date=entry.get("releaseDate") or registry_entry_commit_date(entry),
         github_issue_label=entry.get("githubIssueLabel"),
     )
+    releases = entry.get("releases")
+    candidates = releases.get("releaseCandidates") if isinstance(releases, dict) else None
+    if isinstance(candidates, dict):
+        for version, candidate in candidates.items():
+            if isinstance(candidate, dict) and (date := registry_entry_commit_date(candidate)):
+                metadata._release_candidate_dates[version] = date  # noqa: SLF001
+    return metadata
 
 
 def _get_registry_cache(
@@ -627,12 +635,14 @@ def get_connector_version_history(
             print(f"{v.version}: {v.release_date}")
         ```
     """
-    if connector_name not in get_available_connectors(InstallType.ANY):
+    cache = _get_registry_cache()
+    metadata = cache.get(connector_name)
+    if metadata is None:
         raise exc.AirbyteConnectorNotRegisteredError(
             connector_name=connector_name,
             context={
                 "registry_url": _get_registry_url(),
-                "available_connectors": get_available_connectors(InstallType.ANY),
+                "available_connectors": sorted(cache),
             },
         )
 
@@ -662,7 +672,11 @@ def get_connector_version_history(
     versions = [ConnectorVersionInfo(**version_dict) for version_dict in version_dicts]
 
     for version_info in versions[:num_versions_to_validate]:
-        registry_date = fetch_registry_version_date(connector_name, version_info.version)
+        registry_date = (
+            metadata.release_date
+            if metadata.latest_available_version == version_info.version
+            else None
+        ) or metadata._release_candidate_dates.get(version_info.version)  # noqa: SLF001
         if registry_date:
             version_info.release_date = registry_date
             logger.debug(

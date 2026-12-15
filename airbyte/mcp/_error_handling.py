@@ -298,14 +298,40 @@ def format_validation_error(error: ValidationError) -> str:
 
 
 _INPUT_VALUE = re.compile(r"input_value=(?:'[^']*'|\"[^\"]*\"|[^\s,\])]+)")
+_UNQUOTED_HEADER_VALUE = r"""[^\s\\'"`]*[^\s\\'"`,;.)\]}]"""
+_BASIC_AUTH = re.compile(
+    rf"(?<![\w-])(Authorization:[ \t]*Basic[ \t]+){_UNQUOTED_HEADER_VALUE}",
+    re.IGNORECASE,
+)
+_SECRET_HEADER = re.compile(
+    rf"""
+    (?<![\w-])(?P<header>(?:Client-Secret|X-Api-Key):[ \t]*)
+    (?! "[,:] [ \t\r\n]* " )
+    (?:
+        # Either quote can end a diagnostic string.
+        (?P<quote>["'])(?:[^"'\\\r\n]|\\["'\\])*(?P=quote)
+        | (?P<escaped_quote>\\["'])[^"'\\\r\n]*(?P=escaped_quote)
+        | (?P<unmatched_quote>["']?)(?:Bearer[ \t]+)?{_UNQUOTED_HEADER_VALUE}
+    )
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
+_JSON_PASSWORD = re.compile(r'("password"[ \t\r\n]*:[ \t\r\n]*")(?:[^"\\\x00-\x1f]|\\[^\r\n])*"')
 _BEARER_TOKEN = re.compile(r"Bearer\s+[^\s'\")]+", re.IGNORECASE)
 _URL_CREDENTIALS = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^\s/?#'\")]+@")
 _URL_QUERY = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^\s?#'\")]*)\?[^\s'\")]*")
 
 
 def redact_agent_text(text: str) -> str:
-    """Redact input_value echoes, bearer tokens, URL credentials, and URL query strings."""
+    """Redact credential values, URL query strings, and validation input echoes."""
     text = _INPUT_VALUE.sub("input_value=<redacted>", text)
+    text = _JSON_PASSWORD.sub(r'\1<redacted>"', text)
+    text = _BASIC_AUTH.sub(r"\1<redacted>", text)
+    text = _SECRET_HEADER.sub(
+        r"\g<header>\g<quote>\g<escaped_quote>\g<unmatched_quote>"
+        r"<redacted>\g<quote>\g<escaped_quote>",
+        text,
+    )
     text = _BEARER_TOKEN.sub("Bearer <redacted>", text)
     text = _URL_CREDENTIALS.sub(r"\1<redacted>@", text)
     return _URL_QUERY.sub(r"\1", text)

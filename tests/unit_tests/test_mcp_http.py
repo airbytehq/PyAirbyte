@@ -30,6 +30,7 @@ from starlette.middleware import Middleware
 
 from airbyte.constants import (
     MCP_DISABLE_DELETE_GUARD_ENV_VAR,
+    MCP_DOMAINS_ENV_VAR,
     MCP_EXTENSIONS_HEADER,
     MCP_INSIDERS_ENV_VAR,
     MCP_READONLY_MODE_ENV_VAR,
@@ -397,6 +398,30 @@ def test_http_read_only_url_param_cannot_disable_server_read_only_mode(
             id="module-inclusions-intersect",
         ),
         pytest.param(
+            MCP_DOMAINS_ENV_VAR,
+            "registry",
+            {"X-MCP-Include-Modules": "guidance"},
+            ("get_api_docs_urls", "list_connector_definitions"),
+            None,
+            id="legacy-module-inclusions-disjoint",
+        ),
+        pytest.param(
+            MCP_DOMAINS_ENV_VAR,
+            "registry",
+            {"X-MCP-Include-Modules": "registry,guidance"},
+            ("get_api_docs_urls", "list_workspaces"),
+            "list_connector_definitions",
+            id="legacy-module-inclusions-intersect",
+        ),
+        pytest.param(
+            MCP_DOMAINS_ENV_VAR,
+            "cloud,registry",
+            {"X-MCP-Include-Modules": "registry"},
+            ("get_api_docs_urls", "list_workspaces"),
+            "list_connector_definitions",
+            id="caller-narrows-legacy-module-inclusions",
+        ),
+        pytest.param(
             ENV_NO_DESTRUCTIVE_TOOLS,
             "1",
             {"X-MCP-No-Destructive-Tools": "0"},
@@ -413,7 +438,7 @@ def test_http_tool_filters_preserve_operator_and_caller_restrictions(
     operator_value: str,
     headers: dict[str, str],
     hidden_tools: tuple[str, ...],
-    visible_tool: str,
+    visible_tool: str | None,
 ) -> None:
     """Hosted tool list and dispatch apply both layers of tool restrictions."""
     monkeypatch.setenv(operator_env, operator_value)
@@ -432,7 +457,10 @@ def test_http_tool_filters_preserve_operator_and_caller_restrictions(
         ) as session:
             await session.initialize()
             names = {tool.name for tool in (await session.list_tools()).tools}
-            assert visible_tool in names
+            if visible_tool is None:
+                assert not names
+            else:
+                assert visible_tool in names
             assert names.isdisjoint(hidden_tools)
 
             for tool in hidden_tools:

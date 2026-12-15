@@ -75,6 +75,14 @@ def test_connector_listing_descriptions_distinguish_registry_from_workspace() ->
     assert "`list_connector_definitions`" in workspace_description
 
 
+def test_version_history_schema_only_exposes_connector_and_result_limit() -> None:
+    tool = asyncio.run(
+        server_mcp.app.get_tool("get_connector_definition_version_history")
+    )
+    assert tool is not None
+    assert set(tool.parameters["properties"]) == {"connector_name", "limit"}
+
+
 def test_check_cloud_connector_is_read_only_and_idempotent() -> None:
     """`check_connector` only returns the connector check result."""
     (annotations,) = [a for f, a in _REGISTERED_TOOLS if f is cloud_mcp.check_connector]
