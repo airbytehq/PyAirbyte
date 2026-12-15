@@ -735,6 +735,16 @@ def test_create_auth_requires_rsa_private_key(
             True,
             id="direct-sse",
         ),
+        pytest.param(
+            "from airbyte.mcp.server import app; app.run(transport='http')",
+            True,
+            id="run-http",
+        ),
+        pytest.param(
+            "from airbyte.mcp.server import app; app.run(transport='sse')",
+            True,
+            id="run-sse",
+        ),
     ],
 )
 def test_entrypoint_with_oidc_and_no_signing_keys(
