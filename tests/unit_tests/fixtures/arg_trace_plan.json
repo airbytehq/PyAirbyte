@@ -157,8 +157,7 @@
   },
   "get_connector_definition_version_history": {
     "connector_name": "fingerprint",
-    "limit": "value int",
-    "num_versions_to_validate": "hash"
+    "limit": "value int"
   },
   "get_custom_source_definition": {
     "definition_id": "hash",
