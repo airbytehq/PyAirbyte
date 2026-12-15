@@ -501,6 +501,7 @@ def test_update_draft_manifest_yaml_saves_and_returns_diff(
     ("draft", "new_text"),
     [
         pytest.param({"name": "a longer name"}, "name: new\n", id="previous"),
+        # The flow list fits the input limit, but renders as a longer block list.
         pytest.param({"name": "old"}, "a: [1,2,3]\n", id="saved"),
     ],
 )
@@ -575,10 +576,31 @@ def test_update_draft_manifest_yaml_without_draft_requires_replace_full(
 
 
 @pytest.mark.parametrize(
-    "operation", ["create", "edit", "publish", "publish_draft", "update"]
+    "operation", ["create", "replace", "edit", "publish", "publish_draft", "update"]
 )
-def test_inline_manifest_writes_reject_aliases(
-    monkeypatch: pytest.MonkeyPatch, operation: str
+@pytest.mark.parametrize(
+    ("manifest_body", "max_bytes", "error"),
+    [
+        pytest.param(
+            "definitions: &example {name: users}\nstreams: [*example]\n",
+            None,
+            "cannot contain YAML aliases",
+            id="alias",
+        ),
+        pytest.param(
+            "streams: []\nname: replacement\n",
+            64,
+            "cannot exceed 2 MiB",
+            id="oversized",
+        ),
+    ],
+)
+def test_inline_manifest_writes_reject_invalid_text(
+    monkeypatch: pytest.MonkeyPatch,
+    operation: str,
+    manifest_body: str,
+    max_bytes: int | None,
+    error: str,
 ) -> None:
     workspace = CloudWorkspace(
         workspace_id="ws",
@@ -591,7 +613,11 @@ def test_inline_manifest_writes_reject_aliases(
         monkeypatch,
         draft={"version": "6.0.0", "type": "DeclarativeSource", "streams": []},
     )
-    write = MagicMock(side_effect=AssertionError("Alias reached a Cloud write"))
+    if max_bytes is not None:
+        monkeypatch.setattr(_util, "_MAX_INLINE_MANIFEST_BYTES", max_bytes)
+    write = MagicMock(
+        side_effect=AssertionError("Invalid manifest reached a Cloud write")
+    )
     for endpoint in (
         "create_connector_builder_project",
         "create_custom_yaml_source_definition",
@@ -600,20 +626,21 @@ def test_inline_manifest_writes_reject_aliases(
     ):
         monkeypatch.setattr(api_util, endpoint, write)
 
-    manifest = (
-        "version: 6.0.0\ntype: DeclarativeSource\n"
-        "definitions: &example {name: users}\nstreams: [*example]\n"
-    )
-    with pytest.raises(AirbyteLibInputError, match="cannot contain YAML aliases"):
+    manifest = f"version: 6.0.0\ntype: DeclarativeSource\n{manifest_body}"
+    with pytest.raises(AirbyteLibInputError, match=error):
         if operation == "create":
             workspace.create_connector_builder_project(
                 "My API", manifest_yaml=manifest, pre_validate=False
+            )
+        elif operation == "replace":
+            project._update_draft_manifest_yaml(
+                edit_mode="replace_full", new_text=manifest, pre_validate=False
             )
         elif operation == "edit":
             project._update_draft_manifest_yaml(
                 edit_mode="replace_text",
                 old_text="streams: []",
-                new_text=manifest.split("\n", 2)[2],
+                new_text=manifest_body,
                 pre_validate=False,
             )
         elif operation == "update":
@@ -654,63 +681,6 @@ def test_inline_manifest_size_limit_uses_utf8_bytes(
     assert parse_manifest_yaml(path) == {"name": "cafés"}
     assert parse_manifest_yaml({"name": "cafés"}) == {"name": "cafés"}
     loader.assert_not_called()
-
-
-@pytest.mark.parametrize(
-    "operation", ["create", "replace", "edit", "publish", "publish_draft", "update"]
-)
-def test_inline_manifest_writes_reject_oversized_text(
-    monkeypatch: pytest.MonkeyPatch, operation: str
-) -> None:
-    workspace = CloudWorkspace(
-        workspace_id="ws",
-        client_id=SecretString("id"),
-        client_secret=SecretString("secret"),
-    )
-    project = workspace.get_connector_builder_project("bp")
-    definition = CustomCloudSourceDefinition(workspace, "definition", "yaml")
-    store = _patch_project_store(monkeypatch, draft={"version": "6.0.0", "name": "old"})
-    monkeypatch.setattr(_util, "_MAX_INLINE_MANIFEST_BYTES", 28)
-    write = MagicMock(
-        side_effect=AssertionError("Oversized manifest reached a Cloud write")
-    )
-    for endpoint in (
-        "create_connector_builder_project",
-        "create_custom_yaml_source_definition",
-        "publish_connector_builder_project",
-        "update_custom_yaml_source_definition",
-    ):
-        monkeypatch.setattr(api_util, endpoint, write)
-
-    manifest = "version: 6.0.0\nname: replacement\n"
-    with pytest.raises(AirbyteLibInputError, match="cannot exceed 2 MiB"):
-        if operation == "create":
-            workspace.create_connector_builder_project(
-                "My API", manifest_yaml=manifest, pre_validate=False
-            )
-        elif operation == "replace":
-            project._update_draft_manifest_yaml(
-                edit_mode="replace_full", new_text=manifest, pre_validate=False
-            )
-        elif operation == "edit":
-            project._update_draft_manifest_yaml(
-                edit_mode="replace_text",
-                old_text="name: old",
-                new_text="name: replacement",
-                pre_validate=False,
-            )
-        elif operation == "update":
-            definition.update_definition(manifest_yaml=manifest, pre_validate=False)
-        else:
-            workspace.publish_custom_source_definition(
-                "My API",
-                manifest_yaml=manifest,
-                builder_project_id="bp" if operation == "publish_draft" else None,
-                unique=False,
-                pre_validate=False,
-            )
-    assert store["saved"] == []
-    write.assert_not_called()
 
 
 def test_replace_testing_values_uses_draft_spec(
