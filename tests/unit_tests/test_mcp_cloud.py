@@ -1033,17 +1033,25 @@ def test_mutating_cloud_tool_blocks_unregistered_guid_in_local_demo_mode(
 
 
 @pytest.mark.parametrize(
-    "unregistered_id",
+    ("unregistered_id", "cascade_flags", "should_delete"),
     [
-        pytest.param("source-id", id="unregistered-source"),
-        pytest.param("destination-id", id="unregistered-destination"),
-        pytest.param(None, id="all-registered"),
+        pytest.param("source-id", (True, True), False, id="unregistered-source"),
+        pytest.param(
+            "destination-id", (True, True), False, id="unregistered-destination"
+        ),
+        pytest.param(None, (True, True), True, id="all-registered"),
+        pytest.param("source-id", (False, True), True, id="skip-unregistered-source"),
+        pytest.param(
+            "destination-id", (True, False), True, id="skip-unregistered-destination"
+        ),
     ],
 )
 def test_cloud_cascade_delete_checks_requested_connectors_in_local_demo_mode(
     local_demo_server: FastMCP,
     monkeypatch: pytest.MonkeyPatch,
     unregistered_id: str | None,
+    cascade_flags: tuple[bool, bool],
+    should_delete: bool,
 ) -> None:
     connection = SimpleNamespace(
         name="delete-me-connection",
@@ -1062,17 +1070,18 @@ def test_cloud_cascade_delete_checks_requested_connectors_in_local_demo_mode(
         if guid != unregistered_id:
             _tool_utils.register_guid_created_in_session(guid)
 
+    cascade_delete_source, cascade_delete_destination = cascade_flags
     call = _call_cloud_tool(
         local_demo_server,
         "permanently_delete_connection",
         {
             "connection_id": "connection-id",
             "name": connection.name,
-            "cascade_delete_source": True,
-            "cascade_delete_destination": True,
+            "cascade_delete_source": cascade_delete_source,
+            "cascade_delete_destination": cascade_delete_destination,
         },
     )
-    if unregistered_id is not None:
+    if not should_delete:
         with pytest.raises(ToolError, match="local demo mode only allows changes"):
             asyncio.run(call)
         workspace.permanently_delete_connection.assert_not_called()
@@ -1080,8 +1089,8 @@ def test_cloud_cascade_delete_checks_requested_connectors_in_local_demo_mode(
         asyncio.run(call)
         workspace.permanently_delete_connection.assert_called_once_with(
             connection="connection-id",
-            cascade_delete_source=True,
-            cascade_delete_destination=True,
+            cascade_delete_source=cascade_delete_source,
+            cascade_delete_destination=cascade_delete_destination,
             delete_guard=True,
         )
 
