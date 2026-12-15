@@ -7,7 +7,6 @@ import json
 import logging
 import sys
 from collections.abc import Iterator
-from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 
 import ddtrace  # noqa: F401
@@ -172,7 +171,7 @@ def test_hosted_connector_logger_preserves_json_stdout_propagation(
     monkeypatch.setattr(
         logs,
         "get_global_file_logger",
-        lru_cache(logs.get_global_file_logger.__wrapped__),
+        lambda: pytest.fail("Hosted mode must not initialize the global file logger"),
     )
 
     configure_logging("json")
