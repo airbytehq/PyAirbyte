@@ -317,7 +317,7 @@ OPENAI_APPS_CHALLENGE_PATH = "/.well-known/openai-apps-challenge"
 # Keycloak's own admin realm needs listing. `airbyte` is a regular customer realm.
 AIRBYTE_CLOUD_RESERVED_SSO_REALMS: frozenset[str] = frozenset({"master"})
 
-DEFAULT_HTTP_HOST = "0.0.0.0"
+DEFAULT_HTTP_HOST = "127.0.0.1"
 DEFAULT_HTTP_PORT = 8080
 DEFAULT_MCP_SERVER_URL = f"http://localhost:{DEFAULT_HTTP_PORT}"
 

@@ -205,9 +205,15 @@ def test_http_main_refuses_to_serve_without_required_verifier(
 
 
 @pytest.mark.parametrize("auth_kind", ["oidc", "jwt", "multi-auth"])
+@pytest.mark.parametrize(
+    "host_env, expected_host",
+    [(None, "127.0.0.1"), ("0.0.0.0", "0.0.0.0")],
+)
 def test_http_main_delegates_http_serving_to_fastmcp_extensions(
     monkeypatch: MonkeyPatch,
     auth_kind: str,
+    host_env: str | None,
+    expected_host: str,
 ) -> None:
     config: dict[str, object] = {}
     install_calls: list[object] = []
@@ -254,6 +260,10 @@ def test_http_main_delegates_http_serving_to_fastmcp_extensions(
     )
     monkeypatch.setattr(http_main, "wrap_if_enabled", lambda app: app)
     monkeypatch.delenv(http_main.MCP_SERVER_URL_ENV, raising=False)
+    if host_env is None:
+        monkeypatch.delenv(http_main.HTTP_HOST_ENV, raising=False)
+    else:
+        monkeypatch.setenv(http_main.HTTP_HOST_ENV, host_env)
 
     def capture_run(app: object, **kwargs: object) -> None:
         assert app is fake_app
@@ -267,7 +277,7 @@ def test_http_main_delegates_http_serving_to_fastmcp_extensions(
     assert config["path"] == "/mcp"
     assert config["transport"] == "streamable-http"
     assert config["stateless_http"] is True
-    assert config["host"] == http_main.DEFAULT_HTTP_HOST
+    assert config["host"] == expected_host
     assert config["port"] == http_main.DEFAULT_HTTP_PORT
     assert isinstance(config["wrapper"](object()), HostOriginGuardMiddleware)
     assert install_calls == [fake_app]

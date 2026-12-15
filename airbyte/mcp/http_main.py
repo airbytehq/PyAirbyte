@@ -37,7 +37,7 @@ Environment variables:
   may carry one for readability, but matching is on hostname only, so
   `example.com:8443` also allows `example.com` on any port.
 - `AIRBYTE_MCP_HTTP_HOST`: Host interface to bind for the HTTP server. Defaults
-  to `0.0.0.0`.
+  to `127.0.0.1`. Set `AIRBYTE_MCP_HTTP_HOST=0.0.0.0` to bind to all interfaces.
 - `AIRBYTE_MCP_LOG_FORMAT`: log output format, case-insensitive. Valid values:
   - `text` (default; also used when unset or blank): leaves the existing
     console logging untouched. Root loggers use the handler `airbyte_cdk`
