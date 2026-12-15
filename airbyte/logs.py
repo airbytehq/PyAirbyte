@@ -28,7 +28,7 @@ import ulid
 from airbyte_cdk.utils.datetime_helpers import ab_datetime_now
 
 from airbyte import exceptions as exc
-from airbyte.constants import _str_to_bool
+from airbyte.constants import _str_to_bool, is_hosted_mcp_mode
 
 
 AIRBYTE_STRUCTURED_LOGGING: bool = _str_to_bool(
@@ -308,10 +308,13 @@ def _resolve_connector_log_dir(logging_root: Path, connector_name: str) -> Path:
 
 
 def new_passthrough_file_logger(connector_name: str) -> logging.Logger:
-    """Create a logger from logging module."""
+    """Return a connector logger, leaving logging configuration to the server in hosted MCP mode."""
     _validate_connector_log_name(connector_name)
 
     logger = logging.getLogger(f"airbyte.{connector_name}")
+    if is_hosted_mcp_mode():
+        return logger
+
     logger.setLevel(logging.INFO)
 
     # Prevent logging to stderr by stopping propagation to the root logger
