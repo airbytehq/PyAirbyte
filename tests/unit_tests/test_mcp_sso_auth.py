@@ -1492,28 +1492,45 @@ def _fresh_fake_client(fake: _FakeUpstreamOAuthClient) -> _FakeUpstreamOAuthClie
 
 
 @pytest.mark.parametrize("sso_choice", ["default", "sso"])
+@pytest.mark.parametrize(
+    ("base_url", "path", "expected_issuer", "expected_audience"),
+    [
+        pytest.param(
+            f"{BASE_URL}/cloud-mcp",
+            "/",
+            f"{BASE_URL}/cloud-mcp",
+            f"{BASE_URL}/cloud-mcp",
+            id="root-mount",
+        ),
+        pytest.param(BASE_URL, "/mcp", f"{BASE_URL}/", f"{BASE_URL}/mcp", id="mcp-path"),
+    ],
+)
 def test_rs256_browser_token_and_refresh(
     monkeypatch: MonkeyPatch,
     signing_config: OidcAccessTokenSigningConfig,
     idp_key: RSAKey,
     sso_choice: str,
+    base_url: str,
+    path: str,
+    expected_issuer: str,
+    expected_audience: str,
 ) -> None:
     issuer = _issuer("acme") if sso_choice == "sso" else DEFAULT_ISSUER
     fake = _stub_signed_idp(monkeypatch, idp_key, issuer)
-    public_url = f"{BASE_URL}/cloud-mcp"
     proxy = _make_proxy(
         monkeypatch,
         signing_config=signing_config,
-        base_url=public_url,
+        base_url=base_url,
         allowed_client_redirect_uris=server.DEFAULT_ALLOWED_CLIENT_REDIRECT_URIS,
     )
     auth = MultiAuth(
         server=proxy, verifiers=[JWTVerifier(jwks_uri="https://headless.example/jwks")]
     )
     fastmcp = FastMCP("RS256 test", auth=auth)
-    _advertise_root_mount_resource(auth)
+    if path == "/":
+        _advertise_root_mount_resource(auth)
     with TestClient(
-        fastmcp.http_app(path="/", stateless_http=True), base_url=BASE_URL
+        fastmcp.http_app(path=path, stateless_http=True), base_url=BASE_URL
     ) as client:
         assert client.portal is not None
         code = _browser_code(client, client.portal, proxy, sso_choice=sso_choice)
@@ -1540,8 +1557,8 @@ def test_rs256_browser_token_and_refresh(
             "jti",
             "user_id_hash",
         }
-        assert claims["iss"] == str(proxy.issuer_url)
-        assert claims["aud"] == public_url
+        assert claims["iss"] == str(proxy.issuer_url) == expected_issuer
+        assert claims["aud"] == expected_audience
         assert claims["client_id"] == MCP_CLIENT_ID
         assert set(claims["scope"].split()) == set(SCOPES)
         assert claims["exp"] > claims["iat"]
