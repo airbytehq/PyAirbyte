@@ -12,6 +12,7 @@ from mcp.types import TextContent
 
 from airbyte import exceptions as exc
 from airbyte import logs
+from airbyte import registry
 from airbyte.mcp._tool_utils import _mcp_module_for_tool
 from airbyte.mcp.interactive import (
     show_connector_definitions,
@@ -23,10 +24,11 @@ from airbyte.mcp.interactive._registry_ui import (
 )
 from airbyte.mcp.interactive._shared_models import ConnectorType, SupportLevel
 from airbyte.mcp.guidance import get_api_docs_urls, get_connector_definition
-from airbyte.mcp.registry import get_available_connectors
+from airbyte.mcp.registry import get_available_connectors, list_connector_definitions
 from airbyte.registry import (
     ApiDocsUrl,
     ConnectorMetadata,
+    InstallType,
     _fetch_manifest_dict,
     _manifest_url_for,
 )
@@ -726,18 +728,6 @@ def _mock_registry_response(entry: dict) -> MagicMock:
     return response
 
 
-def test_fetch_registry_version_date_uses_current_version_commit_timestamp() -> None:
-    """The connector's own entry supplies the date for its current version."""
-    from airbyte._registry_utils import fetch_registry_version_date
-
-    entry = _registry_entry(
-        generated={"git": {"commit_timestamp": "2026-07-10T14:26:59-07:00"}},
-    )
-    with patch("airbyte._registry_utils.requests.get") as mock_get:
-        mock_get.return_value = _mock_registry_response(entry)
-        assert fetch_registry_version_date("source-faker", "7.2.1") == "2026-07-10"
-
-
 @pytest.mark.parametrize(
     "generated",
     [
@@ -763,33 +753,100 @@ def test_registry_entry_release_date_none_with_null_generated() -> None:
     assert metadata.release_date is None
 
 
-def test_fetch_registry_version_date_prefers_release_date_for_current_version() -> None:
-    """An explicit `releaseDate` wins over the current version's commit timestamp."""
-    from airbyte._registry_utils import fetch_registry_version_date
-
+@pytest.mark.parametrize(
+    ("release_date", "generated", "expected_date"),
+    [
+        (
+            "2026-07-12",
+            {"git": {"commit_timestamp": "2026-07-10T14:26:59Z"}},
+            "2026-07-12",
+        ),
+        (
+            None,
+            {"git": {"commit_timestamp": "2026-07-10T14:26:59-07:00"}},
+            "2026-07-10",
+        ),
+        (None, None, "2026-07-09"),
+    ],
+)
+def test_version_history_reuses_registry_dates(
+    monkeypatch: pytest.MonkeyPatch,
+    release_date: str | None,
+    generated: dict | None,
+    expected_date: str,
+) -> None:
+    monkeypatch.setattr(registry, "__cache", None)
+    monkeypatch.setattr(registry, "_get_registry_url", lambda: registry._REGISTRY_URL)
+    monkeypatch.setattr(registry, "AIRBYTE_OFFLINE_MODE", False)
     entry = _registry_entry(
-        releaseDate="2026-07-12",
-        generated={"git": {"commit_timestamp": "2026-07-10T14:26:59Z"}},
-    )
-    with patch("airbyte._registry_utils.requests.get") as mock_get:
-        mock_get.return_value = _mock_registry_response(entry)
-        assert fetch_registry_version_date("source-faker", "7.2.1") == "2026-07-12"
-
-
-def test_fetch_registry_version_date_reads_release_candidates() -> None:
-    """Non-current versions still resolve through `releases.releaseCandidates`."""
-    from airbyte._registry_utils import fetch_registry_version_date
-
-    entry = _registry_entry(
+        releaseDate=release_date,
+        generated=generated,
         releases={
             "releaseCandidates": {
+                "7.2.1": {
+                    "generated": {"git": {"commit_timestamp": "2026-07-09T00:00:00Z"}}
+                },
                 "8.0.0-rc.1": {
                     "generated": {"git": {"commit_timestamp": "2026-08-01T00:00:00Z"}},
                 },
             },
         },
     )
-    with patch("airbyte._registry_utils.requests.get") as mock_get:
-        mock_get.return_value = _mock_registry_response(entry)
-        assert fetch_registry_version_date("source-faker", "8.0.0-rc.1") == "2026-08-01"
-        assert fetch_registry_version_date("source-faker", "0.0.0") is None
+    registry_response = _mock_registry_response(entry)
+    changelog_response = MagicMock()
+    changelog_response.text = "".join(
+        f"<tr><td>{version}<td>{date}<td><td>Change<tr>"
+        for version, date in [
+            ("8.0.0-rc.1", "2026-08-02"),
+            ("7.2.1", "2026-07-13"),
+            ("0.0.0", "2026-01-01"),
+        ]
+    )
+    changelog_url = "https://docs.airbyte.com/integrations/sources/faker"
+    responses = {
+        registry._REGISTRY_URL: registry_response,
+        changelog_url: changelog_response,
+    }
+    with patch(
+        "airbyte.registry.requests.get", side_effect=lambda url, **_: responses[url]
+    ) as get:
+        cold = registry.get_connector_version_history("source-faker")
+        assert [request.args[0] for request in get.call_args_list] == [
+            registry._REGISTRY_URL,
+            changelog_url,
+        ]
+        get.reset_mock()
+        warm = registry.get_connector_version_history("source-faker")
+        assert [request.args[0] for request in get.call_args_list] == [changelog_url]
+
+    registry_response.json.assert_called_once_with()
+    assert [version.release_date for version in cold] == [
+        "2026-08-01",
+        expected_date,
+        "2026-01-01",
+    ]
+    assert warm == cold
+
+
+def test_list_connector_definitions_builds_each_install_type_once() -> None:
+    connectors = {
+        InstallType.ANY: ["source-z", "source-a", "source-b", "source-c"],
+        InstallType.PYTHON: ["source-z", "source-a"],
+        InstallType.YAML: ["source-b", "source-a"],
+    }
+    with patch(
+        "airbyte.mcp.registry.get_available_connectors",
+        side_effect=lambda *, install_type: connectors[install_type],
+    ) as get:
+        result = list_connector_definitions(
+            keyword_filter=None,
+            connector_type_filter=None,
+            install_types=["python", "yaml", "python"],
+        )
+
+    assert result == ["source-a", "source-b", "source-z"]
+    assert get.call_args_list == [
+        call(install_type=InstallType.ANY),
+        call(install_type="python"),
+        call(install_type="yaml"),
+    ]
