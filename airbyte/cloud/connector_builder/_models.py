@@ -11,12 +11,11 @@ from pydantic import BaseModel, Field
 _HTTP_ERROR_STATUS_MIN = 400
 _PROBLEM_LOG_LEVELS = frozenset({"WARN", "ERROR", "FATAL"})
 _FAILING_LOG_LEVELS = frozenset({"ERROR", "FATAL"})
-ManifestTextEditMode = Literal["replace_full", "replace_text", "replace_all"]
+ManifestTextEditMode = Literal["replace_full", "replace_text"]
 """How `_update_draft_manifest_yaml()` edits the manifest text.
 
 - `replace_full`: `new_text` is the whole manifest.
 - `replace_text`: replace the single exact match of `old_text`; fails on zero or several matches.
-- `replace_all`: replace every exact match of `old_text`; fails on zero matches.
 """
 
 

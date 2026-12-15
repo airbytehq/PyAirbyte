@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import difflib
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,8 @@ from airbyte.cloud.connector_builder._models import (
 
 _MANIFEST_KEYS = frozenset({"streams", "definitions", "check"})
 _YAML_LINE_WIDTH = 2**31 - 1
+_MAX_INLINE_MANIFEST_BYTES = 2 * 1024 * 1024
+_MAX_MANIFEST_DIFF_BYTES = 64 * 1024
 _SECRETS_MASK = "**********"
 """Placeholder Cloud returns instead of a stored secret value."""
 CONNECTOR_BUILDER_TEST_DESTINATION_NAME = "Connector Builder Test (No-op)"
@@ -59,6 +62,30 @@ def render_manifest_text(manifest: dict[str, Any]) -> str:
     )
 
 
+def build_manifest_diff(previous_text: str, saved_text: str) -> str:
+    """Return the unified diff or an omission message if it is too large."""
+    if previous_text == saved_text:
+        return ""
+    omitted = (
+        "Diff omitted because it is too large. "
+        "Use `get_connector_builder_draft_manifest` to read the saved draft."
+    )
+    if (
+        len(previous_text.encode()) > _MAX_INLINE_MANIFEST_BYTES
+        or len(saved_text.encode()) > _MAX_INLINE_MANIFEST_BYTES
+    ):
+        return omitted
+    diff = "".join(
+        difflib.unified_diff(
+            previous_text.splitlines(keepends=True),
+            saved_text.splitlines(keepends=True),
+            fromfile="previous",
+            tofile="saved",
+        )
+    )
+    return omitted if len(diff.encode()) > _MAX_MANIFEST_DIFF_BYTES else diff
+
+
 def apply_manifest_text_edit(
     current_text: str,
     *,
@@ -91,13 +118,10 @@ def apply_manifest_text_edit(
             message="`old_text` was not found in the draft manifest text.",
             guidance="Copy `old_text` verbatim from the latest draft manifest text.",
         )
-    if edit_mode == "replace_text" and match_count > 1:
+    if match_count > 1:
         raise exc.AirbyteLibInputError(
             message=f"`old_text` matches {match_count} places in the draft manifest text.",
-            guidance=(
-                "Include more surrounding text in `old_text` so it matches once, "
-                "or use `replace_all` to replace every match."
-            ),
+            guidance="Include more surrounding text in `old_text` so it matches once.",
             context={"match_count": match_count},
         )
     return current_text.replace(old_text, new_text)
@@ -122,6 +146,11 @@ def parse_manifest_yaml(manifest_yaml: dict[str, Any] | Path | str) -> dict[str,
     if isinstance(manifest_yaml, Path):
         manifest_yaml = yaml.safe_load(manifest_yaml.read_text())
     elif isinstance(manifest_yaml, str):
+        if len(manifest_yaml.encode()) > _MAX_INLINE_MANIFEST_BYTES:
+            raise exc.AirbyteLibInputError(
+                message="Inline connector manifests cannot exceed 2 MiB (2,097,152 UTF-8 bytes).",
+                guidance="Reduce the size of the manifest and retry.",
+            )
         loader = _InlineManifestLoader(manifest_yaml)
         try:
             manifest_yaml = loader.get_single_data()
