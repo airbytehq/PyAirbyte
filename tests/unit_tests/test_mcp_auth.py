@@ -737,18 +737,17 @@ def test_entrypoint_with_oidc_and_no_signing_keys(
     module = "airbyte.mcp.http_main" if http else "airbyte.mcp.server"
     result = subprocess.run(
         [sys.executable, "-c", f"from {module} import main; main()"],
-        input="",
+        input=b"",
         capture_output=True,
-        text=True,
         check=False,
         timeout=60,
     )
     if http:
         assert result.returncode == 1
-        assert server.OIDC_RSA_PRIVATE_KEY_ENV in result.stderr
+        assert server.OIDC_RSA_PRIVATE_KEY_ENV.encode() in result.stderr
     else:
         assert result.returncode == 0, result.stderr
-        assert "Airbyte MCP server stopped." in result.stderr
+        assert b"Airbyte MCP server stopped." in result.stderr
 
 
 @pytest.fixture(scope="module")
