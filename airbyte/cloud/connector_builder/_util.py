@@ -113,7 +113,6 @@ def _estimate_manifest_diff_match_pairs(previous_lines: list[str], saved_lines: 
     This approximates `SequenceMatcher`'s autojunk popularity rule, a CPython
     implementation detail, so it is a heuristic rather than a runtime guarantee.
     """
-    previous_counts = Counter(previous_lines)
     saved_counts = Counter(saved_lines)
     saved_line_count = len(saved_lines)
     max_frequency = (
@@ -122,9 +121,7 @@ def _estimate_manifest_diff_match_pairs(previous_lines: list[str], saved_lines: 
         else saved_line_count
     )
     return sum(
-        previous_counts[line] * frequency
-        for line, frequency in saved_counts.items()
-        if frequency <= max_frequency
+        frequency for line in previous_lines if (frequency := saved_counts[line]) <= max_frequency
     )
 
 
