@@ -193,7 +193,9 @@ def test_http_main_refuses_to_serve_without_required_verifier(
     if auth_kind == "user-realm-multi-auth":
         assert isinstance(auth, JWTVerifier)
         auth = MultiAuth(verifiers=[auth])
-    monkeypatch.setattr(http_main, "app", SimpleNamespace(auth=auth))
+    monkeypatch.setattr(
+        http_main, "initialize_http_app", lambda: SimpleNamespace(auth=auth)
+    )
     run_server = Mock()
     monkeypatch.setattr(http_main, "run_mcp_http_server", run_server)
 
@@ -239,7 +241,7 @@ def test_http_main_delegates_http_serving_to_fastmcp_extensions(
         ),
     )
 
-    monkeypatch.setattr(http_main, "app", fake_app)
+    monkeypatch.setattr(http_main, "initialize_http_app", lambda: fake_app)
     monkeypatch.setattr(http_main, "set_hosted_mcp_mode", lambda: None)
     monkeypatch.setattr(_otel, "install", install_calls.append)
     monkeypatch.setattr(

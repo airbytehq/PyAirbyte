@@ -18,6 +18,7 @@ from airbyte.mcp.server import OIDC_RSA_PRIVATE_KEY_ENV
 
 
 HASH_KEY = bytes(range(32))
+CODE_VERIFIER = "v" * 43
 ENCODED_HASH_KEY = base64.urlsafe_b64encode(HASH_KEY).decode().rstrip("=")
 
 

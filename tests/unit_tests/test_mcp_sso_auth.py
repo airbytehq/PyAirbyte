@@ -41,6 +41,12 @@ from mcp.shared.auth import OAuthClientInformationFull
 from pydantic import AnyUrl
 from starlette.applications import Starlette
 from starlette.testclient import TestClient
+from tests.unit_tests._mcp_signing_fixtures import (
+    CODE_VERIFIER as _CODE_VERIFIER,
+    HASH_KEY as _SIGNING_HASH_KEY,
+    make_signing_config as _signing_config,
+    signing_pem,
+)
 
 
 from airbyte.exceptions import AirbyteCloudError, AirbyteMissingResourceError
@@ -54,11 +60,6 @@ from airbyte.mcp._oidc_token_signing import (
 from airbyte.mcp._transport_security import HostOriginGuardMiddleware
 from airbyte.mcp._user_id_hash import hash_user_id
 from airbyte.mcp.http_main import _advertise_root_mount_resource
-from tests.unit_tests._mcp_signing_fixtures import (
-    HASH_KEY as _HASH_KEY,
-    make_signing_config as _signing_config,
-    signing_pem as _signing_pem,
-)
 
 
 if TYPE_CHECKING:
@@ -810,10 +811,10 @@ def test_redirect_policy_on_auth_routes(
     monkeypatch.setenv(server.OIDC_CLIENT_ID_ENV, CLIENT_ID)
     monkeypatch.setenv(server.OIDC_CLIENT_SECRET_ENV, CLIENT_SECRET)
     monkeypatch.setenv(server.OIDC_CONFIG_URL_ENV, DEFAULT_CONFIG_URL)
-    monkeypatch.setenv(server.OIDC_RSA_PRIVATE_KEY_ENV, _signing_pem())
+    monkeypatch.setenv(server.OIDC_RSA_PRIVATE_KEY_ENV, signing_pem())
     monkeypatch.setenv(
         server.USER_ID_HASH_KEY_ENV,
-        base64.urlsafe_b64encode(_HASH_KEY).decode().rstrip("="),
+        base64.urlsafe_b64encode(_SIGNING_HASH_KEY).decode().rstrip("="),
     )
     if with_sso:
         monkeypatch.setenv(server.SSO_OIDC_CONFIG_URL_TEMPLATE_ENV, TEMPLATE)
@@ -1346,7 +1347,6 @@ def test_default_callback_exchanges_code_at_the_default_token_endpoint(
     )
 
 
-_CODE_VERIFIER = "v" * 43
 _OAUTH_IDENTITY_ERROR = {
     "error": "invalid_grant",
     "error_description": "Could not verify the upstream user identity",
@@ -1547,7 +1547,7 @@ def test_rs256_browser_token_and_refresh(
         assert claims["jti"]
         verified = client.portal.call(proxy.load_access_token, tokens["access_token"])
         assert verified is not None and verified.token == fake.access_token
-        assert claims["user_id_hash"] == hash_user_id(verified, key=_HASH_KEY)
+        assert claims["user_id_hash"] == hash_user_id(verified, key=_SIGNING_HASH_KEY)
 
         original_access = fake.access_token
         fake.access_token = _signed_idp_token(idp_key, issuer, subject="refreshed-user")
@@ -1566,7 +1566,9 @@ def test_rs256_browser_token_and_refresh(
         ).claims
         verified = client.portal.call(proxy.load_access_token, rotated["access_token"])
         assert verified is not None and verified.token == fake.access_token
-        assert rotated_claims["user_id_hash"] == hash_user_id(verified, key=_HASH_KEY)
+        assert rotated_claims["user_id_hash"] == hash_user_id(
+            verified, key=_SIGNING_HASH_KEY
+        )
         assert rotated_claims["user_id_hash"] == claims["user_id_hash"]
         refresh_claims = proxy.jwt_issuer.verify_token(
             rotated["refresh_token"], expected_token_use="refresh"
@@ -2108,8 +2110,10 @@ def test_refresh_token_exchange_uses_the_issuing_realm(
         )
         client = await proxy.get_client(MCP_CLIENT_ID)
         assert client is not None
+        upstream = _upstream_token_set(_issuer("acme"))
+        upstream.access_token = _signed_idp_token(idp_key, _issuer("acme"))
         await proxy._upstream_token_store.put(  # noqa: SLF001
-            key="upstream-1", value=_upstream_token_set(_issuer("acme")), ttl=3600
+            key="upstream-1", value=upstream, ttl=3600
         )
         await proxy._jti_mapping_store.put(  # noqa: SLF001
             key="refresh-jti",
