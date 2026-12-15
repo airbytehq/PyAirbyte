@@ -426,20 +426,21 @@ def test_http_builder_full_sync_follows_destructive_tool_policy(
             full_sync = tools[full_sync_name]
             assert (
                 full_sync.annotations is not None
-                and full_sync.annotations.destructiveHint
+                and full_sync.annotations.destructive_hint
             )
             assert (
-                readiness.annotations is not None and readiness.annotations.readOnlyHint
+                readiness.annotations is not None
+                and readiness.annotations.read_only_hint
             )
-            assert readiness.inputSchema["properties"].keys() - {"workspace_id"} == {
+            assert readiness.input_schema["properties"].keys() - {"workspace_id"} == {
                 "builder_project_id",
                 "definition_id",
                 "stream_names",
                 "timeout_seconds",
             }
-            assert "stream_names" in readiness.inputSchema["required"]
-            assert readiness.outputSchema is not None
-            assert "full_sync" not in readiness.outputSchema["properties"]
+            assert "stream_names" in readiness.input_schema["required"]
+            assert readiness.output_schema is not None
+            assert "full_sync" not in readiness.output_schema["properties"]
 
     asyncio.run(check())
 
