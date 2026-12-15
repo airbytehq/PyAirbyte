@@ -1502,7 +1502,9 @@ def _fresh_fake_client(fake: _FakeUpstreamOAuthClient) -> _FakeUpstreamOAuthClie
             f"{BASE_URL}/cloud-mcp",
             id="root-mount",
         ),
-        pytest.param(BASE_URL, "/mcp", f"{BASE_URL}/", f"{BASE_URL}/mcp", id="mcp-path"),
+        pytest.param(
+            BASE_URL, "/mcp", f"{BASE_URL}/", f"{BASE_URL}/mcp", id="mcp-path"
+        ),
     ],
 )
 def test_rs256_browser_token_and_refresh(
