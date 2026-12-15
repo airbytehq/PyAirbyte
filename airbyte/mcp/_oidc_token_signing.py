@@ -27,7 +27,7 @@ from airbyte.mcp._user_id_hash import hash_user_id
 
 if TYPE_CHECKING:
     from fastmcp.server.auth.oauth_proxy.upstream import AsyncOAuth2Client
-    from mcp.server.auth.provider import AuthorizationCode, RefreshToken
+    from mcp.server.auth.provider import AccessToken, AuthorizationCode, RefreshToken
     from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
     from starlette.requests import Request
 
@@ -37,6 +37,7 @@ SIGNING_FASTMCP_METHODS = (
     "set_mcp_path",
     "exchange_authorization_code",
     "exchange_refresh_token",
+    "load_access_token",
     "_create_upstream_oauth_client",
     "_extract_upstream_claims",
 )
@@ -215,6 +216,8 @@ class _InvalidUpstreamIdentityError(Exception):
 class _Grant:
     refresh: bool = False
     digest: str | None = None
+    expected_digest: str | None = None
+    rejected: bool = False
 
 
 class AirbyteOidcProxy(OIDCProxy):
@@ -290,6 +293,21 @@ class AirbyteOidcProxy(OIDCProxy):
         finally:
             self._signing_grant.reset(grant)
 
+    async def load_access_token(self, token: str) -> AccessToken | None:
+        """Require any transparent refresh to retain the client token's identity."""
+        try:
+            digest = self.jwt_issuer.verify_token(token)[_HASH_CLAIM]
+        except JoseError:
+            return None
+        active_grant = _Grant(refresh=True, expected_digest=digest)
+        grant = self._signing_grant.set(active_grant)
+        try:
+            verified = await super().load_access_token(token)
+            # FastMCP may accept the previous bearer after a proactive refresh fails.
+            return None if active_grant.rejected else verified
+        finally:
+            self._signing_grant.reset(grant)
+
     def _create_upstream_oauth_client(self) -> AsyncOAuth2Client:
         client = super()._create_upstream_oauth_client()
         grant = self._signing_grant.get()
@@ -303,7 +321,15 @@ class AirbyteOidcProxy(OIDCProxy):
             url: str, *, refresh_token: str | None = None, **params: object
         ) -> dict[str, Any]:
             response = await refresh(url=url, refresh_token=refresh_token, **params)
-            active_grant.digest = await self._verified_digest(response, key=key)
+            try:
+                digest = await self._verified_digest(response, key=key)
+            except _InvalidUpstreamIdentityError:
+                active_grant.rejected = True
+                raise
+            if active_grant.expected_digest is not None and digest != active_grant.expected_digest:
+                active_grant.rejected = True
+                raise _InvalidUpstreamIdentityError
+            active_grant.digest = digest
             return response
 
         client.refresh_token = validated_refresh  # type: ignore[method-assign]

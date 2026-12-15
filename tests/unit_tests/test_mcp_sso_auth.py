@@ -1381,7 +1381,11 @@ def idp_key() -> RSAKey:
 
 
 def _signed_idp_token(
-    key: RSAKey, issuer: str, *, subject: str | None = "upstream-user"
+    key: RSAKey,
+    issuer: str,
+    *,
+    subject: str | None = "upstream-user",
+    expires_in: int = 300,
 ) -> str:
     return jwt.encode(
         {"alg": "RS256", "kid": "synthetic-idp"},
@@ -1391,7 +1395,7 @@ def _signed_idp_token(
             "client_id": MCP_CLIENT_ID,
             "scope": " ".join(SCOPES),
             "email": "user@example.test",
-            "exp": int(time.time()) + 300,
+            "exp": int(time.time()) + expires_in,
         },
         key,
         algorithms=["RS256"],
@@ -1659,6 +1663,77 @@ def test_sso_rs256_rejected_refresh_preserves_previous_token_and_realm(
         assert [call["refresh_token"] for call in fake.refresh_calls] == [
             "upstream-refresh"
         ] * 2
+
+
+@pytest.mark.parametrize("with_sso", [False, True], ids=["oidc", "sso"])
+@pytest.mark.parametrize(
+    "identity", ["same", "missing_token", "missing_principal", "invalid", "different"]
+)
+def test_rs256_transparent_refresh_requires_same_identity(
+    monkeypatch: MonkeyPatch,
+    signing_config: OidcAccessTokenSigningConfig,
+    idp_key: RSAKey,
+    with_sso: bool,
+    identity: str,
+) -> None:
+    issuer = _issuer("acme") if with_sso else DEFAULT_ISSUER
+    fake = _stub_signed_idp(monkeypatch, idp_key, issuer)
+    _patch_default_discovery(monkeypatch)
+    proxy_kwargs = _proxy_kwargs(
+        signing_config=signing_config, token_expiry_threshold_seconds=600
+    )
+    proxy = (
+        _make_proxy(monkeypatch, **proxy_kwargs)
+        if with_sso
+        else AirbyteOidcProxy(**proxy_kwargs)
+    )
+    with TestClient(
+        Starlette(routes=proxy.get_routes("/mcp")), base_url=BASE_URL
+    ) as client:
+        assert client.portal is not None
+        sso_choice = "sso" if with_sso else None
+        code = _browser_code(client, client.portal, proxy, sso_choice=sso_choice)
+        login = _redeem_code(client, code)
+        assert login.status_code == 200, login.text
+        access_token = login.json()["access_token"]
+        jti = proxy.jwt_issuer.verify_token(access_token)["jti"]
+
+        async def stored() -> UpstreamTokenSet:
+            mapping = await proxy._jti_mapping_store.get(key=jti)  # noqa: SLF001
+            assert mapping is not None
+            state = await proxy._upstream_token_store.get(key=mapping.upstream_token_id)  # noqa: SLF001
+            assert state is not None
+            return state
+
+        previous = client.portal.call(stored).model_dump()
+        subject = {"different": "different-user", "missing_principal": None}.get(
+            identity, "upstream-user"
+        )
+        key = signing_config.signing_key if identity == "invalid" else idp_key
+        fake.access_token = _signed_idp_token(
+            key, issuer, subject=subject, expires_in=3600
+        )
+        refresh = fake.refresh_token
+
+        async def rotate(**kwargs: Any) -> dict[str, Any]:
+            response = await refresh(**kwargs)
+            if identity == "missing_token":
+                response.pop("access_token")
+            return {**response, "refresh_token": "rotated", "expires_in": 3600}
+
+        monkeypatch.setattr(fake, "refresh_token", rotate)
+        verified = client.portal.call(proxy.load_access_token, access_token)
+        assert [call["url"] for call in fake.refresh_calls] == [
+            f"{issuer}/protocol/openid-connect/token"
+        ]
+        current = client.portal.call(stored)
+        if identity == "same":
+            assert verified is not None and verified.token == fake.access_token
+            assert current.access_token == fake.access_token
+            assert current.refresh_token == "rotated"
+        else:
+            assert verified is None
+            assert current.model_dump() == previous
 
 
 @pytest.mark.parametrize(
