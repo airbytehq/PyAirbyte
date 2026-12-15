@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import difflib
-import re
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -23,9 +23,8 @@ _MANIFEST_KEYS = frozenset({"streams", "definitions", "check"})
 _YAML_LINE_WIDTH = 2**31 - 1
 _MAX_INLINE_MANIFEST_BYTES = 2 * 1024 * 1024
 _MAX_MANIFEST_DIFF_BYTES = 64 * 1024
-_MAX_MANIFEST_DIFF_LINES = 512
-_MANIFEST_DIFF_CONTEXT_LINES = 3
-_DIFF_HUNK_STARTS = re.compile(r"^@@ -(\d+)(,\d+)? \+(\d+)(,\d+)? @@")
+_MAX_MANIFEST_DIFF_CHANGED_LINES = 512
+_MAX_MANIFEST_DIFF_COMPARISON_LINES = 4096
 _SECRETS_MASK = "**********"
 """Placeholder Cloud returns instead of a stored secret value."""
 CONNECTOR_BUILDER_TEST_DESTINATION_NAME = "Connector Builder Test (No-op)"
@@ -67,64 +66,55 @@ def render_manifest_text(manifest: dict[str, Any]) -> str:
 
 
 def build_manifest_diff(previous_text: str, saved_text: str) -> str:
-    """Return the unified diff or an omission message if it is too large."""
+    """Return the unified diff or explain which limit prevented it."""
     if previous_text == saved_text:
         return ""
-    omitted = (
-        "Diff omitted because it is too large. "
-        "Use `get_connector_builder_draft_manifest` to read the saved draft."
-    )
     if (
         len(previous_text.encode()) > _MAX_INLINE_MANIFEST_BYTES
         or len(saved_text.encode()) > _MAX_INLINE_MANIFEST_BYTES
     ):
-        return omitted
+        return _manifest_diff_omitted(
+            f"a draft rendering exceeds {_format_manifest_size_limit(_MAX_INLINE_MANIFEST_BYTES)}"
+        )
     previous_lines = previous_text.splitlines(keepends=True)
     saved_lines = saved_text.splitlines(keepends=True)
-    start, previous_end, saved_end = _manifest_diff_window(previous_lines, saved_lines)
-    if previous_end - start + saved_end - start > _MAX_MANIFEST_DIFF_LINES:
-        return omitted
-    context = _MANIFEST_DIFF_CONTEXT_LINES
-    offset = max(0, start - context)
-    diff_lines = difflib.unified_diff(
-        previous_lines[offset : previous_end + context],
-        saved_lines[offset : saved_end + context],
-        fromfile="previous",
-        tofile="saved",
-        n=context,
-    )
-    diff: str
-    if offset:
-        diff = "".join(
-            _DIFF_HUNK_STARTS.sub(
-                lambda match: (
-                    f"@@ -{int(match[1]) + offset}{match[2] or ''} "
-                    f"+{int(match[3]) + offset}{match[4] or ''} @@"
-                ),
-                line,
-            )
-            for line in diff_lines
+    # Reordering lines can leave their counts unchanged but still cost time to compare.
+    if len(previous_lines) + len(saved_lines) > _MAX_MANIFEST_DIFF_COMPARISON_LINES:
+        return _manifest_diff_omitted(
+            f"the drafts exceed {_MAX_MANIFEST_DIFF_COMPARISON_LINES:,} total comparison lines"
         )
-    else:
-        diff = "".join(diff_lines)
-    return omitted if len(diff.encode()) > _MAX_MANIFEST_DIFF_BYTES else diff
+    previous_counts = Counter(previous_lines)
+    saved_counts = Counter(saved_lines)
+    changed_lines = (previous_counts - saved_counts).total() + (
+        saved_counts - previous_counts
+    ).total()
+    if changed_lines > _MAX_MANIFEST_DIFF_CHANGED_LINES:
+        return _manifest_diff_omitted(
+            f"more than {_MAX_MANIFEST_DIFF_CHANGED_LINES:,} lines were added or removed"
+        )
+    diff = "".join(
+        difflib.unified_diff(previous_lines, saved_lines, fromfile="previous", tofile="saved")
+    )
+    if len(diff.encode()) > _MAX_MANIFEST_DIFF_BYTES:
+        return _manifest_diff_omitted(
+            f"the diff exceeds {_format_manifest_size_limit(_MAX_MANIFEST_DIFF_BYTES)}"
+        )
+    return diff
 
 
-def _manifest_diff_window(
-    previous_lines: list[str], saved_lines: list[str]
-) -> tuple[int, int, int]:
-    """Find the start and exclusive ends of the differing line ranges."""
-    previous_end, saved_end = len(previous_lines), len(saved_lines)
-    start = 0
-    while start < min(previous_end, saved_end) and previous_lines[start] == saved_lines[start]:
-        start += 1
-    while (
-        start < min(previous_end, saved_end)
-        and previous_lines[previous_end - 1] == saved_lines[saved_end - 1]
-    ):
-        previous_end -= 1
-        saved_end -= 1
-    return start, previous_end, saved_end
+def _manifest_diff_omitted(reason: str) -> str:
+    return (
+        f"Diff omitted because {reason}. "
+        "Use `get_connector_builder_draft_manifest` to read the saved draft."
+    )
+
+
+def _format_manifest_size_limit(limit: int) -> str:
+    byte_limit = f"{limit:,} UTF-8 bytes"
+    for unit, byte_count in (("MiB", 1024 * 1024), ("KiB", 1024)):
+        if limit >= byte_count and limit % byte_count == 0:
+            return f"{limit // byte_count:,} {unit} ({byte_limit})"
+    return byte_limit
 
 
 def apply_manifest_text_edit(
@@ -189,7 +179,10 @@ def parse_manifest_yaml(manifest_yaml: dict[str, Any] | Path | str) -> dict[str,
     elif isinstance(manifest_yaml, str):
         if len(manifest_yaml.encode()) > _MAX_INLINE_MANIFEST_BYTES:
             raise exc.AirbyteLibInputError(
-                message="Inline connector manifests cannot exceed 2 MiB (2,097,152 UTF-8 bytes).",
+                message=(
+                    "Inline connector manifests cannot exceed "
+                    f"{_format_manifest_size_limit(_MAX_INLINE_MANIFEST_BYTES)}."
+                ),
                 guidance="Reduce the size of the manifest and retry.",
             )
         loader = _InlineManifestLoader(manifest_yaml)

@@ -358,7 +358,8 @@ class CloudConnectorBuilderProject:
         """Edit the draft manifest as text and save it. Does not publish anything.
 
         Edits match against `draft_manifest_yaml`. Returns a unified diff from the previous
-        rendering to the rendering of the saved draft, or a message if the diff is too large.
+        rendering to the rendering of the saved draft, or a message if comparison or output
+        exceeds a limit.
 
         Args:
             edit_mode: See `ManifestTextEditMode`.
