@@ -249,7 +249,13 @@ class _Grant:
 
 
 class SignedOidcProxy(OIDCProxy):
-    """OIDC proxy with RSA access-token signing."""
+    """OIDC proxy with RSA access-token signing.
+
+    FastMCP 4.1.6 verifies the client access JWT during loading, before our
+    post-load identity check. Its explicit refresh stores the upstream response
+    before calling the claims hook; transparent refresh stores it without that
+    hook. Wrap the upstream client to validate both responses before storage.
+    """
 
     def __init__(
         self,
@@ -382,7 +388,6 @@ class SignedOidcProxy(OIDCProxy):
             active_grant.digest = digest
             return response
 
-        # FastMCP 4.1.6 stores refresh responses before its claims hook, so check here.
         client.refresh_token = validated_refresh  # type: ignore[method-assign]
         return client
 
