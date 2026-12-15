@@ -2129,7 +2129,8 @@ def _seed_destination(
     return destination
 
 
-RESOURCE_ID = "11111111-1111-4111-8111-111111111111"
+SOURCE_ID = "33333333-3333-4333-8333-333333333333"
+DESTINATION_ID = "44444444-4444-4444-8444-444444444444"
 
 SNOWFLAKE_DEFINITION_ID = next(iter(_SQL_PASSTHROUGH_DESTINATION_DEFINITION_IDS))
 
@@ -2701,13 +2702,11 @@ def test_cloud_connector_enablement_rejects_malformed_response(
         AirbyteCloudError, match="Malformed Airbyte Cloud enablement"
     ) as exc_info:
         cloud_workspaces.agents_api_util.get_cloud_connector_enablement(
-            connector_id=RESOURCE_ID,
+            connector_id=SOURCE_ID,
             connector_type=ConnectorType.SOURCE,
             credentials=credentials,
         )
-    assert (exc_info.value.context or {})[
-        "path"
-    ] == f"/sources/{RESOURCE_ID}/enablement"
+    assert (exc_info.value.context or {})["path"] == f"/sources/{SOURCE_ID}/enablement"
 
 
 def test_cloud_connector_enablement_parses_destination_response(
@@ -2736,13 +2735,13 @@ def test_cloud_connector_enablement_parses_destination_response(
     )
 
     enablement = cloud_workspaces.agents_api_util.get_cloud_connector_enablement(
-        connector_id=RESOURCE_ID,
+        connector_id=DESTINATION_ID,
         connector_type=ConnectorType.DESTINATION,
         credentials=credentials,
     )
 
     assert requests_seen[0]["method"] == "GET"
-    assert requests_seen[0]["path"] == f"/destinations/{RESOURCE_ID}/enablement"
+    assert requests_seen[0]["path"] == f"/destinations/{DESTINATION_ID}/enablement"
     assert enablement.enable_agent_access is True
     assert enablement.enable_indexing is True
     assert enablement.enable_backfill is True

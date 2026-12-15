@@ -1738,6 +1738,7 @@ def get_connector(
     both lookups 404; otherwise re-raises the source lookup's error when the
     destination lookup also 403s or 404s. Other failures (401, 5xx) raise as-is.
     """
+    validate_resource_id(connector_id, parameter="connector_id")
     try:
         return ConnectorType.SOURCE, get_source(
             source_id=connector_id,
