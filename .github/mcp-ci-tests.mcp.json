@@ -6,10 +6,7 @@
       "args": [
         "run",
         "airbyte-mcp"
-      ],
-      "env": {
-        "GCP_GSM_CREDENTIALS": "${GCP_GSM_CREDENTIALS}"
-      }
+      ]
     }
   }
 }
