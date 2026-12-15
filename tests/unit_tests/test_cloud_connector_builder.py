@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import difflib
+
 import re
 
 from pathlib import Path
@@ -29,6 +31,7 @@ from airbyte.cloud.connector_builder._models import (
 )
 from airbyte.cloud.connector_builder._util import (
     apply_manifest_text_edit,
+    build_manifest_diff,
     drop_masked_secrets,
     parse_manifest_yaml,
     publish_spec,
@@ -554,6 +557,40 @@ def test_update_draft_manifest_yaml_bounds_diff(
         assert expected in result
     else:
         assert result == ""
+
+
+def test_build_manifest_diff_skips_large_differing_line_ranges(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    previous = "name: sample\n" + "  - first\n" * 300
+    saved = "name: sample\n" + "  - second\n" * 300
+    unified_diff = MagicMock(side_effect=AssertionError("Unexpected diff generation"))
+    monkeypatch.setattr(_util.difflib, "unified_diff", unified_diff)
+
+    assert "Diff omitted because it is too large." in build_manifest_diff(
+        previous, saved
+    )
+    unified_diff.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("old_line", "new_line"), [("old\n", "new\n"), ("", "new\n"), ("old\n", "")]
+)
+def test_build_manifest_diff_preserves_context_and_line_numbers(
+    old_line: str, new_line: str
+) -> None:
+    prefix = "".join(f"before_{i}: value\n" for i in range(1_000))
+    suffix = "".join(f"after_{i}: value\n" for i in range(1_000))
+    previous, saved = prefix + old_line + suffix, prefix + new_line + suffix
+
+    assert build_manifest_diff(previous, saved) == "".join(
+        difflib.unified_diff(
+            previous.splitlines(keepends=True),
+            saved.splitlines(keepends=True),
+            fromfile="previous",
+            tofile="saved",
+        )
+    )
 
 
 def test_update_draft_manifest_yaml_without_draft_requires_replace_full(

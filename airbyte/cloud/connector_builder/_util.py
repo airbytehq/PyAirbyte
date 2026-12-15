@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import difflib
+import re
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +23,9 @@ _MANIFEST_KEYS = frozenset({"streams", "definitions", "check"})
 _YAML_LINE_WIDTH = 2**31 - 1
 _MAX_INLINE_MANIFEST_BYTES = 2 * 1024 * 1024
 _MAX_MANIFEST_DIFF_BYTES = 64 * 1024
+_MAX_MANIFEST_DIFF_LINES = 512
+_MANIFEST_DIFF_CONTEXT_LINES = 3
+_DIFF_HUNK_STARTS = re.compile(r"^@@ -(\d+)(,\d+)? \+(\d+)(,\d+)? @@")
 _SECRETS_MASK = "**********"
 """Placeholder Cloud returns instead of a stored secret value."""
 CONNECTOR_BUILDER_TEST_DESTINATION_NAME = "Connector Builder Test (No-op)"
@@ -75,15 +79,52 @@ def build_manifest_diff(previous_text: str, saved_text: str) -> str:
         or len(saved_text.encode()) > _MAX_INLINE_MANIFEST_BYTES
     ):
         return omitted
-    diff = "".join(
-        difflib.unified_diff(
-            previous_text.splitlines(keepends=True),
-            saved_text.splitlines(keepends=True),
-            fromfile="previous",
-            tofile="saved",
-        )
+    previous_lines = previous_text.splitlines(keepends=True)
+    saved_lines = saved_text.splitlines(keepends=True)
+    start, previous_end, saved_end = _manifest_diff_window(previous_lines, saved_lines)
+    if previous_end - start + saved_end - start > _MAX_MANIFEST_DIFF_LINES:
+        return omitted
+    context = _MANIFEST_DIFF_CONTEXT_LINES
+    offset = max(0, start - context)
+    diff_lines = difflib.unified_diff(
+        previous_lines[offset : previous_end + context],
+        saved_lines[offset : saved_end + context],
+        fromfile="previous",
+        tofile="saved",
+        n=context,
     )
+    diff: str
+    if offset:
+        diff = "".join(
+            _DIFF_HUNK_STARTS.sub(
+                lambda match: (
+                    f"@@ -{int(match[1]) + offset}{match[2] or ''} "
+                    f"+{int(match[3]) + offset}{match[4] or ''} @@"
+                ),
+                line,
+            )
+            for line in diff_lines
+        )
+    else:
+        diff = "".join(diff_lines)
     return omitted if len(diff.encode()) > _MAX_MANIFEST_DIFF_BYTES else diff
+
+
+def _manifest_diff_window(
+    previous_lines: list[str], saved_lines: list[str]
+) -> tuple[int, int, int]:
+    """Find the start and exclusive ends of the differing line ranges."""
+    previous_end, saved_end = len(previous_lines), len(saved_lines)
+    start = 0
+    while start < min(previous_end, saved_end) and previous_lines[start] == saved_lines[start]:
+        start += 1
+    while (
+        start < min(previous_end, saved_end)
+        and previous_lines[previous_end - 1] == saved_lines[saved_end - 1]
+    ):
+        previous_end -= 1
+        saved_end -= 1
+    return start, previous_end, saved_end
 
 
 def apply_manifest_text_edit(
