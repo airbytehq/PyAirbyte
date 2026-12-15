@@ -46,9 +46,11 @@ from airbyte.constants import (
     MCP_ALLOW_PIPELINE_CHANGES_ENV_VAR,
     MCP_DISABLE_DELETE_GUARD_ENV_VAR,
     MCP_INSIDERS_ENV_VAR,
+    MCP_LOCAL_DEMO_MODE_ENV_VAR,
     MCP_READONLY_MODE_ENV_VAR,
 )
 from airbyte.cloud.connector_builder import _models as _builder_models
+from airbyte.mcp import _tool_utils
 from airbyte.mcp import cloud as cloud_mcp
 from airbyte.mcp import connector_builder as connector_builder_mcp
 from airbyte.mcp import guidance as guidance_mcp
@@ -70,7 +72,8 @@ from airbyte.exceptions import (
     AirbyteLibInputError,
     AirbyteMissingResourceError,
 )
-from fastmcp import Context, FastMCP
+from fastmcp import Client, Context, FastMCP
+from fastmcp.exceptions import ToolError
 from fastmcp_extensions.decorators import _REGISTERED_TOOLS  # noqa: PLC2701
 
 
@@ -984,6 +987,103 @@ def test_permanently_delete_cloud_tools_pass_workspace_id(
 
     assert seen_workspace_ids == ["explicit-workspace-id"]
     assert "resource-id" in result
+
+
+@pytest.fixture
+def local_demo_server(monkeypatch: pytest.MonkeyPatch) -> FastMCP:
+    monkeypatch.setenv(MCP_LOCAL_DEMO_MODE_ENV_VAR, "1")
+    monkeypatch.setattr(_tool_utils, "is_hosted_mcp_mode", lambda: False)
+    monkeypatch.setattr(_tool_utils, "_GUIDS_CREATED_IN_SESSION", set())
+    server = FastMCP("local-demo-tests")
+    cloud_mcp.register_cloud_tools(server)
+    return server
+
+
+async def _call_cloud_tool(
+    server: FastMCP,
+    tool_name: str,
+    arguments: dict[str, Any],
+) -> None:
+    async with Client(server) as client:
+        await client.call_tool(tool_name, arguments)
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "arguments"),
+    [
+        ("rename_connector", {"connector_id": "connector-id", "name": "new name"}),
+        ("rename_connection", {"connection_id": "connection-id", "name": "new name"}),
+        ("run_connection_sync", {"connection_id": "connection-id"}),
+        ("request_search_index_backfill", {"connection_id": "connection-id"}),
+    ],
+)
+def test_mutating_cloud_tool_blocks_unregistered_guid_in_local_demo_mode(
+    local_demo_server: FastMCP,
+    monkeypatch: pytest.MonkeyPatch,
+    tool_name: str,
+    arguments: dict[str, Any],
+) -> None:
+    lookup = MagicMock(side_effect=AssertionError("Unexpected resource lookup"))
+    monkeypatch.setattr(cloud_mcp, "_get_cloud_workspace_for_resource", lookup)
+
+    with pytest.raises(ToolError, match="local demo mode only allows changes"):
+        asyncio.run(_call_cloud_tool(local_demo_server, tool_name, arguments))
+
+    lookup.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "unregistered_id",
+    [
+        pytest.param("source-id", id="unregistered-source"),
+        pytest.param("destination-id", id="unregistered-destination"),
+        pytest.param(None, id="all-registered"),
+    ],
+)
+def test_cloud_cascade_delete_checks_requested_connectors_in_local_demo_mode(
+    local_demo_server: FastMCP,
+    monkeypatch: pytest.MonkeyPatch,
+    unregistered_id: str | None,
+) -> None:
+    connection = SimpleNamespace(
+        name="delete-me-connection",
+        source_id="source-id",
+        destination_id="destination-id",
+    )
+    workspace = MagicMock()
+    workspace.get_connection.return_value = connection
+    monkeypatch.setattr(
+        cloud_mcp,
+        "_get_cloud_workspace_for_resource",
+        MagicMock(return_value=workspace),
+    )
+    monkeypatch.delenv(MCP_DISABLE_DELETE_GUARD_ENV_VAR, raising=False)
+    for guid in ("connection-id", connection.source_id, connection.destination_id):
+        if guid != unregistered_id:
+            _tool_utils.register_guid_created_in_session(guid)
+
+    call = _call_cloud_tool(
+        local_demo_server,
+        "permanently_delete_connection",
+        {
+            "connection_id": "connection-id",
+            "name": connection.name,
+            "cascade_delete_source": True,
+            "cascade_delete_destination": True,
+        },
+    )
+    if unregistered_id is not None:
+        with pytest.raises(ToolError, match="local demo mode only allows changes"):
+            asyncio.run(call)
+        workspace.permanently_delete_connection.assert_not_called()
+    else:
+        asyncio.run(call)
+        workspace.permanently_delete_connection.assert_called_once_with(
+            connection="connection-id",
+            cascade_delete_source=True,
+            cascade_delete_destination=True,
+            delete_guard=True,
+        )
 
 
 @pytest.mark.parametrize(

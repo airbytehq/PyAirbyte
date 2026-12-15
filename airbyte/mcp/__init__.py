@@ -133,9 +133,10 @@ HTTP clients that cannot send custom headers can use the shared standard filter'
 ### Local Demo Mode
 
 Local demo mode is opt-in and STDIO-only: set `AIRBYTE_CLOUD_MCP_LOCAL_DEMO_MODE=1` to
-enable it (it is ignored over the hosted HTTP transport). When enabled, updates and
-deletions are only allowed on resources created in the current session; renames are
-still allowed. The delete guard still applies.
+enable it (it is ignored over the hosted HTTP transport). When enabled, updates (including
+renames), deletions (including cascade targets), starting syncs, and requesting search
+backfills are only allowed on resources created in the current session. Local demo mode
+does not restrict cancelling syncs. The delete guard still applies.
 
 ### Delete Guard
 
