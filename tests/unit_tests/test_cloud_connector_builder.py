@@ -1577,36 +1577,25 @@ def test_run_full_sync_without_test_source_fails(
 
 
 @pytest.mark.parametrize(
-    ("stream_names", "record_count", "status", "expect_sync"),
+    ("record_count", "status", "failed_streams"),
     [
-        pytest.param([], 0, 200, True, id="no-streams"),
-        pytest.param(["users"], 1, 200, True, id="no-failed-streams"),
-        pytest.param(["users"], 0, 200, True, id="zero-records-no-error"),
-        pytest.param(["users"], 1, 422, False, id="http-error-skips-sync"),
+        pytest.param(1, 200, [], id="no-failed-streams"),
+        pytest.param(0, 200, [], id="zero-records-no-error"),
+        pytest.param(1, 422, ["users"], id="http-error"),
     ],
 )
-def test_readiness_full_sync_gating(
+def test_readiness_only_runs_diagnostics(
     monkeypatch: pytest.MonkeyPatch,
-    stream_names: list[str],
     record_count: int,
     status: int,
-    expect_sync: bool,
+    failed_streams: list[str],
 ) -> None:
     _patch_project_store(monkeypatch, draft=MANIFEST)
     project = CloudConnectorBuilderProject(
         workspace=_fake_workspace(), builder_project_id="bp"
     )
-    full_sync = _models.ConnectorBuilderFullSync(
-        source_id="src",
-        destination_id="dest",
-        connection_id="conn",
-        destination_created=False,
-        connection_created=True,
-        job_id=1,
-        job_url="u",
-    )
-    run_full_sync = MagicMock(return_value=full_sync)
-    monkeypatch.setattr(project, "_run_full_sync", run_full_sync)
+    full_sync = MagicMock()
+    monkeypatch.setattr(project, "_run_full_sync", full_sync)
     publish = MagicMock()
     monkeypatch.setattr(project, "publish", publish)
     monkeypatch.setattr(
@@ -1617,32 +1606,11 @@ def test_readiness_full_sync_gating(
         ),
     )
 
-    report = project._run_readiness_checks(
-        stream_names, run_full_sync=True, test_source_id="src"
-    )
+    report = project._run_readiness_checks(["users"])
 
-    assert (report.full_sync is not None) is expect_sync
-    if expect_sync:
-        run_full_sync.assert_called_once_with(
-            test_source_id="src", on_resource_created=None
-        )
-    else:
-        assert report.full_sync is None
-        assert report.failed_streams == ["users"]
-        run_full_sync.assert_not_called()
-        publish.assert_not_called()
-
-
-def test_readiness_requires_streams_without_full_sync(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _patch_project_store(monkeypatch, draft=MANIFEST)
-    project = CloudConnectorBuilderProject(
-        workspace=_fake_workspace(), builder_project_id="bp"
-    )
-
-    with pytest.raises(AirbyteLibInputError, match="run_full_sync"):
-        project._run_readiness_checks([])
+    assert report.failed_streams == failed_streams
+    full_sync.assert_not_called()
+    publish.assert_not_called()
 
 
 def test_run_full_sync_selects_streams_discovered_after_publish(
@@ -1705,8 +1673,9 @@ def test_run_full_sync_without_draft_syncs_published_version(
         draft=None,
     )
 
-    project._run_full_sync(test_source_id="src")
+    result = project._run_full_sync(test_source_id="src")
 
+    assert result.destination_created is False
     project.publish.assert_not_called()
     workspace.deploy_connection.assert_called_once()
 
@@ -1742,36 +1711,6 @@ def test_create_test_source_after_publish_cleared_draft(
     project._get_or_create_default_test_source()
 
     assert workspace.deploy_source.call_args.kwargs["defer_credentials"] is True
-
-
-def test_run_readiness_checks_full_sync_only_without_draft(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    project, workspace = _full_sync_project(
-        monkeypatch,
-        destinations=[
-            SimpleNamespace(
-                connector_id="dest",
-                definition_id=api_util.DEV_NULL_DESTINATION_DEFINITION_ID,
-            )
-        ],
-        connections=[],
-        draft=None,
-    )
-
-    report = project._run_readiness_checks([], run_full_sync=True, test_source_id="src")
-
-    assert report.full_sync is not None
-    report_data = report.model_dump()
-    assert "passed" not in report_data
-    assert report_data["full_sync"] is not None
-    assert report.full_sync.destination_created is False
-    project.publish.assert_not_called()
-    workspace.deploy_connection.assert_called_once()
-    draft_check = next(
-        check for check in report.checks if check.description == "Save a draft manifest"
-    )
-    assert draft_check.result == "failed"
 
 
 def test_run_full_sync_rejects_non_noop_destination_with_default_name(

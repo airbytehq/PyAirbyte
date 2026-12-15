@@ -46,6 +46,7 @@ from airbyte.constants import (
     MCP_ALLOW_PIPELINE_CHANGES_ENV_VAR,
     MCP_DISABLE_DELETE_GUARD_ENV_VAR,
     MCP_INSIDERS_ENV_VAR,
+    MCP_LOCAL_DEMO_MODE_ENV_VAR,
     MCP_READONLY_MODE_ENV_VAR,
 )
 from airbyte.cloud.connector_builder import _models as _builder_models
@@ -65,9 +66,9 @@ from airbyte.exceptions import (
     AirbyteCloudError,
     AirbyteConnectorInUseError,
     AirbyteConnectorNotRegisteredError,
-    AirbyteDestructiveToolsDisabledError,
     AirbyteExternalAccessNotEnabledError,
     AirbyteLibInputError,
+    AirbyteLocalDemoModeError,
     AirbyteMissingResourceError,
 )
 from fastmcp import Context, FastMCP
@@ -4069,74 +4070,64 @@ def test_create_connector_builder_project_returns_credential_next_steps(
 
 
 @pytest.mark.parametrize(
-    ("server_policy", "request_policy", "run_full_sync", "denied"),
+    ("builder_project_id", "definition_id", "test_source_id", "demo_mode"),
     [
-        ("0", "1", True, True),
-        ("1", "0", True, True),
-        ("0", "1", False, False),
-        ("1", "1", True, False),
+        pytest.param("bp", None, None, "0", id="project-id"),
+        pytest.param(None, "definition", "src", "0", id="definition-id"),
+        pytest.param("bp", None, None, "1", id="local-demo-denied"),
     ],
 )
-def test_builder_readiness_enforces_destructive_policy_only_for_full_sync(
+def test_builder_full_sync(
     monkeypatch: pytest.MonkeyPatch,
-    server_policy: str,
-    request_policy: str,
-    run_full_sync: bool,
-    denied: bool,
+    builder_project_id: str | None,
+    definition_id: str | None,
+    test_source_id: str | None,
+    demo_mode: str,
 ) -> None:
-    monkeypatch.setenv(MCP_ALLOW_DESTRUCTIVE_TOOLS_ENV_VAR, server_policy)
-    ctx = cast(
-        Context,
-        SimpleNamespace(
-            x_mcp_server_config=SimpleNamespace(get_config=lambda _: request_policy)
-        ),
+    monkeypatch.setenv(MCP_LOCAL_DEMO_MODE_ENV_VAR, demo_mode)
+    sync_result = _builder_models.ConnectorBuilderFullSync(
+        source_id="src",
+        destination_id="dest",
+        destination_created=True,
+        connection_id="conn",
+        connection_created=False,
+        job_id=1,
+        job_url="https://example.com/job",
     )
-    readiness = MagicMock(
-        return_value=_builder_models.ConnectorBuilderReadinessReport(
-            checks=[], next_steps=[], streams=[]
-        )
-    )
+    full_sync = MagicMock(return_value=sync_result)
     project = SimpleNamespace(
-        builder_project_id="bp",
-        connector_builder_project_url="https://example.com/bp",
-        _run_readiness_checks=readiness,
+        builder_project_id="not-created-in-session",
+        source_definition_id=None,
+        _run_full_sync=full_sync,
     )
     workspace = SimpleNamespace(
         get_connector_builder_project=MagicMock(return_value=project)
     )
     get_workspace = MagicMock(return_value=workspace)
-    check_created = MagicMock()
     monkeypatch.setattr(connector_builder_mcp, "_get_cloud_workspace", get_workspace)
-    monkeypatch.setattr(
-        connector_builder_mcp,
-        "_check_builder_project_created_in_session",
-        check_created,
-    )
-    if denied:
-        with pytest.raises(
-            AirbyteDestructiveToolsDisabledError, match="Destructive tools are disabled"
-        ):
-            connector_builder_mcp.run_connector_builder_readiness_checks(
-                ctx,
-                ["users"],
-                builder_project_id="bp",
-                workspace_id="ws",
-                run_full_sync=run_full_sync,
-            )
-        get_workspace.assert_not_called()
-        readiness.assert_not_called()
-        return
 
-    result = connector_builder_mcp.run_connector_builder_readiness_checks(
-        ctx,
-        ["users"],
-        builder_project_id="bp",
-        workspace_id="ws",
-        run_full_sync=run_full_sync,
+    def run() -> _builder_models.ConnectorBuilderFullSync:
+        return connector_builder_mcp.run_connector_builder_full_sync(
+            cast(Context, object()),
+            builder_project_id=builder_project_id,
+            definition_id=definition_id,
+            test_source_id=test_source_id,
+            workspace_id="ws",
+        )
+
+    if demo_mode == "1":
+        with pytest.raises(AirbyteLocalDemoModeError, match="created in this session"):
+            run()
+        full_sync.assert_not_called()
+    else:
+        assert run() == sync_result
+        full_sync.assert_called_once_with(
+            test_source_id=test_source_id,
+            on_resource_created=connector_builder_mcp.register_guid_created_in_session,
+        )
+    workspace.get_connector_builder_project.assert_called_once_with(
+        builder_project_id, definition_id=definition_id
     )
-    assert result.builder_project_id == "bp"
-    assert readiness.call_args.kwargs["run_full_sync"] is run_full_sync
-    assert check_created.called is run_full_sync
 
 
 def test_connector_builder_tools_return_read_warnings(

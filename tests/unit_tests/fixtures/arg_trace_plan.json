@@ -331,12 +331,16 @@
     "wait_timeout": "hash",
     "workspace_id": "omit"
   },
+  "run_connector_builder_full_sync": {
+    "builder_project_id": "hash",
+    "definition_id": "hash",
+    "test_source_id": "hash",
+    "workspace_id": "omit"
+  },
   "run_connector_builder_readiness_checks": {
     "builder_project_id": "hash",
     "definition_id": "hash",
-    "run_full_sync": "value allowed=[false,true]",
     "stream_names": "fingerprint list",
-    "test_source_id": "hash",
     "timeout_seconds": "hash",
     "workspace_id": "omit"
   },
