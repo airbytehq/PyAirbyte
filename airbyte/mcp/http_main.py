@@ -188,8 +188,8 @@ from airbyte.mcp.server import (
     DEFAULT_MCP_SERVER_URL,
     MCP_SERVER_URL_ENV,
     _env_or_default,
-    app,
     build_mcp_server_instructions,
+    initialize_http_app,
     lifecycle_telemetry_sinks,
 )
 from airbyte.version import get_version
@@ -308,6 +308,7 @@ def main() -> None:
     from airbyte.mcp._otel import SessionIdHeaderDigest, install  # noqa: PLC0415
 
     log_format = resolve_log_format()
+    app = initialize_http_app()
     auth = _require_http_auth(app.auth)
     uvicorn_config = configure_logging(log_format)
     set_hosted_mcp_mode()

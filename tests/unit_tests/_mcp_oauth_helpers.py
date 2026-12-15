@@ -1,10 +1,9 @@
 # Copyright (c) 2026 Airbyte, Inc., all rights reserved.
-"""Synthetic OAuth login and signing helpers for hosted MCP tests."""
+"""Synthetic OAuth login and IdP helpers for hosted MCP tests."""
 
 from __future__ import annotations
 
 import base64
-import functools
 import hashlib
 import re
 import time
@@ -13,14 +12,6 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx
 from airbyte.mcp import _sso_auth as sso
-from airbyte.mcp import server
-from airbyte.mcp._oidc_token_signing import OidcAccessTokenSigningConfig
-from cryptography.hazmat.primitives.asymmetric import rsa
-from cryptography.hazmat.primitives.serialization import (
-    Encoding,
-    NoEncryption,
-    PrivateFormat,
-)
 from fastmcp.server.auth.oauth_proxy import proxy as fastmcp_proxy_module
 from fastmcp.server.auth.oidc_proxy import OIDCConfiguration
 from fastmcp.server.auth.providers.jwt import JWTVerifier
@@ -29,6 +20,7 @@ from joserfc.jwk import RSAKey
 from key_value.aio.stores.memory import MemoryStore
 from mcp.shared.auth import OAuthClientInformationFull
 from pydantic import AnyUrl
+from tests.unit_tests._mcp_signing_fixtures import CODE_VERIFIER, make_signing_config
 
 if TYPE_CHECKING:
     from airbyte.mcp._oidc_token_signing import SignedOidcProxy
@@ -48,8 +40,6 @@ CLIENT_SECRET = "s3cret"
 SCOPES = ["openid", "email", "profile"]
 MCP_CLIENT_ID = "client-1"
 MCP_REDIRECT_URI = "http://localhost:1234/cb"
-HASH_KEY = bytes(range(32))
-_CODE_VERIFIER = "v" * 43
 
 
 def issuer_for_realm(realm: str) -> str:
@@ -186,21 +176,6 @@ def make_proxy(
     )
 
 
-@functools.cache
-def signing_pem() -> str:
-    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    return key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()).decode()
-
-
-@functools.cache
-def make_signing_config() -> OidcAccessTokenSigningConfig:
-    return OidcAccessTokenSigningConfig.from_pem(
-        signing_pem(),
-        user_hash_key=HASH_KEY,
-        env_name=server.OIDC_RSA_PRIVATE_KEY_ENV,
-    )
-
-
 def make_idp_key() -> RSAKey:
     return RSAKey.generate_key(2048, private=True, parameters={"kid": "synthetic-idp"})
 
@@ -239,7 +214,7 @@ def browser_code(
         ),
     )
     challenge = (
-        base64.urlsafe_b64encode(hashlib.sha256(_CODE_VERIFIER.encode()).digest())
+        base64.urlsafe_b64encode(hashlib.sha256(CODE_VERIFIER.encode()).digest())
         .decode()
         .rstrip("=")
     )
@@ -292,7 +267,7 @@ def redeem_code(client: TestClient, code: str) -> httpx.Response:
             "client_id": MCP_CLIENT_ID,
             "code": code,
             "redirect_uri": MCP_REDIRECT_URI,
-            "code_verifier": _CODE_VERIFIER,
+            "code_verifier": CODE_VERIFIER,
         },
     )
 

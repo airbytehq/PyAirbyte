@@ -2,7 +2,6 @@
 """Native Datadog payload policy and real HTTP/LLM span contracts."""
 
 import asyncio
-import base64
 import hashlib
 import inspect
 import json
@@ -45,6 +44,7 @@ from fastmcp_extensions import mcp_server
 from fastmcp_extensions.tool_filters import ToolUnavailableError
 from starlette.testclient import TestClient
 from tests.unit_tests import _mcp_oauth_helpers as oauth
+from tests.unit_tests._mcp_signing_fixtures import ENCODED_HASH_KEY, HASH_KEY
 
 
 @pytest.mark.parametrize(
@@ -1102,8 +1102,7 @@ def test_hosted_request_without_verified_token_ignores_authorization_header(
         lambda: SimpleNamespace(headers={"authorization": "Bearer unverified-token"}),
     )
     monkeypatch.setattr(_datadog, "get_access_token", lambda: None)
-    key = base64.urlsafe_b64encode(bytes(range(32))).decode().rstrip("=")
-    monkeypatch.setenv(USER_ID_HASH_KEY_ENV, key)
+    monkeypatch.setenv(USER_ID_HASH_KEY_ENV, ENCODED_HASH_KEY)
 
     assert (
         _datadog._hosted_request_attributes("tools/call", FastMCP("datadog-test")) == {}
@@ -1111,8 +1110,6 @@ def test_hosted_request_without_verified_token_ignores_authorization_header(
 
 
 def _native_user_hash_contract(spans: list[Any]) -> None:
-    key = oauth.HASH_KEY
-    encoded_key = base64.urlsafe_b64encode(key).decode().rstrip("=")
     issuer = oauth.DEFAULT_ISSUER
     idp_key = oauth.make_idp_key()
     hash_tag = "airbyte.mcp.user_id_hash"
@@ -1122,7 +1119,7 @@ def _native_user_hash_contract(spans: list[Any]) -> None:
     session = "synthetic-list-session"
 
     with pytest.MonkeyPatch.context() as mp:
-        mp.setenv(USER_ID_HASH_KEY_ENV, encoded_key)
+        mp.setenv(USER_ID_HASH_KEY_ENV, ENCODED_HASH_KEY)
         mp.delenv(CLOUD_WORKSPACE_ID_ENV_VAR, raising=False)
         fake = oauth.stub_signed_idp(mp, idp_key, issuer)
         proxy = oauth.make_proxy(mp)
@@ -1257,7 +1254,7 @@ def _native_user_hash_contract(spans: list[Any]) -> None:
                 headless_verifier.verify_token, headless_token
             )
             assert verified is not None
-            headless_digest = hash_user_id(verified, key=key)
+            headless_digest = hash_user_id(verified, key=HASH_KEY)
             assert headless_digest is not None
             assert request("tools/list", {}, headless_token).get_tag(hash_tag) == (
                 headless_digest

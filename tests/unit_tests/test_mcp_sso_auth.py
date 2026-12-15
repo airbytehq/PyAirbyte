@@ -40,6 +40,11 @@ from mcp.shared.auth import OAuthClientInformationFull
 from pydantic import AnyUrl
 from starlette.applications import Starlette
 from starlette.testclient import TestClient
+from tests.unit_tests._mcp_signing_fixtures import (
+    HASH_KEY as _SIGNING_HASH_KEY,
+    make_signing_config as _signing_config,
+    signing_pem,
+)
 
 
 from airbyte.exceptions import AirbyteCloudError, AirbyteMissingResourceError
@@ -64,12 +69,10 @@ from tests.unit_tests._mcp_oauth_helpers import (
     discovery_doc as _discovery_doc,
     FakeFetch as _FakeFetch,
     FakeUpstreamOAuthClient as _FakeUpstreamOAuthClient,
-    HASH_KEY as _HASH_KEY,
     issuer_for_realm as _issuer,
     KEYCLOAK,
     make_idp_key,
     make_proxy as _make_proxy,
-    make_signing_config as _signing_config,
     MCP_CLIENT_ID,
     MCP_REDIRECT_URI,
     patch_default_discovery as _patch_default_discovery,
@@ -78,7 +81,6 @@ from tests.unit_tests._mcp_oauth_helpers import (
     redeem_code as _redeem_code,
     SCOPES,
     signed_idp_token as _signed_idp_token,
-    signing_pem as _signing_pem,
     sso_config as _config,
     stub_signed_idp as _stub_signed_idp,
     TEMPLATE,
@@ -685,10 +687,10 @@ def test_redirect_policy_on_auth_routes(
     monkeypatch.setenv(server.OIDC_CLIENT_ID_ENV, CLIENT_ID)
     monkeypatch.setenv(server.OIDC_CLIENT_SECRET_ENV, CLIENT_SECRET)
     monkeypatch.setenv(server.OIDC_CONFIG_URL_ENV, DEFAULT_CONFIG_URL)
-    monkeypatch.setenv(server.OIDC_RSA_PRIVATE_KEY_ENV, _signing_pem())
+    monkeypatch.setenv(server.OIDC_RSA_PRIVATE_KEY_ENV, signing_pem())
     monkeypatch.setenv(
         server.USER_ID_HASH_KEY_ENV,
-        base64.urlsafe_b64encode(_HASH_KEY).decode().rstrip("="),
+        base64.urlsafe_b64encode(_SIGNING_HASH_KEY).decode().rstrip("="),
     )
     if with_sso:
         monkeypatch.setenv(server.SSO_OIDC_CONFIG_URL_TEMPLATE_ENV, TEMPLATE)
@@ -1305,9 +1307,17 @@ def test_rs256_browser_token_and_refresh(
         assert claims["jti"]
         verified = client.portal.call(proxy.load_access_token, tokens["access_token"])
         assert verified is not None and verified.token == fake.access_token
-        assert claims["user_id_hash"] == hash_user_id(verified, key=_HASH_KEY)
+        assert claims["user_id_hash"] == hash_user_id(verified, key=_SIGNING_HASH_KEY)
 
+        original_access = fake.access_token
         fake.access_token = _signed_idp_token(idp_key, issuer, subject="refreshed-user")
+        rejected = _redeem_refresh(client, tokens["refresh_token"])
+        assert rejected.status_code == 401, rejected.text
+        assert rejected.json() == _OAUTH_IDENTITY_ERROR
+        verified = client.portal.call(proxy.load_access_token, tokens["access_token"])
+        assert verified is not None and verified.token == original_access
+
+        fake.access_token = _signed_idp_token(idp_key, issuer, expires_in=600)
         refreshed = _redeem_refresh(client, tokens["refresh_token"])
         assert refreshed.status_code == 200, refreshed.text
         rotated = refreshed.json()
@@ -1316,11 +1326,10 @@ def test_rs256_browser_token_and_refresh(
         ).claims
         verified = client.portal.call(proxy.load_access_token, rotated["access_token"])
         assert verified is not None and verified.token == fake.access_token
-        assert rotated_claims["user_id_hash"] == hash_user_id(verified, key=_HASH_KEY)
-        assert rotated_claims["user_id_hash"] != claims["user_id_hash"]
-        assert (
-            client.portal.call(proxy.load_access_token, tokens["access_token"]) is None
+        assert rotated_claims["user_id_hash"] == hash_user_id(
+            verified, key=_SIGNING_HASH_KEY
         )
+        assert rotated_claims["user_id_hash"] == claims["user_id_hash"]
         refresh_claims = proxy.jwt_issuer.verify_token(
             rotated["refresh_token"], expected_token_use="refresh"
         )
@@ -1352,7 +1361,9 @@ def test_rs256_browser_token_and_refresh(
         assert posts == [f"{issuer}/protocol/openid-connect/revoke"] * 2
 
 
-@pytest.mark.parametrize("failure", ["bad_signature", "missing_principal"])
+@pytest.mark.parametrize(
+    "failure", ["bad_signature", "missing_principal", "different_principal"]
+)
 def test_sso_rs256_rejected_refresh_preserves_previous_token_and_realm(
     monkeypatch: MonkeyPatch,
     signing_config: OidcAccessTokenSigningConfig,
@@ -1382,11 +1393,13 @@ def test_sso_rs256_rejected_refresh_preserves_previous_token_and_realm(
             return state
 
         previous = client.portal.call(stored).model_dump()
-        fake.access_token = (
-            _signed_idp_token(signing_config.signing_key, DEFAULT_ISSUER)
-            if failure == "bad_signature"
-            else _signed_idp_token(idp_key, issuer, subject=None)
-        )
+        if failure == "bad_signature":
+            fake.access_token = _signed_idp_token(
+                signing_config.signing_key, DEFAULT_ISSUER
+            )
+        else:
+            subject = None if failure == "missing_principal" else "different-user"
+            fake.access_token = _signed_idp_token(idp_key, issuer, subject=subject)
         attempted_refresh = fake.refresh_token
 
         async def rejected_refresh(**kwargs: Any) -> dict[str, Any]:
@@ -1857,8 +1870,10 @@ def test_refresh_token_exchange_uses_the_issuing_realm(
         )
         client = await proxy.get_client(MCP_CLIENT_ID)
         assert client is not None
+        upstream = _upstream_token_set(_issuer("acme"))
+        upstream.access_token = _signed_idp_token(idp_key, _issuer("acme"))
         await proxy._upstream_token_store.put(  # noqa: SLF001
-            key="upstream-1", value=_upstream_token_set(_issuer("acme")), ttl=3600
+            key="upstream-1", value=upstream, ttl=3600
         )
         await proxy._jti_mapping_store.put(  # noqa: SLF001
             key="refresh-jti",

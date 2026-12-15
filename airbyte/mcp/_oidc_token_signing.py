@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import base64
+import json
 import math
 import re
 import time
@@ -23,7 +25,7 @@ from mcp.server.auth.provider import TokenError
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from airbyte.mcp._user_id_hash import hash_user_id
+from airbyte.mcp._user_id_hash import hash_user_id, hash_verified_user_claims
 
 
 if TYPE_CHECKING:
@@ -47,10 +49,13 @@ _REQUIRED_FASTMCP_ATTRIBUTES = (
     "_jwt_signing_key",
     "_token_validator",
     "_jwt_issuer",
+    "_jti_mapping_store",
+    "_upstream_token_store",
 )
 _ALGORITHM = "RS256"
 _MIN_RSA_BITS = 2048
 _HASH_CLAIM = "user_id_hash"
+_JWT_SEGMENT_COUNT = 3
 _HASH_PATTERN = re.compile(r"[0-9a-f]{64}")
 _IDENTITY_ERROR = "Could not verify the upstream user identity"
 
@@ -117,6 +122,19 @@ class OidcAccessTokenSigningConfig:
 
 def _valid_hash(value: object) -> bool:
     return isinstance(value, str) and _HASH_PATTERN.fullmatch(value) is not None
+
+
+def peek_jwt_claims(token: str) -> dict[str, Any] | None:
+    """Decode the claims of a JWT without verifying its signature."""
+    parts = token.split(".")
+    if len(parts) != _JWT_SEGMENT_COUNT:
+        return None
+    payload = parts[1] + "=" * (-len(parts[1]) % 4)
+    try:
+        decoded = json.loads(base64.urlsafe_b64decode(payload))
+    except ValueError:
+        return None
+    return decoded if isinstance(decoded, dict) else None
 
 
 def _valid_expiry(value: object) -> bool:
@@ -231,7 +249,13 @@ class _Grant:
 
 
 class SignedOidcProxy(OIDCProxy):
-    """OIDC proxy with RSA access-token signing."""
+    """OIDC proxy with RSA access-token signing.
+
+    FastMCP 4.1.6 verifies the client access JWT during loading, before our
+    post-load identity check. Its explicit refresh stores the upstream response
+    before calling the claims hook; transparent refresh stores it without that
+    hook. Wrap the upstream client to validate both responses before storage.
+    """
 
     def __init__(
         self,
@@ -298,8 +322,25 @@ class SignedOidcProxy(OIDCProxy):
     async def exchange_refresh_token(
         self, client: OAuthClientInformationFull, refresh_token: RefreshToken, scopes: list[str]
     ) -> OAuthToken:
-        """Require a verified identity from the fresh IdP response."""
-        grant = self._signing_grant.set(_Grant(refresh=True))
+        """Require the refreshed identity to match the original grant."""
+        try:
+            jti = self.jwt_issuer.verify_token(refresh_token.token, expected_token_use="refresh")[
+                "jti"
+            ]
+        except (JoseError, KeyError, TypeError) as exc:
+            raise TokenError("invalid_grant", "Invalid refresh token") from exc
+        mapping = await self._jti_mapping_store.get(key=jti)
+        upstream = (
+            await self._upstream_token_store.get(key=mapping.upstream_token_id) if mapping else None
+        )
+        # Stored access tokens were verified before storage and may now be expired.
+        claims = peek_jwt_claims(upstream.access_token) if upstream else None
+        expected_digest = hash_verified_user_claims(
+            claims or {}, key=self._signing_config.user_hash_key
+        )
+        if expected_digest is None:
+            raise TokenError("invalid_grant", _IDENTITY_ERROR)
+        grant = self._signing_grant.set(_Grant(refresh=True, expected_digest=expected_digest))
         try:
             return await super().exchange_refresh_token(client, refresh_token, scopes)
         except _InvalidUpstreamIdentityError:
@@ -347,7 +388,6 @@ class SignedOidcProxy(OIDCProxy):
             active_grant.digest = digest
             return response
 
-        # FastMCP 4.1.6 stores refresh responses before its claims hook, so check here.
         client.refresh_token = validated_refresh  # type: ignore[method-assign]
         return client
 
