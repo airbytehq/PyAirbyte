@@ -24,12 +24,6 @@ from urllib.parse import parse_qs, urlsplit
 import httpx
 import pytest
 import requests
-from cryptography.hazmat.primitives.asymmetric import rsa
-from cryptography.hazmat.primitives.serialization import (
-    Encoding,
-    NoEncryption,
-    PrivateFormat,
-)
 from fastmcp import FastMCP
 from fastmcp.server.auth import MultiAuth, TokenVerifier
 from fastmcp.server.auth.auth import AccessToken
@@ -60,6 +54,11 @@ from airbyte.mcp._oidc_token_signing import (
 from airbyte.mcp._transport_security import HostOriginGuardMiddleware
 from airbyte.mcp._user_id_hash import hash_user_id
 from airbyte.mcp.http_main import _advertise_root_mount_resource
+from tests.unit_tests._mcp_signing_fixtures import (
+    HASH_KEY as _HASH_KEY,
+    make_signing_config as _signing_config,
+    signing_pem as _signing_pem,
+)
 
 
 if TYPE_CHECKING:
@@ -1348,26 +1347,10 @@ def test_default_callback_exchanges_code_at_the_default_token_endpoint(
 
 
 _CODE_VERIFIER = "v" * 43
-_HASH_KEY = bytes(range(32))
 _OAUTH_IDENTITY_ERROR = {
     "error": "invalid_grant",
     "error_description": "Could not verify the upstream user identity",
 }
-
-
-@functools.cache
-def _signing_pem() -> str:
-    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    return key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()).decode()
-
-
-@functools.cache
-def _signing_config() -> OidcAccessTokenSigningConfig:
-    return OidcAccessTokenSigningConfig.from_pem(
-        _signing_pem(),
-        user_hash_key=_HASH_KEY,
-        env_name=server.OIDC_RSA_PRIVATE_KEY_ENV,
-    )
 
 
 @pytest.fixture(scope="module")

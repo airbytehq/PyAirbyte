@@ -38,6 +38,7 @@ from airbyte.mcp import _client_credentials as client_credentials
 from airbyte.mcp import _otel
 from airbyte.mcp import http_main
 from airbyte.mcp import server
+from tests.unit_tests._mcp_signing_fixtures import ENCODED_HASH_KEY, signing_pem
 from airbyte.mcp._sso_auth import (
     AirbyteOIDCProxy,
     AirbyteSsoOidcProxy,
@@ -643,8 +644,8 @@ def _set_interactive_oidc_env(
     monkeypatch.setenv(server.OIDC_CLIENT_SECRET_ENV, "csecret")
     monkeypatch.setenv(server.OIDC_CONFIG_URL_ENV, "https://idp.example/.well-known")
     if with_signing:
-        monkeypatch.setenv(server.OIDC_RSA_PRIVATE_KEY_ENV, _rsa_private_key_pem())
-        monkeypatch.setenv(server.USER_ID_HASH_KEY_ENV, _ENCODED_HASH_KEY)
+        monkeypatch.setenv(server.OIDC_RSA_PRIVATE_KEY_ENV, signing_pem())
+        monkeypatch.setenv(server.USER_ID_HASH_KEY_ENV, ENCODED_HASH_KEY)
 
 
 def test_create_auth_without_sso_template_builds_signing_proxy(
@@ -706,22 +707,13 @@ def test_create_auth_blank_sso_template_is_unset(monkeypatch: MonkeyPatch) -> No
     )
 
 
-_ENCODED_HASH_KEY = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
-
-
-@functools.cache
-def _rsa_private_key_pem() -> str:
-    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    return key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()).decode()
-
-
 @pytest.mark.parametrize("with_sso", [False, True], ids=["oidc", "sso"])
 def test_create_auth_requires_rsa_private_key(
     monkeypatch: MonkeyPatch, with_sso: bool
 ) -> None:
     _clear_all_auth_env(monkeypatch)
     _set_interactive_oidc_env(monkeypatch, with_signing=False)
-    monkeypatch.setenv(server.USER_ID_HASH_KEY_ENV, _ENCODED_HASH_KEY)
+    monkeypatch.setenv(server.USER_ID_HASH_KEY_ENV, ENCODED_HASH_KEY)
     if with_sso:
         monkeypatch.setenv(server.SSO_OIDC_CONFIG_URL_TEMPLATE_ENV, _SSO_TEMPLATE)
     with pytest.raises(ValueError, match=server.OIDC_RSA_PRIVATE_KEY_ENV):
@@ -777,7 +769,7 @@ def test_create_auth_rsa_factory(
         Encoding.PEM, key_format, NoEncryption()
     ).decode()
     monkeypatch.setenv(server.OIDC_RSA_PRIVATE_KEY_ENV, pem)
-    monkeypatch.setenv(server.USER_ID_HASH_KEY_ENV, _ENCODED_HASH_KEY)
+    monkeypatch.setenv(server.USER_ID_HASH_KEY_ENV, ENCODED_HASH_KEY)
     monkeypatch.setenv(
         server.ALLOWED_CLIENT_REDIRECT_URIS_ENV, "https://example.test/cb"
     )
@@ -831,7 +823,7 @@ def test_invalid_rsa_settings_fail_startup(
         "not-pem": "invalid-test-pem",
         "escaped": pem.replace("\n", "\\n"),
     }.get(failure, pem)
-    hmac_key = "invalid-test-hmac!" if failure == "invalid-hmac" else _ENCODED_HASH_KEY
+    hmac_key = "invalid-test-hmac!" if failure == "invalid-hmac" else ENCODED_HASH_KEY
     monkeypatch.setenv(server.OIDC_RSA_PRIVATE_KEY_ENV, pem)
     if failure != "no-hmac":
         monkeypatch.setenv(server.USER_ID_HASH_KEY_ENV, hmac_key)
