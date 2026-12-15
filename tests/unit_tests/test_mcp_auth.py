@@ -14,6 +14,8 @@ assembly lives in `fastmcp-extensions` and is tested there.
 from __future__ import annotations
 
 import functools
+import subprocess
+import sys
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import Mock
@@ -724,6 +726,29 @@ def test_create_auth_requires_rsa_private_key(
         monkeypatch.setenv(server.SSO_OIDC_CONFIG_URL_TEMPLATE_ENV, _SSO_TEMPLATE)
     with pytest.raises(ValueError, match=server.OIDC_RSA_PRIVATE_KEY_ENV):
         server._create_auth()
+
+
+@pytest.mark.parametrize("http", [False, True], ids=["stdio", "http"])
+def test_entrypoint_with_oidc_and_no_signing_keys(
+    monkeypatch: MonkeyPatch, http: bool
+) -> None:
+    _clear_all_auth_env(monkeypatch)
+    _set_interactive_oidc_env(monkeypatch, with_signing=False)
+    module = "airbyte.mcp.http_main" if http else "airbyte.mcp.server"
+    result = subprocess.run(
+        [sys.executable, "-c", f"from {module} import main; main()"],
+        input="",
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    if http:
+        assert result.returncode == 1
+        assert server.OIDC_RSA_PRIVATE_KEY_ENV in result.stderr
+    else:
+        assert result.returncode == 0, result.stderr
+        assert "Airbyte MCP server stopped." in result.stderr
 
 
 @pytest.fixture(scope="module")

@@ -3,8 +3,8 @@
 
 Supports two transport modes:
 
-- **stdio** (default): For local MCP clients (Claude Desktop, etc.). Auth is not
-  enforced; the provider assembled below is ignored by the stdio transport.
+- **stdio** (default): For local MCP clients (Claude Desktop, etc.). HTTP auth
+  is not initialized for this transport.
 - **HTTP**: For hosted deployment. Start via `airbyte-mcp-http` entry point or
   `poe mcp-serve-http`. This server maps its own branded `AIRBYTE_MCP_*` env vars
   into the typed configs that `fastmcp_extensions.build_mcp_auth` consumes, which
@@ -78,6 +78,8 @@ if TYPE_CHECKING:
     from fastmcp.server.auth.oidc_proxy import OIDCProxy
     from key_value.aio.protocols.key_value import AsyncKeyValue
     from starlette.requests import Request
+
+    app: FastMCP
 
 from airbyte._util.meta import set_mcp_mode
 from airbyte._util.telemetry import DO_NOT_TRACK, PYAIRBYTE_MCP_TRACKING_KEY
@@ -617,7 +619,7 @@ async def _mcp_mode_lifespan(  # noqa: RUF029
     yield {}
 
 
-app = mcp_server(
+_app = mcp_server(
     display_name="airbyte-mcp",
     package_name="airbyte",
     instructions=MCP_SERVER_INSTRUCTIONS,
@@ -652,7 +654,6 @@ app = mcp_server(
         airbyte_module_filter,
         airbyte_insiders_tools_filter,
     ],
-    auth=_create_auth(),
     lifespan=_mcp_mode_lifespan,
     telemetry=TelemetryConfig(
         package_name="airbyte",
@@ -667,42 +668,40 @@ app = mcp_server(
     user_facing_errors=MCP_TOOL_USER_FACING_ERRORS,
     user_facing_error_formatter=format_user_facing_error,
 )
-"""The Airbyte MCP Server application instance."""
-
 # Rewrites and masks agent-facing error text; must run outside (before) the
 # user-facing and telemetry middleware so they still see the original error.
-app.middleware.insert(
+_app.middleware.insert(
     next(
         index
-        for index, middleware in enumerate(app.middleware)
+        for index, middleware in enumerate(_app.middleware)
         if isinstance(middleware, UserFacingErrorMiddleware)
     ),
     AgentErrorTextMiddleware(),
 )
 
-app.add_middleware(ServerConnectedTelemetryMiddleware(lifecycle_telemetry_sinks))
-app.add_middleware(PolicyGuardMiddleware())
-app.middleware.insert(0, CallScopeMiddleware())
-app.middleware.insert(0, AirbyteUserMiddleware())
+_app.add_middleware(ServerConnectedTelemetryMiddleware(lifecycle_telemetry_sinks))
+_app.add_middleware(PolicyGuardMiddleware())
+_app.middleware.insert(0, CallScopeMiddleware())
+_app.middleware.insert(0, AirbyteUserMiddleware())
 
 # Register tools from each module
-register_cloud_tools(app)
-register_connector_builder_tools(app)
-register_local_tools(app)
-register_registry_tools(app)
-register_interactive_tools(app)
-register_guidance_tools(app)
+register_cloud_tools(_app)
+register_connector_builder_tools(_app)
+register_local_tools(_app)
+register_registry_tools(_app)
+register_interactive_tools(_app)
+register_guidance_tools(_app)
 
-validate_airbyte_domains(app)
+validate_airbyte_domains(_app)
 
 
-@app.custom_route("/health", methods=["GET"])
+@_app.custom_route("/health", methods=["GET"])
 async def health_check(request: Request) -> JSONResponse:  # noqa: ARG001, RUF029
     """Health check endpoint for load balancer probes."""
     return JSONResponse({"status": "ok"})
 
 
-@app.custom_route(OPENAI_APPS_CHALLENGE_PATH, methods=["GET"])
+@_app.custom_route(OPENAI_APPS_CHALLENGE_PATH, methods=["GET"])
 async def openai_apps_challenge(request: Request) -> PlainTextResponse:  # noqa: ARG001, RUF029
     """Serve the OpenAI Apps SDK domain-verification token when one is configured."""
     token = os.getenv(OPENAI_APPS_CHALLENGE_TOKEN_ENV, "").strip()
@@ -710,6 +709,16 @@ async def openai_apps_challenge(request: Request) -> PlainTextResponse:  # noqa:
         return PlainTextResponse("Not Found", status_code=404)
 
     return PlainTextResponse(token)
+
+
+@functools.cache
+def __getattr__(name: str) -> FastMCP:
+    """Initialize HTTP auth when a caller imports the HTTP-ready app."""
+    if name == "app":
+        _app.auth = _create_auth()
+        return _app
+    msg = f"module {__name__!r} has no attribute {name!r}"
+    raise AttributeError(msg)
 
 
 def main() -> None:
@@ -723,7 +732,7 @@ def main() -> None:
     check_unsupported_env_vars()
     print("Starting Airbyte MCP server.", file=sys.stderr)
     try:
-        asyncio.run(app.run_stdio_async())
+        asyncio.run(_app.run_stdio_async())
     except KeyboardInterrupt:
         print("Airbyte MCP server interrupted by user.", file=sys.stderr)
     except Exception as ex:
