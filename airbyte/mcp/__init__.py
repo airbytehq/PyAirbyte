@@ -248,8 +248,8 @@ set; the interactive path activates once the OIDC client credentials are set.
   patterns for HTTP `Host` and `Origin` validation. Ports are ignored: an entry
   may carry one for readability, but matching is on hostname only, so
   `example.com:8443` also allows `example.com` on any port.
-- `AIRBYTE_MCP_HTTP_HOST` — host interface to bind for the HTTP server (defaults
-  to `0.0.0.0`).
+- `AIRBYTE_MCP_HTTP_HOST` — host interface to bind for the HTTP server. Defaults
+  to `127.0.0.1`. Set `AIRBYTE_MCP_HTTP_HOST=0.0.0.0` to bind to all interfaces.
 - `AIRBYTE_MCP_LOG_FORMAT` — `text` (default) leaves the existing console
   logging untouched; `json` writes one JSON object per line on stdout,
   including fastmcp and uvicorn logs and Datadog trace-correlation fields.
