@@ -308,7 +308,7 @@ def _resolve_connector_log_dir(logging_root: Path, connector_name: str) -> Path:
 
 
 def new_passthrough_file_logger(connector_name: str) -> logging.Logger:
-    """Create a logger from logging module."""
+    """Return a connector logger, leaving logging configuration to the server in hosted MCP mode."""
     _validate_connector_log_name(connector_name)
 
     logger = logging.getLogger(f"airbyte.{connector_name}")

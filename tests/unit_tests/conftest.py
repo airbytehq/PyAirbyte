@@ -5,31 +5,40 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Iterator
+from contextlib import ExitStack
+from pathlib import Path
 
 import pytest
 
+from airbyte import logs
+
 
 @pytest.fixture
-def clean_connector_logging() -> Iterator[None]:
-    """Isolate the parent and connector loggers used by the hosted logging tests."""
-    loggers = (logging.getLogger("airbyte"), logging.getLogger("airbyte.source-faker"))
-    states = [
-        (logger.propagate, logger.handlers[:], logger.level) for logger in loggers
-    ]
-    for logger in loggers:
-        logger.propagate = True
-        logger.handlers.clear()
-        logger.setLevel(logging.NOTSET)
+def hosted_log_root(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[Path]:
+    """Provide a temporary log root and isolate the loggers in hosted mode."""
+    log_root = tmp_path / "logs"
+    monkeypatch.setattr(logs, "AIRBYTE_LOGGING_ROOT", log_root)
+    monkeypatch.setattr(logs, "is_hosted_mcp_mode", lambda: True)
+    monkeypatch.setattr(
+        logs,
+        "get_global_file_logger",
+        lambda: pytest.fail("Hosted mode must not initialize the global file logger"),
+    )
 
-    try:
-        yield
-    finally:
-        for logger, (propagate, handlers, level) in zip(loggers, states, strict=True):
-            created_handlers = [
-                handler for handler in logger.handlers if handler not in handlers
-            ]
-            logger.propagate = propagate
-            logger.handlers[:] = handlers
-            logger.setLevel(level)
-            for handler in created_handlers:
-                handler.close()
+    loggers = (logging.getLogger("airbyte"), logging.getLogger("airbyte.source-faker"))
+    with ExitStack() as restore_levels:
+        for logger in loggers:
+            monkeypatch.setattr(logger, "propagate", True)
+            monkeypatch.setattr(logger, "handlers", [])
+            restore_levels.callback(logger.setLevel, logger.level)
+            logger.setLevel(logging.NOTSET)
+
+        try:
+            yield log_root
+        finally:
+            for logger in loggers:
+                for handler in logger.handlers:
+                    handler.close()

@@ -159,21 +159,11 @@ def test_configure_json_logging_routes_everything_to_root(
     assert messages == ["from fastmcp", "from uvicorn"]
 
 
-@pytest.mark.usefixtures("restore_logging", "clean_connector_logging")
+@pytest.mark.usefixtures("restore_logging")
 def test_hosted_connector_logger_preserves_json_stdout_propagation(
     capsys: pytest.CaptureFixture[str],
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    hosted_log_root: Path,
 ) -> None:
-    log_root = tmp_path / "logs"
-    monkeypatch.setattr(logs, "AIRBYTE_LOGGING_ROOT", log_root)
-    monkeypatch.setattr(logs, "is_hosted_mcp_mode", lambda: True)
-    monkeypatch.setattr(
-        logs,
-        "get_global_file_logger",
-        lambda: pytest.fail("Hosted mode must not initialize the global file logger"),
-    )
-
     configure_logging("json")
     connector_logger = logs.new_passthrough_file_logger("source-faker")
     logging.getLogger("airbyte.mcp._sso_auth").warning("SSO warning")
@@ -183,7 +173,7 @@ def test_hosted_connector_logger_preserves_json_stdout_propagation(
         json.loads(line)["message"] for line in capsys.readouterr().out.splitlines()
     ]
     assert messages == ["SSO warning", "Connector info"]
-    assert not log_root.exists()
+    assert not hosted_log_root.exists()
 
 
 @pytest.mark.usefixtures("restore_logging")
