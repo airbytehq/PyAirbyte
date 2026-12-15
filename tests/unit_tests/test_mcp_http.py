@@ -7,6 +7,7 @@ import asyncio
 import os
 import subprocess
 import sys
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -17,6 +18,10 @@ from unittest.mock import Mock
 import httpx
 import mcp_types as types
 import pytest
+from fastmcp.server.auth.jwt_issuer import JWTIssuer
+from joserfc import jwt
+from joserfc.errors import JoseError
+from joserfc.jwk import RSAKey
 from mcp import MCPError
 from mcp.client.session import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
@@ -30,6 +35,10 @@ from airbyte.constants import (
     MCP_READONLY_MODE_ENV_VAR,
 )
 from airbyte.mcp import cloud, guidance
+from airbyte.mcp._oidc_token_signing import (
+    OidcAccessTokenSigningConfig,
+    Rs256AccessTokenIssuer,
+)
 from airbyte.mcp.server import (
     OPENAI_APPS_CHALLENGE_PATH,
     OPENAI_APPS_CHALLENGE_TOKEN_ENV,
@@ -242,6 +251,70 @@ def test_openai_apps_challenge_serves_configured_token(
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("text/plain")
     assert response.text == "challenge-token-123"
+
+
+def test_jwks_is_not_served_without_rsa_signing() -> None:
+    assert asyncio.run(_get("/.well-known/jwks.json")).status_code == 404
+
+
+@pytest.fixture(scope="module")
+def rsa_issuer() -> tuple[Rs256AccessTokenIssuer, OidcAccessTokenSigningConfig]:
+    key = RSAKey.generate_key(2048, private=True)
+    public = RSAKey.import_key(key.as_dict())
+    config = OidcAccessTokenSigningConfig(
+        key, public, {"kid": public.thumbprint()}, bytes(32)
+    )
+    return Rs256AccessTokenIssuer(
+        "https://issuer.example", "https://mcp.example", bytes(32), config
+    ), config
+
+
+@pytest.mark.parametrize(
+    ("claim", "value"),
+    [
+        ("kid", "other-key"),
+        ("iss", "https://other.example"),
+        ("aud", "https://mcp.example/"),
+        ("exp", 1),
+        ("jti", ""),
+        ("user_id_hash", "not-a-digest"),
+        ("token_use", "refresh"),
+    ],
+)
+def test_rs256_verifier_rejects_invalid_claims(
+    rsa_issuer: tuple[Rs256AccessTokenIssuer, OidcAccessTokenSigningConfig],
+    claim: str,
+    value: object,
+) -> None:
+    issuer, config = rsa_issuer
+    header: dict[str, Any] = {"alg": "RS256", "kid": config.public_jwk["kid"]}
+    claims: dict[str, Any] = {
+        "iss": issuer.issuer,
+        "aud": issuer.audience,
+        "jti": "valid",
+        "exp": int(time.time()) + 60,
+        "user_id_hash": "a" * 64,
+    }
+    if claim == "kid":
+        header[claim] = value
+    else:
+        claims[claim] = value
+    with pytest.raises(JoseError):
+        issuer.verify_token(
+            jwt.encode(header, claims, config.signing_key, algorithms=["RS256"])
+        )
+
+
+def test_rs256_verifier_does_not_accept_hs256_access(
+    rsa_issuer: tuple[Rs256AccessTokenIssuer, OidcAccessTokenSigningConfig],
+) -> None:
+    issuer, _ = rsa_issuer
+    stock = JWTIssuer(issuer.issuer, issuer.audience, bytes(32))
+    token = stock.issue_access_token(
+        "client", [], "jti", extra_claims={"user_id_hash": "a" * 64}
+    )
+    with pytest.raises(JoseError):
+        issuer.verify_token(token)
 
 
 def test_openai_apps_challenge_is_not_found_when_unset(

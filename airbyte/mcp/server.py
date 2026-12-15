@@ -55,6 +55,7 @@ import os
 import pkgutil
 import sys
 from contextlib import asynccontextmanager
+from functools import partial
 from typing import TYPE_CHECKING, Protocol
 
 from fastmcp_extensions import (
@@ -87,6 +88,7 @@ from airbyte.mcp._error_handling import (
     AgentErrorTextMiddleware,
     format_user_facing_error,
 )
+from airbyte.mcp._oidc_token_signing import AirbyteOidcProxy, OidcAccessTokenSigningConfig
 from airbyte.mcp._policy_middleware import PolicyGuardMiddleware
 from airbyte.mcp._scope import CallScopeMiddleware, call_scope_properties
 from airbyte.mcp._sso_auth import SsoRealmConfig, make_sso_proxy_factory
@@ -115,6 +117,7 @@ from airbyte.mcp._tool_utils import (
     airbyte_readonly_mode_filter,
     validate_airbyte_domains,
 )
+from airbyte.mcp._user_id_hash import USER_ID_HASH_KEY_ENV, decode_user_id_hash_key
 from airbyte.mcp._user_identity import (
     AirbyteUserMiddleware,
     airbyte_user_properties,
@@ -229,6 +232,7 @@ MCP_SERVER_URL_ENV = "MCP_SERVER_URL"
 OIDC_CLIENT_ID_ENV = "AIRBYTE_MCP_OIDC_CLIENT_ID"
 OIDC_CLIENT_SECRET_ENV = "AIRBYTE_MCP_OIDC_CLIENT_SECRET"
 OIDC_CONFIG_URL_ENV = "AIRBYTE_MCP_OIDC_CONFIG_URL"
+OIDC_RSA_PRIVATE_KEY_ENV = "AIRBYTE_MCP_OIDC_RSA_PRIVATE_KEY"
 
 # Upstream authorize scopes requested for the interactive OIDC flow, also
 # advertised to clients via DCR/`.well-known` and enforced on the verified
@@ -379,7 +383,25 @@ def _resolve_sso_config(*, interactive_oidc_configured: bool) -> SsoRealmConfig 
         raise ValueError(msg) from exc
 
 
-def _create_auth() -> AuthProvider | None:
+def _resolve_oidc_signing_config(
+    *, oidc_client_id: str, oidc_client_secret: str, config_url: str
+) -> OidcAccessTokenSigningConfig | None:
+    pem = os.getenv(OIDC_RSA_PRIVATE_KEY_ENV)
+    if pem is None:
+        return None
+    if not (oidc_client_id and oidc_client_secret and config_url):
+        msg = (
+            f"{OIDC_RSA_PRIVATE_KEY_ENV} requires interactive OIDC. Set {OIDC_CLIENT_ID_ENV}, "
+            f"{OIDC_CLIENT_SECRET_ENV}, and {OIDC_CONFIG_URL_ENV}."
+        )
+        raise ValueError(msg)
+    key = decode_user_id_hash_key(os.getenv(USER_ID_HASH_KEY_ENV, ""))
+    return OidcAccessTokenSigningConfig.from_pem(
+        pem, user_hash_key=key, env_name=OIDC_RSA_PRIVATE_KEY_ENV
+    )
+
+
+def _create_auth() -> AuthProvider | None:  # noqa: PLR0914
     """Assemble the transport auth provider from this server's env configuration.
 
     Reads this server's branded `AIRBYTE_MCP_*` env vars and maps them into the
@@ -453,6 +475,10 @@ def _create_auth() -> AuthProvider | None:
     oidc: OIDCAuthConfig | None = None
     oidc_client_id = os.getenv(OIDC_CLIENT_ID_ENV, "").strip()
     oidc_client_secret = os.getenv(OIDC_CLIENT_SECRET_ENV, "").strip()
+    config_url = os.getenv(OIDC_CONFIG_URL_ENV, "").strip()
+    signing_config = _resolve_oidc_signing_config(
+        oidc_client_id=oidc_client_id, oidc_client_secret=oidc_client_secret, config_url=config_url
+    )
     if bool(oidc_client_id) != bool(oidc_client_secret):
         present, missing = (
             (OIDC_CLIENT_ID_ENV, OIDC_CLIENT_SECRET_ENV)
@@ -468,7 +494,6 @@ def _create_auth() -> AuthProvider | None:
         interactive_oidc_configured=bool(oidc_client_id and oidc_client_secret)
     )
     if oidc_client_id and oidc_client_secret:
-        config_url = os.getenv(OIDC_CONFIG_URL_ENV, "").strip()
         if not config_url:
             msg = (
                 f"{OIDC_CLIENT_ID_ENV} and {OIDC_CLIENT_SECRET_ENV} are set but "
@@ -476,6 +501,14 @@ def _create_auth() -> AuthProvider | None:
                 "an OpenID Connect discovery URL."
             )
             raise ValueError(msg)
+        proxy_factory = None
+        if sso_config is not None:
+            if signing_config is None:
+                proxy_factory = make_sso_proxy_factory(sso_config)
+            else:
+                proxy_factory = make_sso_proxy_factory(sso_config, signing_config=signing_config)
+        elif signing_config is not None:
+            proxy_factory = partial(AirbyteOidcProxy, signing_config=signing_config)
         oidc = OIDCAuthConfig(
             config_url=config_url,
             client_id=oidc_client_id,
@@ -489,9 +522,7 @@ def _create_auth() -> AuthProvider | None:
             # "consent disabled" warning that `False` logs on every startup.
             require_authorization_consent="external",
             extra_authorize_params=AIRBYTE_CLOUD_EXTRA_AUTHORIZE_PARAMS,
-            # Swaps in the realm-per-login proxy only when SSO is configured;
-            # the stock `OIDCProxy` is built otherwise.
-            proxy_factory=make_sso_proxy_factory(sso_config) if sso_config else None,
+            proxy_factory=proxy_factory,
         )
 
     return build_mcp_auth(oidc=oidc, jwt=jwt_configs or None, base_url=base_url)

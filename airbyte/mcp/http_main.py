@@ -74,6 +74,14 @@ credentials are set:
 - `AIRBYTE_MCP_OIDC_CLIENT_SECRET`: OIDC client secret
 - `AIRBYTE_MCP_OIDC_CONFIG_URL`: OIDC discovery URL (required when the client
   credentials are set)
+- `AIRBYTE_MCP_OIDC_RSA_PRIVATE_KEY`: optional unencrypted RSA private key
+  (at least 2048 bits), in PKCS#8 or PKCS#1 PEM with literal line breaks.
+  Requires interactive OIDC and `AIRBYTE_MCP_TELEMETRY_HMAC_KEY`; invalid
+  settings fail startup. When set, access tokens use RS256 with a
+  `user_id_hash` claim and their public key is served at
+  `/.well-known/jwks.json`. Refresh tokens remain HS256. Without the setting,
+  access tokens remain HS256 and the JWKS route is not registered. Clients
+  using an old RSA key may need to sign in again after key rotation.
 - `AIRBYTE_MCP_OIDC_CLIENT_STORAGE_FACTORY`: optional `"package.module:callable"`
   naming a durable OAuth-state store factory (defaults to in-memory)
 - `AIRBYTE_MCP_SSO_OIDC_CONFIG_URL_TEMPLATE`: optional; enables SSO realm login.
@@ -122,7 +130,8 @@ Tracing backend selection:
   `OTEL_TRACES_SAMPLER` control standard OpenTelemetry resource and sampling settings.
 - `AIRBYTE_MCP_INTENT_CAPTURE=1` enables optional top-level intent capture; intent
   is free text, so do not include credentials, identifiers or data values.
-- `AIRBYTE_MCP_TELEMETRY_HMAC_KEY` accepts unpadded base64url for a 32-byte key;
+- `AIRBYTE_MCP_TELEMETRY_HMAC_KEY` accepts unpadded base64url for a 32-byte key
+  and is required for RS256 access-token identity hashes;
   argument records under `airbyte.mcp.arg.<name>` are HMAC-hashed only for
   verified (authenticated) callers with a valid key; otherwise, presence-only.
 - Spans include `analytic_source`, `auth_method`, `workspace_id`, `organization_id`

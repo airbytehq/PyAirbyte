@@ -54,7 +54,6 @@ import re
 import secrets
 import time
 from collections import OrderedDict
-from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from http import HTTPStatus
@@ -82,12 +81,18 @@ from airbyte.constants import (
     CLOUD_API_ROOT_ENV_VAR,
     CLOUD_CONFIG_API_ROOT_ENV_VAR,
 )
+from airbyte.mcp._oidc_token_signing import (
+    SIGNING_FASTMCP_METHODS,
+    AirbyteOidcProxy,
+    missing_fastmcp_methods,
+)
 from airbyte.mcp._sso_login_page import CHOICE_DEFAULT, CHOICE_SSO, render_login_page
 from airbyte.secrets.base import SecretString
 
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterator
+    from collections.abc import Awaitable, Callable
+    from types import TracebackType
 
     from fastmcp.server.auth import AccessToken
     from fastmcp.server.auth.oauth_proxy.models import UpstreamTokenSet
@@ -97,6 +102,8 @@ if TYPE_CHECKING:
     from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
     from starlette.requests import Request
     from starlette.responses import HTMLResponse, Response
+
+    from airbyte.mcp._oidc_token_signing import OidcAccessTokenSigningConfig
 
     DiscoveryFetch = Callable[[str], Awaitable[httpx.Response]]
     """Fetches a discovery URL. Injectable so tests never touch the network."""
@@ -641,18 +648,26 @@ _active_realm: ContextVar[RealmEndpoints | None] = ContextVar(
 )
 
 
-@contextmanager
-def realm_context(endpoints: RealmEndpoints | None) -> Iterator[None]:
+class realm_context:  # noqa: N801
     """Make `endpoints` the active realm for the duration of the block.
 
     `None` selects the default realm. The proxy's upstream-endpoint properties read
     this, so stock `OIDCProxy` code run inside the block talks to the chosen realm.
     """
-    token = _active_realm.set(endpoints)
-    try:
-        yield
-    finally:
-        _active_realm.reset(token)
+
+    def __init__(self, endpoints: RealmEndpoints | None) -> None:
+        self._endpoints = endpoints
+
+    def __enter__(self) -> None:
+        self._token = _active_realm.set(self._endpoints)
+
+    def __exit__(
+        self,
+        _exc_type: type[BaseException] | None,
+        _exc: BaseException | None,
+        _traceback: TracebackType | None,
+    ) -> None:
+        _active_realm.reset(self._token)
 
 
 def active_realm() -> RealmEndpoints | None:
@@ -678,12 +693,10 @@ class _LoginFlowError(Exception):
 
 _OVERRIDDEN_FASTMCP_METHODS = (
     "authorize",
-    "get_routes",
     "get_client",
     "get_token_verifier",
     "_handle_idp_callback",
     "_try_transparent_refresh",
-    "exchange_refresh_token",
     "revoke_token",
     "_build_upstream_authorize_url",
     "_set_consent_binding_cookie",
@@ -691,6 +704,7 @@ _OVERRIDDEN_FASTMCP_METHODS = (
     "_decode_list_cookie",
     "_encode_list_cookie",
     "_set_list_cookie",
+    *SIGNING_FASTMCP_METHODS,
 )
 _REQUIRED_TRANSACTION_FIELDS = (
     "txn_id",
@@ -719,7 +733,7 @@ def check_fastmcp_compatibility() -> None:
     Everything overridden here is FastMCP-internal. A FastMCP upgrade that renames
     one would otherwise change behavior silently; this turns it into a clear error.
     """
-    missing = [name for name in _OVERRIDDEN_FASTMCP_METHODS if not hasattr(OIDCProxy, name)]
+    missing = missing_fastmcp_methods(_OVERRIDDEN_FASTMCP_METHODS)
     missing.extend(
         f"OAuthTransaction.{field}"
         for field in _REQUIRED_TRANSACTION_FIELDS
@@ -740,7 +754,7 @@ def check_fastmcp_compatibility() -> None:
         raise RuntimeError(msg)
 
 
-class AirbyteSsoOidcProxy(OIDCProxy):
+class AirbyteSsoOidcProxy(AirbyteOidcProxy):
     """`OIDCProxy` whose upstream realm is chosen per login on an identifier-entry page.
 
     Constructed like `OIDCProxy` plus `sso_config`. The default realm (the one from
@@ -1300,10 +1314,12 @@ class AirbyteSsoOidcProxy(OIDCProxy):
             await super().revoke_token(token)
 
 
-def make_sso_proxy_factory(config: SsoRealmConfig) -> Callable[..., OIDCProxy]:
+def make_sso_proxy_factory(
+    config: SsoRealmConfig, *, signing_config: OidcAccessTokenSigningConfig | None = None
+) -> Callable[..., OIDCProxy]:
     """Return the `OIDCAuthConfig.proxy_factory` that builds an `AirbyteSsoOidcProxy`.
 
     `build_mcp_auth` calls the factory with the standard `OIDCProxy` keyword
     arguments; the partial binds `sso_config`.
     """
-    return functools.partial(AirbyteSsoOidcProxy, sso_config=config)
+    return functools.partial(AirbyteSsoOidcProxy, sso_config=config, signing_config=signing_config)
