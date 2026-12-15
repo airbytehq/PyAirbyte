@@ -488,6 +488,14 @@ def test_redact_agent_text_keeps_connection_error_id_and_url() -> None:
             "(aUtHoRiZaTiOn:\tbAsIc YTpiYw==), request denied",
             "(aUtHoRiZaTiOn:\tbAsIc <redacted>), request denied",
         ),
+        (
+            "Authorization: Basic YTpiYw==. Retry later.",
+            "Authorization: Basic <redacted>. Retry later.",
+        ),
+        (
+            "Authorization: Basic YTpiYw==; retry",
+            "Authorization: Basic <redacted>; retry",
+        ),
         ("cLiEnT-sEcReT: fake-secret", "cLiEnT-sEcReT: <redacted>"),
         ("X-API-KEY:\tfake-key", "X-API-KEY:\t<redacted>"),
         ("X-Api-Key: Bearer fake-key", "X-Api-Key: <redacted>"),
