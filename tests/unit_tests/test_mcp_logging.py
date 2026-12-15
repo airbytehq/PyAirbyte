@@ -7,11 +7,13 @@ import json
 import logging
 import sys
 from collections.abc import Iterator
-from typing import Any
+from functools import lru_cache
+from typing import TYPE_CHECKING, Any
 
 import ddtrace  # noqa: F401
 import pytest
 
+from airbyte import logs
 from airbyte.mcp import _logging, http_main
 from airbyte.mcp._logging import (
     LOG_FORMAT_ENV,
@@ -20,6 +22,10 @@ from airbyte.mcp._logging import (
     configure_logging,
     resolve_log_format,
 )
+
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 @pytest.fixture
@@ -152,6 +158,33 @@ def test_configure_json_logging_routes_everything_to_root(
     lines = capsys.readouterr().out.splitlines()
     messages = [json.loads(line)["message"] for line in lines]
     assert messages == ["from fastmcp", "from uvicorn"]
+
+
+@pytest.mark.usefixtures("restore_logging", "clean_connector_logging")
+def test_hosted_connector_logger_preserves_json_stdout_propagation(
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    log_root = tmp_path / "logs"
+    monkeypatch.setattr(logs, "AIRBYTE_LOGGING_ROOT", log_root)
+    monkeypatch.setattr(logs, "is_hosted_mcp_mode", lambda: True)
+    monkeypatch.setattr(
+        logs,
+        "get_global_file_logger",
+        lru_cache(logs.get_global_file_logger.__wrapped__),
+    )
+
+    configure_logging("json")
+    connector_logger = logs.new_passthrough_file_logger("source-faker")
+    logging.getLogger("airbyte.mcp._sso_auth").warning("SSO warning")
+    connector_logger.info("Connector info")
+
+    messages = [
+        json.loads(line)["message"] for line in capsys.readouterr().out.splitlines()
+    ]
+    assert messages == ["SSO warning", "Connector info"]
+    assert not log_root.exists()
 
 
 @pytest.mark.usefixtures("restore_logging")
