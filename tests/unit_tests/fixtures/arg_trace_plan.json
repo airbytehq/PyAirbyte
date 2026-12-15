@@ -450,7 +450,7 @@
   "update_connector_builder_manifest_text": {
     "builder_project_id": "hash",
     "definition_id": "hash",
-    "edit_mode": "value allowed=[\"replace_all\",\"replace_full\",\"replace_text\"]",
+    "edit_mode": "value allowed=[\"replace_full\",\"replace_text\"]",
     "new_text": "hash",
     "old_text": "hash",
     "pre_validate": "value allowed=[false,true]",
