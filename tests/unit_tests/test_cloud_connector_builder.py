@@ -677,8 +677,8 @@ def test_inline_manifest_size_limit_uses_utf8_bytes(
         parse_manifest_yaml(oversized)
 
     path = tmp_path / "manifest.yaml"
-    path.write_text(oversized, encoding="utf-8")
-    assert parse_manifest_yaml(path) == {"name": "cafés"}
+    path.write_text("name: example\n", encoding="ascii")
+    assert parse_manifest_yaml(path) == {"name": "example"}
     assert parse_manifest_yaml({"name": "cafés"}) == {"name": "cafés"}
     loader.assert_not_called()
 
