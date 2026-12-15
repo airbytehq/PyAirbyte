@@ -752,7 +752,16 @@ class AirbyteProxyDCRClient(ProxyDCRClient):
     def validate_redirect_uri(self, redirect_uri: AnyUrl | None) -> AnyUrl:
         """Validate against this client's registrations and proxy allowlist."""
         validated = super().validate_redirect_uri(redirect_uri)
-        if not _matches_registered_redirect_uri(validated, self.redirect_uris):
+        if not _matches_registered_redirect_uri(validated, self.redirect_uris) and not any(
+            validated.path == "/"
+            and not registered.path
+            and validated.scheme == registered.scheme
+            and validated.host == registered.host
+            and validated.port == registered.port
+            and validated.query == registered.query
+            and validated.fragment == registered.fragment
+            for registered in self.redirect_uris or []
+        ):
             msg = "Redirect URI is not registered for this client."
             raise InvalidRedirectUriError(msg)
         return validated

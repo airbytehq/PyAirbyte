@@ -802,6 +802,7 @@ def test_redirect_policy_on_auth_routes(
 
     allowed = "https://allowed.example/cb"
     other = "https://other.example/cb"
+    pathless = "https://pathless.example"
     unlisted = "https://unlisted.example/cb"
     monkeypatch.setenv(server.ALLOWED_CLIENT_REDIRECT_URIS_ENV, unlisted)
     old_auth = server._create_auth()
@@ -814,7 +815,8 @@ def test_redirect_policy_on_auth_routes(
         old_id = registration.json()["client_id"]
 
     monkeypatch.setenv(
-        server.ALLOWED_CLIENT_REDIRECT_URIS_ENV, f"{allowed},{other},http://localhost"
+        server.ALLOWED_CLIENT_REDIRECT_URIS_ENV,
+        f"{allowed},{other},{pathless},http://localhost",
     )
     auth = server._create_auth()
     assert auth is not None
@@ -835,7 +837,7 @@ def test_redirect_policy_on_auth_routes(
         assert "location" not in registration.headers
 
         registration = client.post(
-            "/register", json={"redirect_uris": [allowed, MCP_REDIRECT_URI]}
+            "/register", json={"redirect_uris": [allowed, pathless, MCP_REDIRECT_URI]}
         )
         assert registration.status_code == 201
         client_id = registration.json()["client_id"]
@@ -855,6 +857,7 @@ def test_redirect_policy_on_auth_routes(
 
         for registered_id, callback in [
             (client_id, allowed),
+            (client_id, pathless),
             (client_id, "http://localhost:5678/cb"),
             (CLIENT_ID, allowed),
         ]:
