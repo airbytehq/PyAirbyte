@@ -1210,7 +1210,7 @@ def run_connection_sync(
         TraceArg.OMIT,
     ] = None,
 ) -> str:
-    """Start a sync job on Airbyte Cloud and return its job ID and URL.
+    """Start a sync job on Airbyte Cloud and return its job ID and connection history URL.
 
     Returns immediately once the sync job is submitted; poll `get_connection_sync_status`
     with the returned job ID to track progress. A disabled connection returns 409; re-enable

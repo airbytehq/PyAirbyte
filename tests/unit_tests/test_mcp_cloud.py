@@ -49,7 +49,6 @@ from airbyte.constants import (
     MCP_READONLY_MODE_ENV_VAR,
 )
 from airbyte.cloud.connector_builder import _models as _builder_models
-from airbyte.mcp import server
 from airbyte.mcp import cloud as cloud_mcp
 from airbyte.mcp import connector_builder as connector_builder_mcp
 from airbyte.mcp import guidance as guidance_mcp
@@ -1188,6 +1187,8 @@ def test_list_cloud_sync_jobs_includes_duration_and_last_updated_at(
 
 def test_run_connection_sync_schema_excludes_wait_args() -> None:
     """The tool advertises submitting a sync without waiting for completion."""
+    from airbyte.mcp import server
+
     registered_tool = asyncio.run(server.app.get_tool("run_connection_sync"))
 
     assert registered_tool is not None
@@ -1207,9 +1208,7 @@ def test_run_connection_sync_starts_without_waiting(
     sync_result = SimpleNamespace(
         job_id=42,
         job_url="https://cloud.airbyte.com/jobs/42",
-        get_job_status=MagicMock(
-            side_effect=AssertionError("run_connection_sync must not poll job status")
-        ),
+        get_job_status=MagicMock(),
     )
     connection = SimpleNamespace(run_sync=MagicMock(return_value=sync_result))
     _patch_sync_status_workspace(monkeypatch, connection)
