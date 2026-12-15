@@ -3767,11 +3767,23 @@ _MANIFEST = {"type": "DeclarativeSource"}
     ],
 )
 def test_cloud_api_wrappers_validate_resource_ids(
+    monkeypatch: pytest.MonkeyPatch,
     function: Callable[..., object],
     parameter: str,
     kwargs: dict[str, Any],
 ) -> None:
-    """Each wrapper rejects a non-UUID resource ID before any HTTP call."""
+    """Each wrapper rejects a non-UUID resource ID before client setup, lookups or HTTP."""
+    for helper in (
+        "get_airbyte_server_instance",
+        "get_workspace",
+        "get_source",
+        "get_destination",
+        "get_connection",
+        "get_custom_yaml_source_definition",
+        "list_connections",
+    ):
+        monkeypatch.setattr(api_util, helper, Mock(side_effect=AssertionError(helper)))
+
     with pytest.raises(AirbyteLibInputError, match=f"`{parameter}` must be a UUID."):
         function(
             **kwargs,
