@@ -409,7 +409,7 @@ def update_connector_builder_manifest_text(
 
     Text edits match against `draft_manifest_yaml` from `get_connector_builder_draft_manifest`.
     Returns a unified diff from the previous text to the saved text, or a message if the
-    renderings, changed-line count, comparison line count, or diff exceeds its limit.
+    renderings, changed-line count, possible line matches, or diff exceeds its limit.
     Base later edits on the saved text.
     """
     workspace: CloudWorkspace = _get_cloud_workspace(ctx, workspace_id)

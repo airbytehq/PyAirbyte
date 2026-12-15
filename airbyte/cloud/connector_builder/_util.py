@@ -22,9 +22,16 @@ from airbyte.cloud.connector_builder._models import (
 _MANIFEST_KEYS = frozenset({"streams", "definitions", "check"})
 _YAML_LINE_WIDTH = 2**31 - 1
 _MAX_INLINE_MANIFEST_BYTES = 2 * 1024 * 1024
+_MAX_INLINE_MANIFEST_LABEL = (
+    f"{_MAX_INLINE_MANIFEST_BYTES // 1024**2} MiB ({_MAX_INLINE_MANIFEST_BYTES:,} UTF-8 bytes)"
+)
 _MAX_MANIFEST_DIFF_BYTES = 64 * 1024
+_MAX_MANIFEST_DIFF_LABEL = (
+    f"{_MAX_MANIFEST_DIFF_BYTES // 1024} KiB ({_MAX_MANIFEST_DIFF_BYTES:,} UTF-8 bytes)"
+)
 _MAX_MANIFEST_DIFF_CHANGED_LINES = 512
-_MAX_MANIFEST_DIFF_COMPARISON_LINES = 4096
+_MAX_MANIFEST_DIFF_MATCH_PAIRS = 1_000_000
+_SEQUENCE_MATCHER_AUTOJUNK_MIN_LINES = 200
 _SECRETS_MASK = "**********"
 """Placeholder Cloud returns instead of a stored secret value."""
 CONNECTOR_BUILDER_TEST_DESTINATION_NAME = "Connector Builder Test (No-op)"
@@ -73,16 +80,9 @@ def build_manifest_diff(previous_text: str, saved_text: str) -> str:
         len(previous_text.encode()) > _MAX_INLINE_MANIFEST_BYTES
         or len(saved_text.encode()) > _MAX_INLINE_MANIFEST_BYTES
     ):
-        return _manifest_diff_omitted(
-            f"a draft rendering exceeds {_format_manifest_size_limit(_MAX_INLINE_MANIFEST_BYTES)}"
-        )
+        return _manifest_diff_omitted(f"a draft rendering exceeds {_MAX_INLINE_MANIFEST_LABEL}")
     previous_lines = previous_text.splitlines(keepends=True)
     saved_lines = saved_text.splitlines(keepends=True)
-    # Reordering lines can leave their counts unchanged but still cost time to compare.
-    if len(previous_lines) + len(saved_lines) > _MAX_MANIFEST_DIFF_COMPARISON_LINES:
-        return _manifest_diff_omitted(
-            f"the drafts exceed {_MAX_MANIFEST_DIFF_COMPARISON_LINES:,} total comparison lines"
-        )
     previous_counts = Counter(previous_lines)
     saved_counts = Counter(saved_lines)
     changed_lines = (previous_counts - saved_counts).total() + (
@@ -92,13 +92,25 @@ def build_manifest_diff(previous_text: str, saved_text: str) -> str:
         return _manifest_diff_omitted(
             f"more than {_MAX_MANIFEST_DIFF_CHANGED_LINES:,} lines were added or removed"
         )
+    # Match SequenceMatcher's popularity cutoff so common boilerplate doesn't consume the budget.
+    saved_line_count = len(saved_lines)
+    max_frequency = (
+        saved_line_count // 100 + 1
+        if saved_line_count >= _SEQUENCE_MATCHER_AUTOJUNK_MIN_LINES
+        else saved_line_count
+    )
+    match_pairs = sum(
+        previous_counts[line] * frequency
+        for line, frequency in saved_counts.items()
+        if frequency <= max_frequency
+    )
+    if match_pairs > _MAX_MANIFEST_DIFF_MATCH_PAIRS:
+        return _manifest_diff_omitted("the drafts have too many possible line matches to compare")
     diff = "".join(
         difflib.unified_diff(previous_lines, saved_lines, fromfile="previous", tofile="saved")
     )
     if len(diff.encode()) > _MAX_MANIFEST_DIFF_BYTES:
-        return _manifest_diff_omitted(
-            f"the diff exceeds {_format_manifest_size_limit(_MAX_MANIFEST_DIFF_BYTES)}"
-        )
+        return _manifest_diff_omitted(f"the diff exceeds {_MAX_MANIFEST_DIFF_LABEL}")
     return diff
 
 
@@ -107,14 +119,6 @@ def _manifest_diff_omitted(reason: str) -> str:
         f"Diff omitted because {reason}. "
         "Use `get_connector_builder_draft_manifest` to read the saved draft."
     )
-
-
-def _format_manifest_size_limit(limit: int) -> str:
-    byte_limit = f"{limit:,} UTF-8 bytes"
-    for unit, byte_count in (("MiB", 1024 * 1024), ("KiB", 1024)):
-        if limit >= byte_count and limit % byte_count == 0:
-            return f"{limit // byte_count:,} {unit} ({byte_limit})"
-    return byte_limit
 
 
 def apply_manifest_text_edit(
@@ -179,10 +183,7 @@ def parse_manifest_yaml(manifest_yaml: dict[str, Any] | Path | str) -> dict[str,
     elif isinstance(manifest_yaml, str):
         if len(manifest_yaml.encode()) > _MAX_INLINE_MANIFEST_BYTES:
             raise exc.AirbyteLibInputError(
-                message=(
-                    "Inline connector manifests cannot exceed "
-                    f"{_format_manifest_size_limit(_MAX_INLINE_MANIFEST_BYTES)}."
-                ),
+                message=f"Inline connector manifests cannot exceed {_MAX_INLINE_MANIFEST_LABEL}.",
                 guidance="Reduce the size of the manifest and retry.",
             )
         loader = _InlineManifestLoader(manifest_yaml)
