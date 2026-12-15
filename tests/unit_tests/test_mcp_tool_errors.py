@@ -482,6 +482,70 @@ def test_redact_agent_text_keeps_connection_error_id_and_url() -> None:
 
 
 @pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (
+            "(aUtHoRiZaTiOn:\tbAsIc YTpiYw==), request denied",
+            "(aUtHoRiZaTiOn:\tbAsIc <redacted>), request denied",
+        ),
+        ("[cLiEnT-sEcReT: fake-secret]", "[cLiEnT-sEcReT: <redacted>]"),
+        ("{X-API-KEY:\tfake-key}", "{X-API-KEY:\t<redacted>}"),
+        (
+            'Error: {"password" : "fake password", "user": "alice"}',
+            'Error: {"password" : "<redacted>", "user": "alice"}',
+        ),
+        (
+            r'Error: {"password":"fake\"quote\\slash", "retry": false}',
+            'Error: {"password":"<redacted>", "retry": false}',
+        ),
+        (
+            "Authorization: Basic YTpiYw==, Client-Secret: fake-secret, X-Api-Key: fake-key"
+            '\nBody: {"password": "fake password"}',
+            "Authorization: Basic <redacted>, Client-Secret: <redacted>, X-Api-Key: <redacted>"
+            '\nBody: {"password": "<redacted>"}',
+        ),
+    ],
+)
+def test_redact_agent_text_masks_additional_credentials(
+    text: str, expected: str
+) -> None:
+    assert redact_agent_text(text) == expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Basic authentication is required",
+        "Client-Id: demo-client",
+        "Custom-Authorization: Basic demo-value",
+        "Custom-X-Api-Key: not-a-target",
+        "X-Api-Key:\t\nRetry the request",
+        'Body: {"password_hint": "hint", "password": null}',
+    ],
+)
+def test_redact_agent_text_keeps_nontarget_text(text: str) -> None:
+    assert redact_agent_text(text) == text
+
+
+def test_real_middleware_redacts_credentials_in_tool_error() -> None:
+    server = _server_with_agent_error_text()
+
+    @server.tool
+    def broken() -> str:
+        raise AirbyteLibInputError(
+            message="Request denied (Authorization: Basic YTpiYw==); "
+            "Client-Secret: fake-secret, X-Api-Key: fake-key, "
+            'body: {"password": "fake password", "user": "alice"}'
+        )
+
+    assert _call_error(server, "broken") == (
+        "Request denied (Authorization: Basic <redacted>); "
+        "Client-Secret: <redacted>, X-Api-Key: <redacted>, "
+        'body: {"password": "<redacted>", "user": "alice"}'
+    )
+
+
+@pytest.mark.parametrize(
     ("status", "payload", "message", "guidance"),
     [
         (422, {"detail": "  Cursor é\nmissing.  "}, "  Cursor é\nmissing.  ", None),
