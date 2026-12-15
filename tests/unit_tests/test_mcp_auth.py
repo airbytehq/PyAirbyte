@@ -722,15 +722,28 @@ def test_create_auth_requires_rsa_private_key(
         server._create_auth()
 
 
-@pytest.mark.parametrize("http", [False, True], ids=["stdio", "http"])
+@pytest.mark.parametrize(
+    ("entrypoint", "http"),
+    [
+        pytest.param("from airbyte.mcp.server import main; main()", False, id="stdio"),
+        pytest.param("from airbyte.mcp.http_main import main; main()", True, id="http"),
+        pytest.param(
+            "from airbyte.mcp.server import app; app.http_app()", True, id="direct-http"
+        ),
+        pytest.param(
+            "from airbyte.mcp.server import app; app.http_app(transport='sse')",
+            True,
+            id="direct-sse",
+        ),
+    ],
+)
 def test_entrypoint_with_oidc_and_no_signing_keys(
-    monkeypatch: MonkeyPatch, http: bool
+    monkeypatch: MonkeyPatch, entrypoint: str, http: bool
 ) -> None:
     _clear_all_auth_env(monkeypatch)
     _set_interactive_oidc_env(monkeypatch, with_signing=False)
-    module = "airbyte.mcp.http_main" if http else "airbyte.mcp.server"
     result = subprocess.run(
-        [sys.executable, "-c", f"from {module} import main; main()"],
+        [sys.executable, "-c", entrypoint],
         input=b"",
         capture_output=True,
         check=False,
