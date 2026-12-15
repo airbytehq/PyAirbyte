@@ -255,8 +255,6 @@ DEFAULT_ALLOWED_CLIENT_REDIRECT_URIS = [
     "https://antigravity.google/oauth-callback",
     "https://antigravity.google.com/oauth/callback",
     "https://vertexaisearch.cloud.google.com/oauth-redirect",
-    "https://oauth-redirect.googleusercontent.com/r/*",
-    "https://oauth-redirect.googleusercontent.com/a/*",
     "http://localhost",
     "http://127.0.0.1",
     "http://[::1]",
