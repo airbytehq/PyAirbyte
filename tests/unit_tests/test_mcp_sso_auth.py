@@ -1566,7 +1566,15 @@ def test_rs256_browser_token_and_refresh(
         assert verified is not None and verified.token == fake.access_token
         assert claims["user_id_hash"] == hash_user_id(verified, key=_HASH_KEY)
 
+        original_access = fake.access_token
         fake.access_token = _signed_idp_token(idp_key, issuer, subject="refreshed-user")
+        rejected = _redeem_refresh(client, tokens["refresh_token"])
+        assert rejected.status_code == 401, rejected.text
+        assert rejected.json() == _OAUTH_IDENTITY_ERROR
+        verified = client.portal.call(proxy.load_access_token, tokens["access_token"])
+        assert verified is not None and verified.token == original_access
+
+        fake.access_token = _signed_idp_token(idp_key, issuer, expires_in=600)
         refreshed = _redeem_refresh(client, tokens["refresh_token"])
         assert refreshed.status_code == 200, refreshed.text
         rotated = refreshed.json()
@@ -1576,10 +1584,7 @@ def test_rs256_browser_token_and_refresh(
         verified = client.portal.call(proxy.load_access_token, rotated["access_token"])
         assert verified is not None and verified.token == fake.access_token
         assert rotated_claims["user_id_hash"] == hash_user_id(verified, key=_HASH_KEY)
-        assert rotated_claims["user_id_hash"] != claims["user_id_hash"]
-        assert (
-            client.portal.call(proxy.load_access_token, tokens["access_token"]) is None
-        )
+        assert rotated_claims["user_id_hash"] == claims["user_id_hash"]
         refresh_claims = proxy.jwt_issuer.verify_token(
             rotated["refresh_token"], expected_token_use="refresh"
         )
@@ -1611,7 +1616,9 @@ def test_rs256_browser_token_and_refresh(
         assert posts == [f"{issuer}/protocol/openid-connect/revoke"] * 2
 
 
-@pytest.mark.parametrize("failure", ["bad_signature", "missing_principal"])
+@pytest.mark.parametrize(
+    "failure", ["bad_signature", "missing_principal", "different_principal"]
+)
 def test_sso_rs256_rejected_refresh_preserves_previous_token_and_realm(
     monkeypatch: MonkeyPatch,
     signing_config: OidcAccessTokenSigningConfig,
@@ -1641,11 +1648,13 @@ def test_sso_rs256_rejected_refresh_preserves_previous_token_and_realm(
             return state
 
         previous = client.portal.call(stored).model_dump()
-        fake.access_token = (
-            _signed_idp_token(signing_config.signing_key, DEFAULT_ISSUER)
-            if failure == "bad_signature"
-            else _signed_idp_token(idp_key, issuer, subject=None)
-        )
+        if failure == "bad_signature":
+            fake.access_token = _signed_idp_token(
+                signing_config.signing_key, DEFAULT_ISSUER
+            )
+        else:
+            subject = None if failure == "missing_principal" else "different-user"
+            fake.access_token = _signed_idp_token(idp_key, issuer, subject=subject)
         attempted_refresh = fake.refresh_token
 
         async def rejected_refresh(**kwargs: Any) -> dict[str, Any]:

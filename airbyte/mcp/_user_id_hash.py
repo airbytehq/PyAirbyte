@@ -7,7 +7,7 @@ import base64
 import hmac
 import json
 import re
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 
 if TYPE_CHECKING:
@@ -34,21 +34,26 @@ def decode_user_id_hash_key(encoded: str) -> bytes:
     return key
 
 
-def _claim(token: AccessToken, name: str) -> str | None:
-    value = (token.claims or {}).get(name)
+def _claim(claims: dict[str, Any], name: str) -> str | None:
+    value = claims.get(name)
     return value if isinstance(value, str) and value.strip() else None
 
 
 def hash_user_id(token: AccessToken | None, *, key: bytes) -> str | None:
     """Hash the issuer-scoped principal of an already verified token."""
+    return hash_verified_user_claims((token.claims or {}) if token else {}, key=key)
+
+
+def hash_verified_user_claims(claims: dict[str, Any], *, key: bytes) -> str | None:
+    """Hash the principal from trusted claims."""
     if len(key) != _KEY_LENGTH:
         msg = "The decoded user hash key must be 32 bytes."
         raise ValueError(msg)
-    if token is None or (issuer := _claim(token, "iss")) is None:
+    if (issuer := _claim(claims, "iss")) is None:
         return None
-    subject = _claim(token, "sub")
+    subject = _claim(claims, "sub")
     if issuer.rstrip("/").endswith(_APPLICATION_REALM_SUFFIX):
-        owner = _claim(token, "user_id")
+        owner = _claim(claims, "user_id")
         kind, principal_id = ("user", owner) if owner is not None else ("application", subject)
     else:
         kind, principal_id = "user", subject

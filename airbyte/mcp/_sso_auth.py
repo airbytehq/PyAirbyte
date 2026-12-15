@@ -43,11 +43,8 @@ same client id, secret, and callback URL, in every SSO realm.
 from __future__ import annotations
 
 import asyncio
-import base64
-import binascii
 import functools
 import inspect
-import json
 import logging
 import os
 import re
@@ -90,6 +87,7 @@ from airbyte.mcp._oidc_token_signing import (
     SIGNING_FASTMCP_METHODS,
     SignedOidcProxy,
     missing_fastmcp_methods,
+    peek_jwt_claims,
 )
 from airbyte.mcp._sso_login_page import CHOICE_DEFAULT, CHOICE_SSO, render_login_page
 from airbyte.secrets.base import SecretString
@@ -147,7 +145,6 @@ SSO_CHOICE_COLLECTION = "airbyte-mcp-sso-realm-choices"
 LOGIN_TTL_SECONDS = 15 * 60
 LAST_REALM_COOKIE_MAX_AGE_SECONDS = 365 * 24 * 3600
 _EMPTY_LIST_COOKIE_MAX_AGE_SECONDS = 60
-_JWT_SEGMENT_COUNT = 3
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 LINKED_USER_CHECK_TIMEOUT_SECONDS = 10.0
 """Timeout for each side of the linked-user API request."""
@@ -341,22 +338,6 @@ def validate_realm_identifier(raw: str, *, config: SsoRealmConfig, default_issue
     if config.is_reserved(realm) or _same_issuer(config.issuer_for(realm), default_issuer):
         raise InvalidRealmIdentifierError("That identifier is not an SSO company identifier.")
     return realm
-
-
-def peek_jwt_claims(token: str) -> dict[str, Any] | None:
-    """Decode a JWT payload without verifying it.
-
-    For routing only (which realm's keys to verify against); never trust the result.
-    """
-    parts = token.split(".")
-    if len(parts) != _JWT_SEGMENT_COUNT:
-        return None
-    payload = parts[1] + "=" * (-len(parts[1]) % 4)
-    try:
-        decoded = json.loads(base64.urlsafe_b64decode(payload))
-    except (ValueError, binascii.Error):
-        return None
-    return decoded if isinstance(decoded, dict) else None
 
 
 def _peek_issuer(token: str) -> str | None:
