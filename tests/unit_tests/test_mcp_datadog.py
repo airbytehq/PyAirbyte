@@ -33,23 +33,18 @@ from airbyte.exceptions import (
     AirbyteMissingWorkspaceContextError,
 )
 from airbyte.mcp import _datadog, _error_handling, _otel, _telemetry
-from airbyte.mcp._oidc_token_signing import OidcAccessTokenSigningConfig
 from airbyte.mcp._tool_utils import WORKSPACE_ID_CONFIG_ARG
-from airbyte.mcp._user_id_hash import USER_ID_HASH_KEY_ENV
+from airbyte.mcp._user_id_hash import USER_ID_HASH_KEY_ENV, hash_user_id
 from airbyte.version import get_version
 from airbyte_api.errors import SDKError
-from cryptography.hazmat.primitives.asymmetric import rsa
-from cryptography.hazmat.primitives.serialization import (
-    Encoding,
-    NoEncryption,
-    PrivateFormat,
-)
+from fastmcp import FastMCP
 from fastmcp.exceptions import DisabledError, NotFoundError, ToolError, ValidationError
+from fastmcp.server.auth import MultiAuth
+from fastmcp.server.auth.providers.jwt import JWTVerifier
 from fastmcp_extensions import mcp_server
 from fastmcp_extensions.tool_filters import ToolUnavailableError
-from joserfc.jwk import RSAKey
 from starlette.testclient import TestClient
-from tests.unit_tests import test_mcp_sso_auth as sso_contract
+from tests.unit_tests import _mcp_oauth_helpers as oauth
 
 
 @pytest.mark.parametrize(
@@ -115,6 +110,7 @@ def test_datadog_initialize_tags_use_client_info(
                 },
             ),
         ),
+        app=FastMCP("datadog-test"),
     )
 
     tags = annotations[0]["tags"]
@@ -798,7 +794,7 @@ def test_non_tool_requests_create_apm_spans_without_llmobs(
         return result
 
     returned = asyncio.run(
-        _datadog._DatadogRequestMiddleware()(
+        _datadog._DatadogRequestMiddleware(app=FastMCP("datadog-test"))(
             SimpleNamespace(method=method, params=params), call_next
         )
     )
@@ -844,7 +840,6 @@ def test_tool_error_message_uses_classification_tags(
 @pytest.mark.parametrize("conflict", ["otel_requests", "native_mcp"])
 def test_native_startup_rejects_duplicate_instrumentation(monkeypatch, conflict):
     import mcp
-    from fastmcp import FastMCP
 
     monkeypatch.setattr(
         _datadog,
@@ -930,7 +925,7 @@ async def _native_distributed_context_contract(app):
                 failing_method,
                 side_effect=RuntimeError("provider failure"),
             ):
-                result = await _datadog._DatadogRequestMiddleware()(
+                result = await _datadog._DatadogRequestMiddleware(app=app)(
                     SimpleNamespace(
                         method="tools/call",
                         params={
@@ -980,7 +975,9 @@ async def _native_distributed_context_contract(app):
                             "_meta": incoming,
                         },
                     )
-                    middleware = _datadog._DatadogRequestMiddleware(environ=environ)
+                    middleware = _datadog._DatadogRequestMiddleware(
+                        app=app, environ=environ
+                    )
                     if outcome == "success":
                         assert await middleware(ctx, call_next) == {
                             "content": [],
@@ -1043,7 +1040,7 @@ async def _native_distributed_context_contract(app):
                         "_meta": {"_dd_trace_context": carrier},
                     },
                 )
-                middleware = _datadog._DatadogRequestMiddleware()
+                middleware = _datadog._DatadogRequestMiddleware(app=app)
                 if outcome == "success":
                     assert await middleware(ctx, same_trace_call) == {"content": []}
                 else:
@@ -1108,23 +1105,16 @@ def test_hosted_request_without_verified_token_ignores_authorization_header(
     key = base64.urlsafe_b64encode(bytes(range(32))).decode().rstrip("=")
     monkeypatch.setenv(USER_ID_HASH_KEY_ENV, key)
 
-    assert _datadog._hosted_request_attributes("tools/call", None) == {}
+    assert (
+        _datadog._hosted_request_attributes("tools/call", FastMCP("datadog-test")) == {}
+    )
 
 
 def _native_user_hash_contract(spans: list[Any]) -> None:
-    key = bytes(range(32))
+    key = oauth.HASH_KEY
     encoded_key = base64.urlsafe_b64encode(key).decode().rstrip("=")
-    rsa_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    pem = rsa_key.private_bytes(
-        Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()
-    ).decode()
-    signing = OidcAccessTokenSigningConfig.from_pem(
-        pem, user_hash_key=key, env_name="AIRBYTE_MCP_OIDC_RSA_PRIVATE_KEY"
-    )
-    issuer = sso_contract.DEFAULT_ISSUER
-    idp_key = RSAKey.generate_key(
-        2048, private=True, parameters={"kid": "synthetic-idp"}
-    )
+    issuer = oauth.DEFAULT_ISSUER
+    idp_key = oauth.make_idp_key()
     hash_tag = "airbyte.mcp.user_id_hash"
     workspace_tag = "airbyte.mcp.workspace_id"
     session_tag = "airbyte.mcp.session_id"
@@ -1134,11 +1124,16 @@ def _native_user_hash_contract(spans: list[Any]) -> None:
     with pytest.MonkeyPatch.context() as mp:
         mp.setenv(USER_ID_HASH_KEY_ENV, encoded_key)
         mp.delenv(CLOUD_WORKSPACE_ID_ENV_VAR, raising=False)
-        fake = sso_contract._stub_signed_idp(mp, idp_key, issuer)
-        proxy = sso_contract._make_proxy(mp, signing_config=signing)
+        fake = oauth.stub_signed_idp(mp, idp_key, issuer)
+        proxy = oauth.make_proxy(mp)
+        application_issuer = f"{oauth.KEYCLOAK}/_airbyte-application-clients"
+        headless_verifier = JWTVerifier(
+            issuer=application_issuer,
+            jwks_uri=f"{application_issuer}/protocol/openid-connect/certs",
+        )
         app = mcp_server(
             "native-user-hash",
-            auth=proxy,
+            auth=MultiAuth(server=proxy, verifiers=[headless_verifier]),
             telemetry=False,
             server_config_args=[WORKSPACE_ID_CONFIG_ARG],
         )
@@ -1151,15 +1146,15 @@ def _native_user_hash_contract(spans: list[Any]) -> None:
         _datadog.install(app)
         raw = app.http_app(path="/mcp", stateless_http=True, json_response=True)
         with TestClient(
-            _otel.SessionIdHeaderDigest(raw), base_url=sso_contract.BASE_URL
+            _otel.SessionIdHeaderDigest(raw), base_url=oauth.BASE_URL
         ) as client:
             assert client.portal is not None
 
             def issue() -> tuple[str, str]:
-                code = sso_contract._browser_code(
+                code = oauth.browser_code(
                     client, client.portal, proxy, sso_choice="default"
                 )
-                response = sso_contract._redeem_code(client, code)
+                response = oauth.redeem_code(client, code)
                 assert response.status_code == 200, response.text
                 token = response.json()["access_token"]
                 return token, proxy.jwt_issuer.verify_token(token)["user_id_hash"]
@@ -1247,13 +1242,25 @@ def _native_user_hash_contract(spans: list[Any]) -> None:
             mp.setenv(CLOUD_WORKSPACE_ID_ENV_VAR, workspace)
             assert request("tools/list", {}, token).get_tag(workspace_tag) == workspace
 
-            fake.access_token = sso_contract._signed_idp_token(
+            fake.access_token = oauth.signed_idp_token(
                 idp_key, issuer, subject="other-user"
             )
             other_token, other_claim = issue()
             assert other_claim != claim
             assert (
                 request("tools/list", {}, other_token).get_tag(hash_tag) == other_claim
+            )
+            headless_token = oauth.signed_idp_token(
+                idp_key, application_issuer, subject="service-account"
+            )
+            verified = client.portal.call(
+                headless_verifier.verify_token, headless_token
+            )
+            assert verified is not None
+            headless_digest = hash_user_id(verified, key=key)
+            assert headless_digest is not None
+            assert request("tools/list", {}, headless_token).get_tag(hash_tag) == (
+                headless_digest
             )
             start = len(spans)
             rejected = client.post(
@@ -1298,7 +1305,6 @@ def _native_http_contract():
     from ddtrace.llmobs import LLMObs
     import httpx
     import requests
-    from fastmcp import FastMCP
     from fastmcp.tools import ToolResult
     from opentelemetry import trace
     from opentelemetry.sdk.trace import TracerProvider
@@ -1832,7 +1838,7 @@ def _native_http_contract():
             raise ValueError(private_payload)
 
         with pytest.raises(ValueError, match="private-name-canary"):
-            await _datadog._DatadogRequestMiddleware()(
+            await _datadog._DatadogRequestMiddleware(app=app)(
                 SimpleNamespace(
                     method="tools/call",
                     params={
@@ -1876,7 +1882,7 @@ def _native_http_contract():
             raise ToolUnavailableError()
 
         with pytest.raises(ToolUnavailableError):
-            await _datadog._DatadogRequestMiddleware()(
+            await _datadog._DatadogRequestMiddleware(app=app)(
                 SimpleNamespace(
                     method="tools/call",
                     params={"name": "blocked_tool", "arguments": {}},
@@ -1893,7 +1899,7 @@ def _native_http_contract():
                 raise error
 
             with pytest.raises(type(error)):
-                await _datadog._DatadogRequestMiddleware()(
+                await _datadog._DatadogRequestMiddleware(app=app)(
                     SimpleNamespace(
                         method="tools/call",
                         params={"name": "failed_cloud_tool", "arguments": {}},
@@ -1993,7 +1999,7 @@ def _native_http_contract():
             raise RuntimeError("private request failure")
 
         with pytest.raises(RuntimeError, match="private request failure"):
-            await _datadog._DatadogRequestMiddleware()(
+            await _datadog._DatadogRequestMiddleware(app=app)(
                 SimpleNamespace(method="tools/list", params={}),
                 fail_request,
             )
@@ -2013,7 +2019,7 @@ def _native_http_contract():
                 raise asyncio.CancelledError()
 
             with pytest.raises(asyncio.CancelledError):
-                await _datadog._DatadogRequestMiddleware()(
+                await _datadog._DatadogRequestMiddleware(app=app)(
                     SimpleNamespace(
                         method="tools/call", params={"name": "cancel", "arguments": {}}
                     ),
@@ -2055,7 +2061,7 @@ def _native_http_contract():
 
             with patch.object(_scope, "enrich_call_scope", enrich):
                 task = asyncio.create_task(
-                    _datadog._DatadogRequestMiddleware()(
+                    _datadog._DatadogRequestMiddleware(app=app)(
                         SimpleNamespace(
                             method="tools/call", params={"name": "enrich_cancel"}
                         ),

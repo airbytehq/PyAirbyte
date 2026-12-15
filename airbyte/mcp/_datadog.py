@@ -588,7 +588,7 @@ def _annotate_attributes(
         LLMObs.annotate(span, metadata=metadata)
 
 
-def _hosted_request_attributes(method: str, app: FastMCP | None) -> dict[str, str]:
+def _hosted_request_attributes(method: str, app: FastMCP) -> dict[str, str]:
     if not is_hosted_mcp_mode():
         return {}
     try:
@@ -601,7 +601,7 @@ def _hosted_request_attributes(method: str, app: FastMCP | None) -> dict[str, st
         with suppress(TypeError):
             if digest := hash_user_id(get_access_token(), key=key):
                 attrs["airbyte.mcp.user_id_hash"] = digest
-    if method == "tools/list" and app is not None:
+    if method == "tools/list":
         with suppress(AttributeError, KeyError, RuntimeError, ValueError):
             if workspace := _as_uuid(get_mcp_config(app, MCP_CONFIG_WORKSPACE_ID)):
                 attrs["airbyte.mcp.workspace_id"] = workspace
@@ -612,8 +612,8 @@ def _annotate_request(
     span: Span,
     ctx: ServerRequestContext[Any],
     *,
+    app: FastMCP,
     llmobs: bool = True,
-    app: FastMCP | None = None,
 ) -> None:
     """Annotate protocol identity without copying tool arguments into the SDK."""
     request_types = {
@@ -690,9 +690,7 @@ def _annotate_request(
 
 
 class _DatadogRequestMiddleware:
-    def __init__(
-        self, *, app: FastMCP | None = None, environ: Mapping[str, str] | None = None
-    ) -> None:
+    def __init__(self, *, app: FastMCP, environ: Mapping[str, str] | None = None) -> None:
         self.app = app
         self.distributed_tracing = _env(environ).get(
             "DD_MCP_DISTRIBUTED_TRACING", "true"
