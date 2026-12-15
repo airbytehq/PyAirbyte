@@ -21,7 +21,6 @@ If lookup fails, the organization remains absent; unrelated defaults are never u
 from __future__ import annotations
 
 import logging
-import re
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
@@ -29,6 +28,7 @@ from typing import TYPE_CHECKING, Literal
 from fastmcp.server.middleware import Middleware
 from fastmcp_extensions import get_mcp_config
 
+from airbyte._util.resource_ids import is_uuid_string
 from airbyte.constants import MCP_CONFIG_ORGANIZATION_ID, MCP_CONFIG_WORKSPACE_ID
 from airbyte.mcp._user_identity import (
     resolve_call_workspace_organization_id,
@@ -49,10 +49,6 @@ ScopeSource = Literal["arg", "header", "default", "resource", "user_default", "r
 
 _NAME_SELECTOR_ARGS = ("workspace_name", "organization_name")
 """Tool arguments that select a workspace or organization by name rather than ID."""
-
-_UUID_RE = re.compile(
-    r"\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z", re.IGNORECASE
-)
 
 
 @dataclass
@@ -92,7 +88,7 @@ _CALL_SCOPE: ContextVar[CallScope | None] = ContextVar("airbyte_mcp_call_scope",
 
 
 def _as_uuid(value: object) -> str | None:
-    return value.lower() if isinstance(value, str) and _UUID_RE.fullmatch(value) else None
+    return value.lower() if is_uuid_string(value) else None
 
 
 def _resolve(

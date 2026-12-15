@@ -46,9 +46,11 @@ from airbyte.constants import (
     MCP_ALLOW_PIPELINE_CHANGES_ENV_VAR,
     MCP_DISABLE_DELETE_GUARD_ENV_VAR,
     MCP_INSIDERS_ENV_VAR,
+    MCP_LOCAL_DEMO_MODE_ENV_VAR,
     MCP_READONLY_MODE_ENV_VAR,
 )
 from airbyte.cloud.connector_builder import _models as _builder_models
+from airbyte.mcp import _tool_utils
 from airbyte.mcp import cloud as cloud_mcp
 from airbyte.mcp import connector_builder as connector_builder_mcp
 from airbyte.mcp import guidance as guidance_mcp
@@ -65,12 +67,13 @@ from airbyte.exceptions import (
     AirbyteCloudError,
     AirbyteConnectorInUseError,
     AirbyteConnectorNotRegisteredError,
-    AirbyteDestructiveToolsDisabledError,
     AirbyteExternalAccessNotEnabledError,
     AirbyteLibInputError,
+    AirbyteLocalDemoModeError,
     AirbyteMissingResourceError,
 )
-from fastmcp import Context, FastMCP
+from fastmcp import Client, Context, FastMCP
+from fastmcp.exceptions import ToolError
 from fastmcp_extensions.decorators import _REGISTERED_TOOLS  # noqa: PLC2701
 
 
@@ -984,6 +987,112 @@ def test_permanently_delete_cloud_tools_pass_workspace_id(
 
     assert seen_workspace_ids == ["explicit-workspace-id"]
     assert "resource-id" in result
+
+
+@pytest.fixture
+def local_demo_server(monkeypatch: pytest.MonkeyPatch) -> FastMCP:
+    monkeypatch.setenv(MCP_LOCAL_DEMO_MODE_ENV_VAR, "1")
+    monkeypatch.setattr(_tool_utils, "is_hosted_mcp_mode", lambda: False)
+    monkeypatch.setattr(_tool_utils, "_GUIDS_CREATED_IN_SESSION", set())
+    server = FastMCP("local-demo-tests")
+    cloud_mcp.register_cloud_tools(server)
+    return server
+
+
+async def _call_cloud_tool(
+    server: FastMCP,
+    tool_name: str,
+    arguments: dict[str, Any],
+) -> None:
+    async with Client(server) as client:
+        await client.call_tool(tool_name, arguments)
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "arguments"),
+    [
+        ("rename_connector", {"connector_id": "connector-id", "name": "new name"}),
+        ("rename_connection", {"connection_id": "connection-id", "name": "new name"}),
+        ("run_connection_sync", {"connection_id": "connection-id"}),
+        ("request_search_index_backfill", {"connection_id": "connection-id"}),
+    ],
+)
+def test_mutating_cloud_tool_blocks_unregistered_guid_in_local_demo_mode(
+    local_demo_server: FastMCP,
+    monkeypatch: pytest.MonkeyPatch,
+    tool_name: str,
+    arguments: dict[str, Any],
+) -> None:
+    lookup = MagicMock(side_effect=AssertionError("Unexpected resource lookup"))
+    monkeypatch.setattr(cloud_mcp, "_get_cloud_workspace_for_resource", lookup)
+
+    with pytest.raises(ToolError, match="local demo mode only allows changes"):
+        asyncio.run(_call_cloud_tool(local_demo_server, tool_name, arguments))
+
+    lookup.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("unregistered_id", "cascade_flags", "should_delete"),
+    [
+        pytest.param("source-id", (True, True), False, id="unregistered-source"),
+        pytest.param(
+            "destination-id", (True, True), False, id="unregistered-destination"
+        ),
+        pytest.param(None, (True, True), True, id="all-registered"),
+        pytest.param("source-id", (False, True), True, id="skip-unregistered-source"),
+        pytest.param(
+            "destination-id", (True, False), True, id="skip-unregistered-destination"
+        ),
+    ],
+)
+def test_cloud_cascade_delete_checks_requested_connectors_in_local_demo_mode(
+    local_demo_server: FastMCP,
+    monkeypatch: pytest.MonkeyPatch,
+    unregistered_id: str | None,
+    cascade_flags: tuple[bool, bool],
+    should_delete: bool,
+) -> None:
+    connection = SimpleNamespace(
+        name="delete-me-connection",
+        source_id="source-id",
+        destination_id="destination-id",
+    )
+    workspace = MagicMock()
+    workspace.get_connection.return_value = connection
+    monkeypatch.setattr(
+        cloud_mcp,
+        "_get_cloud_workspace_for_resource",
+        MagicMock(return_value=workspace),
+    )
+    monkeypatch.delenv(MCP_DISABLE_DELETE_GUARD_ENV_VAR, raising=False)
+    for guid in ("connection-id", connection.source_id, connection.destination_id):
+        if guid != unregistered_id:
+            _tool_utils.register_guid_created_in_session(guid)
+
+    cascade_delete_source, cascade_delete_destination = cascade_flags
+    call = _call_cloud_tool(
+        local_demo_server,
+        "permanently_delete_connection",
+        {
+            "connection_id": "connection-id",
+            "name": connection.name,
+            "cascade_delete_source": cascade_delete_source,
+            "cascade_delete_destination": cascade_delete_destination,
+        },
+    )
+    if not should_delete:
+        with pytest.raises(ToolError, match="local demo mode only allows changes"):
+            asyncio.run(call)
+        workspace.permanently_delete_connection.assert_not_called()
+    else:
+        asyncio.run(call)
+        workspace.permanently_delete_connection.assert_called_once_with(
+            connection="connection-id",
+            cascade_delete_source=cascade_delete_source,
+            cascade_delete_destination=cascade_delete_destination,
+            delete_guard=True,
+        )
 
 
 @pytest.mark.parametrize(
@@ -4111,74 +4220,64 @@ def test_create_connector_builder_project_returns_credential_next_steps(
 
 
 @pytest.mark.parametrize(
-    ("server_policy", "request_policy", "run_full_sync", "denied"),
+    ("builder_project_id", "definition_id", "test_source_id", "demo_mode"),
     [
-        ("0", "1", True, True),
-        ("1", "0", True, True),
-        ("0", "1", False, False),
-        ("1", "1", True, False),
+        pytest.param("bp", None, None, "0", id="project-id"),
+        pytest.param(None, "definition", "src", "0", id="definition-id"),
+        pytest.param("bp", None, None, "1", id="local-demo-denied"),
     ],
 )
-def test_builder_readiness_enforces_destructive_policy_only_for_full_sync(
+def test_builder_full_sync(
     monkeypatch: pytest.MonkeyPatch,
-    server_policy: str,
-    request_policy: str,
-    run_full_sync: bool,
-    denied: bool,
+    builder_project_id: str | None,
+    definition_id: str | None,
+    test_source_id: str | None,
+    demo_mode: str,
 ) -> None:
-    monkeypatch.setenv(MCP_ALLOW_DESTRUCTIVE_TOOLS_ENV_VAR, server_policy)
-    ctx = cast(
-        Context,
-        SimpleNamespace(
-            x_mcp_server_config=SimpleNamespace(get_config=lambda _: request_policy)
-        ),
+    monkeypatch.setenv(MCP_LOCAL_DEMO_MODE_ENV_VAR, demo_mode)
+    sync_result = _builder_models.ConnectorBuilderFullSync(
+        source_id="src",
+        destination_id="dest",
+        destination_created=True,
+        connection_id="conn",
+        connection_created=False,
+        job_id=1,
+        job_url="https://example.com/job",
     )
-    readiness = MagicMock(
-        return_value=_builder_models.ConnectorBuilderReadinessReport(
-            checks=[], next_steps=[], streams=[]
-        )
-    )
+    full_sync = MagicMock(return_value=sync_result)
     project = SimpleNamespace(
-        builder_project_id="bp",
-        connector_builder_project_url="https://example.com/bp",
-        _run_readiness_checks=readiness,
+        builder_project_id="not-created-in-session",
+        source_definition_id=None,
+        _run_full_sync=full_sync,
     )
     workspace = SimpleNamespace(
         get_connector_builder_project=MagicMock(return_value=project)
     )
     get_workspace = MagicMock(return_value=workspace)
-    check_created = MagicMock()
     monkeypatch.setattr(connector_builder_mcp, "_get_cloud_workspace", get_workspace)
-    monkeypatch.setattr(
-        connector_builder_mcp,
-        "_check_builder_project_created_in_session",
-        check_created,
-    )
-    if denied:
-        with pytest.raises(
-            AirbyteDestructiveToolsDisabledError, match="Destructive tools are disabled"
-        ):
-            connector_builder_mcp.run_connector_builder_readiness_checks(
-                ctx,
-                ["users"],
-                builder_project_id="bp",
-                workspace_id="ws",
-                run_full_sync=run_full_sync,
-            )
-        get_workspace.assert_not_called()
-        readiness.assert_not_called()
-        return
 
-    result = connector_builder_mcp.run_connector_builder_readiness_checks(
-        ctx,
-        ["users"],
-        builder_project_id="bp",
-        workspace_id="ws",
-        run_full_sync=run_full_sync,
+    def run() -> _builder_models.ConnectorBuilderFullSync:
+        return connector_builder_mcp.run_connector_builder_full_sync(
+            cast(Context, object()),
+            builder_project_id=builder_project_id,
+            definition_id=definition_id,
+            test_source_id=test_source_id,
+            workspace_id="ws",
+        )
+
+    if demo_mode == "1":
+        with pytest.raises(AirbyteLocalDemoModeError, match="created in this session"):
+            run()
+        full_sync.assert_not_called()
+    else:
+        assert run() == sync_result
+        full_sync.assert_called_once_with(
+            test_source_id=test_source_id,
+            on_resource_created=connector_builder_mcp.register_guid_created_in_session,
+        )
+    workspace.get_connector_builder_project.assert_called_once_with(
+        builder_project_id, definition_id=definition_id
     )
-    assert result.builder_project_id == "bp"
-    assert readiness.call_args.kwargs["run_full_sync"] is run_full_sync
-    assert check_created.called is run_full_sync
 
 
 def test_connector_builder_tools_return_read_warnings(

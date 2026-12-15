@@ -1218,6 +1218,7 @@ def run_connection_sync(
     error includes its job ID: monitor it with `get_connection_sync_status` instead of
     retrying, or call `cancel_connection_sync` first if a restart is really wanted.
     """
+    check_guid_created_in_session(connection_id)
     workspace: CloudWorkspace = _get_cloud_workspace_for_resource(
         ctx, workspace_id, connection_id=connection_id
     )
@@ -2624,6 +2625,7 @@ def request_search_index_backfill(
     but is empty completes with 0 records. A run fails when, for example, the destination
     is unsupported, its table does not exist, or its credentials cannot read it.
     """
+    check_guid_created_in_session(connection_id)
     try:
         start_time = (
             None if backfill_start_time is None else datetime.fromisoformat(backfill_start_time)
@@ -4196,6 +4198,11 @@ def permanently_delete_connection(
             },
         )
 
+    if cascade_delete_source:
+        check_guid_created_in_session(connection.source_id)
+    if cascade_delete_destination:
+        check_guid_created_in_session(connection.destination_id)
+
     # Delete guard is on unless the opt-in AIRBYTE_CLOUD_MCP_DISABLE_DELETE_GUARD setting
     # disables it.
     workspace.permanently_delete_connection(
@@ -4240,6 +4247,7 @@ def rename_connector(
     ],
 ) -> str:
     """Rename a deployed source or destination connector on Airbyte Cloud."""
+    check_guid_created_in_session(connector_id)
     workspace: CloudWorkspace = _get_cloud_workspace_for_resource(
         ctx, workspace_id, connector_id=connector_id, connector_type=connector_type
     )
@@ -4342,6 +4350,7 @@ def rename_connection(
     ],
 ) -> str:
     """Rename a connection on Airbyte Cloud."""
+    check_guid_created_in_session(connection_id)
     workspace: CloudWorkspace = _get_cloud_workspace_for_resource(
         ctx, workspace_id, connection_id=connection_id
     )

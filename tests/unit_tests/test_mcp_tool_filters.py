@@ -118,8 +118,8 @@ def _visible(module: str) -> bool:
         ),
         pytest.param(
             {CONFIG_INCLUDE_MODULES: "other"},
-            {"other": True},
-            id="include_other_via_library_config",
+            {"other": True, "cloud": True},
+            id="standard_include_does_not_affect_legacy_filter",
         ),
     ],
 )
@@ -134,6 +134,19 @@ def test_module_visibility(
     assert {
         module: _visible(module) for module in expected_visibility
     } == expected_visibility
+
+
+def test_only_legacy_include_opts_in_insiders_module(
+    monkeypatch: pytest.MonkeyPatch,
+    mcp_config: dict[str, str],
+) -> None:
+    monkeypatch.setattr(_tool_utils, "MCP_INSIDERS_MODULES", frozenset({"insiders"}))
+    mcp_config[CONFIG_INCLUDE_MODULES] = "insiders"
+    assert not _visible("insiders")
+
+    del mcp_config[CONFIG_INCLUDE_MODULES]
+    mcp_config[MCP_CONFIG_INCLUDE_MODULES] = "insiders"
+    assert _visible("insiders")
 
 
 def test_unannotated_tools_are_always_visible(mcp_config: dict[str, str]) -> None:

@@ -157,8 +157,7 @@
   },
   "get_connector_definition_version_history": {
     "connector_name": "fingerprint",
-    "limit": "value int",
-    "num_versions_to_validate": "hash"
+    "limit": "value int"
   },
   "get_custom_source_definition": {
     "definition_id": "hash",
@@ -329,12 +328,16 @@
     "connection_id": "hash",
     "workspace_id": "omit"
   },
+  "run_connector_builder_full_sync": {
+    "builder_project_id": "hash",
+    "definition_id": "hash",
+    "test_source_id": "hash",
+    "workspace_id": "omit"
+  },
   "run_connector_builder_readiness_checks": {
     "builder_project_id": "hash",
     "definition_id": "hash",
-    "run_full_sync": "value allowed=[false,true]",
     "stream_names": "fingerprint list",
-    "test_source_id": "hash",
     "timeout_seconds": "hash",
     "workspace_id": "omit"
   },
@@ -445,7 +448,7 @@
   "update_connector_builder_manifest_text": {
     "builder_project_id": "hash",
     "definition_id": "hash",
-    "edit_mode": "value allowed=[\"replace_all\",\"replace_full\",\"replace_text\"]",
+    "edit_mode": "value allowed=[\"replace_full\",\"replace_text\"]",
     "new_text": "hash",
     "old_text": "hash",
     "pre_validate": "value allowed=[false,true]",

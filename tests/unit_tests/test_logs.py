@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING
 
 import pytest
@@ -93,3 +94,20 @@ def test_new_passthrough_file_logger_creates_log_within_root(
         for handler in list(logger.handlers):
             handler.close()
             logger.removeHandler(handler)
+
+
+def test_new_passthrough_file_logger_skips_file_setup_in_hosted_mode(
+    hosted_log_root: Path,
+) -> None:
+    connector_logger = logs.new_passthrough_file_logger("source-faker")
+
+    assert connector_logger is logging.getLogger("airbyte.source-faker")
+    for logger in (logging.getLogger("airbyte"), connector_logger):
+        assert logger.propagate is True
+        assert logger.handlers == []
+        assert logger.level == logging.NOTSET
+
+    assert exc.AirbyteConnectorError(connector_name="source-faker").log_file is None
+    with pytest.raises(exc.AirbyteLibInputError, match="Invalid connector name"):
+        logs.new_passthrough_file_logger("invalid/name")
+    assert not hosted_log_root.exists()
