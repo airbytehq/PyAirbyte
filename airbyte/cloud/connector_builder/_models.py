@@ -287,7 +287,3 @@ class ConnectorBuilderReadinessReport(BaseModel):
     checks: list[ConnectorBuilderReadinessCheck]
     next_steps: list[str]
     streams: list[ConnectorBuilderStreamReadiness]
-    full_sync: ConnectorBuilderFullSync | None = Field(
-        default=None,
-        description="The full sync started with `run_full_sync=True`, if any.",
-    )
