@@ -306,7 +306,7 @@ _BASIC_AUTH = re.compile(
 _SECRET_HEADER = re.compile(
     rf"""
     (?<![\w-])(?P<header>(?:Client-Secret|X-Api-Key):[ \t]*)
-    (?!["'][,:\]}}\s])
+    (?! "[,:] [ \t\r\n]* " )
     (?:
         # Either quote can end a diagnostic string.
         (?P<quote>["'])(?:[^"'\\\r\n]|\\["'\\])*(?P=quote)

@@ -506,6 +506,9 @@ def test_redact_agent_text_keeps_connection_error_id_and_url() -> None:
         ),
         (r"Client-Secret: 'fake\'secret'", "Client-Secret: '<redacted>'"),
         (r"Client-Secret: \'fake-secret\'", r"Client-Secret: \'<redacted>\'"),
+        ('X-Api-Key: ":demo"', 'X-Api-Key: "<redacted>"'),
+        ('X-Api-Key: ",demo"', 'X-Api-Key: "<redacted>"'),
+        ('X-Api-Key: " demo"', 'X-Api-Key: "<redacted>"'),
         (
             "Request denied (X-Api-Key: demo), retry",
             "Request denied (X-Api-Key: <redacted>), retry",
