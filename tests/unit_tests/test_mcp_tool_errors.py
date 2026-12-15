@@ -505,6 +505,7 @@ def test_redact_agent_text_keeps_connection_error_id_and_url() -> None:
             'X-Api-Key: "<redacted>", request denied',
         ),
         (r"Client-Secret: 'fake\'secret'", "Client-Secret: '<redacted>'"),
+        (r"Client-Secret: \'fake-secret\'", r"Client-Secret: \'<redacted>\'"),
         (
             "Request denied (X-Api-Key: demo), retry",
             "Request denied (X-Api-Key: <redacted>), retry",
@@ -559,6 +560,23 @@ def test_redact_agent_text_preserves_quoted_header_diagnostics_in_json(
     assert json.loads(redact_agent_text(text)) == {
         "message": f'Invalid "{prefix} <redacted>" header'
     }
+
+
+def test_redact_agent_text_masks_escaped_quoted_header_value_in_json() -> None:
+    text = json.dumps({"message": 'Invalid X-Api-Key: "demo" here'})
+
+    assert json.loads(redact_agent_text(text)) == {
+        "message": 'Invalid X-Api-Key: "<redacted>" here'
+    }
+
+
+def test_redact_agent_text_keeps_fields_after_empty_header() -> None:
+    payload = {"message": "X-Api-Key:", "hint": "retry"}
+    text = json.dumps(payload)
+
+    redacted = redact_agent_text(text)
+    assert redacted == text
+    assert json.loads(redacted) == payload
 
 
 def test_redact_agent_text_keeps_fields_after_unmatched_header_quote() -> None:

@@ -306,9 +306,11 @@ _BASIC_AUTH = re.compile(
 _SECRET_HEADER = re.compile(
     rf"""
     (?<![\w-])(?P<header>(?:Client-Secret|X-Api-Key):[ \t]*)
+    (?!["'][,:\]}}\s])
     (?:
         # Either quote can end a diagnostic string.
         (?P<quote>["'])(?:[^"'\\\r\n]|\\["'\\])*(?P=quote)
+        | (?P<escaped_quote>\\["'])[^"'\\\r\n]*(?P=escaped_quote)
         | (?P<unmatched_quote>["']?)(?:Bearer[ \t]+)?{_UNQUOTED_HEADER_VALUE}
     )
     """,
@@ -325,7 +327,11 @@ def redact_agent_text(text: str) -> str:
     text = _INPUT_VALUE.sub("input_value=<redacted>", text)
     text = _JSON_PASSWORD.sub(r'\1<redacted>"', text)
     text = _BASIC_AUTH.sub(r"\1<redacted>", text)
-    text = _SECRET_HEADER.sub(r"\g<header>\g<quote>\g<unmatched_quote><redacted>\g<quote>", text)
+    text = _SECRET_HEADER.sub(
+        r"\g<header>\g<quote>\g<escaped_quote>\g<unmatched_quote>"
+        r"<redacted>\g<quote>\g<escaped_quote>",
+        text,
+    )
     text = _BEARER_TOKEN.sub("Bearer <redacted>", text)
     text = _URL_CREDENTIALS.sub(r"\1<redacted>@", text)
     return _URL_QUERY.sub(r"\1", text)
