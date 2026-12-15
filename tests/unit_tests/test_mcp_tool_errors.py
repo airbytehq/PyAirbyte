@@ -498,6 +498,10 @@ def test_redact_agent_text_keeps_connection_error_id_and_url() -> None:
         ),
         (r"Client-Secret: 'fake\'secret'", "Client-Secret: '<redacted>'"),
         (
+            "Request denied (X-Api-Key: demo), retry",
+            "Request denied (X-Api-Key: <redacted>), retry",
+        ),
+        (
             "Client-Secret: fake)secret\r\nRetry the request",
             "Client-Secret: <redacted>\r\nRetry the request",
         ),
@@ -546,6 +550,15 @@ def test_redact_agent_text_preserves_quoted_header_diagnostics_in_json(
 
     assert json.loads(redact_agent_text(text)) == {
         "message": f'Invalid "{prefix} <redacted>" header'
+    }
+
+
+def test_redact_agent_text_keeps_fields_after_unmatched_header_quote() -> None:
+    text = json.dumps({"message": "X-Api-Key: 'demo", "hint": "don't retry"})
+
+    assert json.loads(redact_agent_text(text)) == {
+        "message": "X-Api-Key: '<redacted>",
+        "hint": "don't retry",
     }
 
 
