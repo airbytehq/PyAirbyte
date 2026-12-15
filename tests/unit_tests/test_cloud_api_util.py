@@ -36,6 +36,9 @@ from airbyte_api import api, models, utils
 from airbyte_api.errors import SDKError
 
 
+RESOURCE_ID = "11111111-1111-4111-8111-111111111111"
+
+
 @pytest.mark.parametrize("stream_names", [["orders"], []])
 def test_build_stream_configurations_creation_defaults(
     monkeypatch: pytest.MonkeyPatch,
@@ -1226,7 +1229,7 @@ def test_rename_workspace_forwards_request(
         nonlocal captured_request
         captured_request = request
         raw_response = requests.Response()
-        raw_response.url = "https://api.airbyte.com/v1/workspaces/workspace-1"
+        raw_response.url = f"https://api.airbyte.com/v1/workspaces/{RESOURCE_ID}"
         return api.UpdateWorkspaceResponse(
             content_type="application/json",
             status_code=200,
@@ -1244,7 +1247,7 @@ def test_rename_workspace_forwards_request(
     )
 
     workspace = api_util.rename_workspace(
-        workspace_id="workspace-1",
+        workspace_id=RESOURCE_ID,
         name="Renamed workspace",
         api_root="https://api.airbyte.com/v1",
         client_id=None,
@@ -1254,7 +1257,7 @@ def test_rename_workspace_forwards_request(
 
     assert workspace.name == "Renamed workspace"
     assert captured_request is not None
-    assert captured_request.workspace_id == "workspace-1"
+    assert captured_request.workspace_id == RESOURCE_ID
     assert captured_request.workspace_update_request.name == "Renamed workspace"
 
 
@@ -1270,7 +1273,7 @@ def test_patch_connection_normalizes_status_string(
         nonlocal captured_request
         captured_request = request
         raw_response = requests.Response()
-        raw_response.url = "https://api.airbyte.com/v1/connections/connection-1"
+        raw_response.url = f"https://api.airbyte.com/v1/connections/{RESOURCE_ID}"
         return api.PatchConnectionResponse(
             content_type="application/json",
             status_code=200,
@@ -1288,7 +1291,7 @@ def test_patch_connection_normalizes_status_string(
     )
 
     api_util.patch_connection(
-        connection_id="connection-1",
+        connection_id=RESOURCE_ID,
         api_root="https://api.airbyte.com/v1",
         client_id=None,
         client_secret=None,
@@ -1316,7 +1319,7 @@ def test_patch_connection_rejects_invalid_status(
 
     with pytest.raises(AirbyteLibInputError, match="`status` must be one of"):
         api_util.patch_connection(
-            connection_id="connection-1",
+            connection_id=RESOURCE_ID,
             api_root="https://api.airbyte.com/v1",
             client_id=None,
             client_secret=None,
@@ -1345,7 +1348,7 @@ def test_permanently_delete_workspace_requires_safe_name(
             data_residency="auto",
             name=workspace_name,
             notifications=models.NotificationsConfig(),
-            workspace_id="workspace-1",
+            workspace_id=RESOURCE_ID,
         )
 
     def delete_workspace(
@@ -1353,9 +1356,9 @@ def test_permanently_delete_workspace_requires_safe_name(
     ) -> api.DeleteWorkspaceResponse:
         nonlocal delete_calls
         delete_calls += 1
-        assert request.workspace_id == "workspace-1"
+        assert request.workspace_id == RESOURCE_ID
         raw_response = requests.Response()
-        raw_response.url = "https://api.airbyte.com/v1/workspaces/workspace-1"
+        raw_response.url = f"https://api.airbyte.com/v1/workspaces/{RESOURCE_ID}"
         return api.DeleteWorkspaceResponse(
             content_type="",
             status_code=204,
@@ -1375,7 +1378,7 @@ def test_permanently_delete_workspace_requires_safe_name(
 
     if should_delete:
         api_util.permanently_delete_workspace(
-            workspace_id="workspace-1",
+            workspace_id=RESOURCE_ID,
             api_root="https://api.airbyte.com/v1",
             client_id=None,
             client_secret=None,
@@ -1385,7 +1388,7 @@ def test_permanently_delete_workspace_requires_safe_name(
     else:
         with pytest.raises(AirbyteLibInputError):
             api_util.permanently_delete_workspace(
-                workspace_id="workspace-1",
+                workspace_id=RESOURCE_ID,
                 api_root="https://api.airbyte.com/v1",
                 client_id=None,
                 client_secret=None,
@@ -1405,7 +1408,7 @@ def test_permanently_delete_workspace_requires_empty_workspace(
         nonlocal delete_calls
         delete_calls += 1
         raw_response = requests.Response()
-        raw_response.url = "https://api.airbyte.com/v1/workspaces/workspace-1"
+        raw_response.url = f"https://api.airbyte.com/v1/workspaces/{RESOURCE_ID}"
         return api.DeleteWorkspaceResponse(
             content_type="",
             status_code=204,
@@ -1428,7 +1431,7 @@ def test_permanently_delete_workspace_requires_empty_workspace(
 
     with pytest.raises(AirbyteWorkspaceNotEmptyError) as exc_info:
         api_util.permanently_delete_workspace(
-            workspace_id="workspace-id",
+            workspace_id=RESOURCE_ID,
             workspace_name="delete-me workspace",
             api_root="https://api.airbyte.com/v1",
             client_id=None,
@@ -1436,7 +1439,7 @@ def test_permanently_delete_workspace_requires_empty_workspace(
             bearer_token=SecretString("token"),
         )
 
-    assert exc_info.value.workspace_id == "workspace-id"
+    assert exc_info.value.workspace_id == RESOURCE_ID
     assert exc_info.value.connection_ids == ["connection-1"]
     assert delete_calls == 0
 
@@ -1558,14 +1561,14 @@ def test_set_selected_streams_refuses_undecodable_stream_mappers(
 ) -> None:
     """A lenient read must not permit a write that would discard stream mappers."""
     api_root = "https://api.airbyte.test/api/public/v1"
-    connection_id = "connection-id"
+    connection_id = RESOURCE_ID
     url = f"{api_root}/connections/{connection_id}"
     responses.get(url, json=_connection_with_field_filtering_mapper(connection_id))
     patch = Mock()
     monkeypatch.setattr(api_util, "patch_connection", patch)
     connection = CloudConnection(
         workspace=CloudWorkspace(
-            workspace_id="workspace-id",
+            workspace_id=RESOURCE_ID,
             api_root=api_root,
             bearer_token=SecretString("bearer-token"),
         ),
@@ -1587,12 +1590,12 @@ def test_set_selected_streams_refuses_undecodable_stream_mappers(
 def test_get_connection_retries_without_undecodable_stream_mappers() -> None:
     """A mapper the SDK cannot decode is omitted from the returned connection."""
     api_root = "https://api.airbyte.test/api/public/v1"
-    connection_id = "connection-id"
+    connection_id = RESOURCE_ID
     url = f"{api_root}/connections/{connection_id}"
     responses.get(url, json=_connection_with_field_filtering_mapper(connection_id))
 
     connection = api_util.get_connection(
-        workspace_id="workspace-id",
+        workspace_id=RESOURCE_ID,
         connection_id=connection_id,
         api_root=api_root,
         client_id=None,
@@ -1614,14 +1617,14 @@ def test_get_connection_retries_without_undecodable_stream_mappers() -> None:
 def test_get_connection_fallback_404_raises_missing_resource_error() -> None:
     """A missing resource during raw fallback raises the missing-resource error."""
     api_root = "https://api.airbyte.test/api/public/v1"
-    connection_id = "connection-id"
+    connection_id = RESOURCE_ID
     url = f"{api_root}/connections/{connection_id}"
     responses.get(url, json=_connection_with_field_filtering_mapper(connection_id))
     responses.get(url, status=404, json={"message": "Not found"})
 
     with pytest.raises(AirbyteMissingResourceError) as exc_info:
         api_util.get_connection(
-            workspace_id="workspace-id",
+            workspace_id=RESOURCE_ID,
             connection_id=connection_id,
             api_root=api_root,
             client_id=None,
@@ -1649,13 +1652,13 @@ def test_get_definition_wraps_sdk_errors(
 ) -> None:
     """A missing definition raises the missing-resource error, chained to the SDK error."""
     api_root = "https://api.airbyte.test/api/public/v1"
-    url = f"{api_root}/workspaces/workspace-id/definitions/{definitions_path}/definition-id"
+    url = f"{api_root}/workspaces/{RESOURCE_ID}/definitions/{definitions_path}/{RESOURCE_ID}"
     responses.get(url, status=404, json={"message": "Not found"})
 
     with pytest.raises(AirbyteMissingResourceError) as exc_info:
         lookup(
-            definition_id="definition-id",
-            workspace_id="workspace-id",
+            definition_id=RESOURCE_ID,
+            workspace_id=RESOURCE_ID,
             api_root=api_root,
             client_id=None,
             client_secret=None,
@@ -1664,7 +1667,7 @@ def test_get_definition_wraps_sdk_errors(
 
     assert isinstance(exc_info.value.__cause__, SDKError)
     assert exc_info.value.context["status_code"] == 404
-    assert exc_info.value.context["definition_id"] == "definition-id"
+    assert exc_info.value.context["definition_id"] == RESOURCE_ID
 
 
 @responses.activate
@@ -1697,14 +1700,14 @@ def test_list_connections_retries_page_without_undecodable_stream_mappers() -> N
 def test_get_connection_without_mappers_uses_sdk_response_once() -> None:
     """Connections without mappers keep using the typed SDK response."""
     api_root = "https://api.airbyte.test/api/public/v1"
-    connection_id = "connection-id"
+    connection_id = RESOURCE_ID
     url = f"{api_root}/connections/{connection_id}"
     body = _connection_with_field_filtering_mapper(connection_id)
     body["configurations"]["streams"][0].pop("mappers")
     responses.get(url, json=body)
 
     connection = api_util.get_connection(
-        workspace_id="workspace-id",
+        workspace_id=RESOURCE_ID,
         connection_id=connection_id,
         api_root=api_root,
         client_id=None,
@@ -1770,7 +1773,7 @@ def test_get_job_logs_preserves_unknown_statuses_and_stops_without_next_page() -
 def test_get_connection_preserves_unknown_status() -> None:
     """Connection lookup retries when the SDK cannot decode a status value."""
     api_root = "https://api.airbyte.test/api/public/v1"
-    connection_id = "connection-id"
+    connection_id = RESOURCE_ID
     url = f"{api_root}/connections/{connection_id}"
     raw = _connection_with_field_filtering_mapper(connection_id)
     raw["configurations"]["streams"][0].pop("mappers")
@@ -1778,7 +1781,7 @@ def test_get_connection_preserves_unknown_status() -> None:
     responses.get(url, json=raw)
 
     connection = api_util.get_connection(
-        workspace_id="workspace-id",
+        workspace_id=RESOURCE_ID,
         connection_id=connection_id,
         api_root=api_root,
         client_id=None,
@@ -2671,7 +2674,7 @@ def test_api_util_calls_wrap_sdk_errors_with_status_context(
             )
         else:
             api_util.patch_connection(
-                connection_id="connection-1",
+                connection_id=RESOURCE_ID,
                 api_root="https://api.airbyte.com/v1",
                 client_id=None,
                 client_secret=None,
@@ -2688,7 +2691,7 @@ def test_api_util_calls_wrap_sdk_errors_with_status_context(
         patch_connection.assert_not_called()
     else:
         assert not isinstance(exc_info.value, AirbyteMissingResourceError)
-        assert exc_info.value.context["connection_id"] == "connection-1"
+        assert exc_info.value.context["connection_id"] == RESOURCE_ID
         patch_connection.assert_called_once()
         get_job.assert_not_called()
 
@@ -2925,7 +2928,7 @@ def test_get_connector_falls_back_to_destination(
     """A bare destination ID must still resolve when the source lookup 404s or 403s."""
     raw_response = requests.Response()
     raw_response.status_code = 200
-    raw_response.url = "https://api.airbyte.com/v1/destinations/dest-id"
+    raw_response.url = f"https://api.airbyte.com/v1/destinations/{RESOURCE_ID}"
     raw_response._content = (
         b'{"destinationId":"dest-id","name":"dest",'
         b'"destinationType":"duckdb","workspaceId":"ws"}'
@@ -2933,8 +2936,8 @@ def test_get_connector_falls_back_to_destination(
     destination_response = models.DestinationResponse(
         configuration=models.DestinationDuckdb(destination_path="/tmp/test.duckdb"),
         created_at=0,
-        definition_id="definition-id",
-        destination_id="dest-id",
+        definition_id=RESOURCE_ID,
+        destination_id=RESOURCE_ID,
         destination_type="duckdb",
         name="dest",
         workspace_id="ws",
@@ -2961,7 +2964,7 @@ def test_get_connector_falls_back_to_destination(
     )
 
     connector_type, response = api_util.get_connector(
-        "dest-id",
+        RESOURCE_ID,
         api_root="https://api.airbyte.com/v1",
         client_id=None,
         client_secret=None,
@@ -2993,7 +2996,7 @@ def test_get_connector_raises_missing_resource_when_neither_found(
 
     with pytest.raises(AirbyteMissingResourceError):
         api_util.get_connector(
-            "missing-id",
+            RESOURCE_ID,
             api_root="https://api.airbyte.com/v1",
             client_id=None,
             client_secret=None,
@@ -3043,7 +3046,7 @@ def test_get_connector_error_fallback(
 
     with pytest.raises(AirbyteCloudError) as exc_info:
         api_util.get_connector(
-            "connector-id",
+            RESOURCE_ID,
             api_root="https://api.airbyte.com/v1",
             client_id=None,
             client_secret=None,
@@ -3079,7 +3082,7 @@ def test_get_connector_does_not_fall_back_on_non_raised_5xx_response(
 
     with pytest.raises(AirbyteMissingResourceError) as exc_info:
         api_util.get_connector(
-            "connector-id",
+            RESOURCE_ID,
             api_root="https://api.airbyte.com/v1",
             client_id=None,
             client_secret=None,
@@ -3095,7 +3098,7 @@ def test_get_source_reraises_non_404_sdk_error_as_airbyte_error(
 ) -> None:
     raw_response = requests.Response()
     raw_response.status_code = 500
-    raw_response.url = "https://api.airbyte.com/v1/sources/source-id"
+    raw_response.url = f"https://api.airbyte.com/v1/sources/{RESOURCE_ID}"
     error = SDKError(
         "API error occurred: Status 500", 500, "response body", raw_response
     )
@@ -3110,7 +3113,7 @@ def test_get_source_reraises_non_404_sdk_error_as_airbyte_error(
 
     with pytest.raises(AirbyteCloudError) as exc_info:
         api_util.get_source(
-            "source-id",
+            RESOURCE_ID,
             api_root="https://api.airbyte.com/v1",
             client_id=None,
             client_secret=None,
@@ -3627,14 +3630,14 @@ def test_patch_source_wraps_sdk_validation_error_with_problem_detail() -> None:
     api_root = "https://api.airbyte.test/api/public/v1"
     detail = "The provided configuration does not fulfill the specification."
     responses.patch(
-        f"{api_root}/sources/source-id",
+        f"{api_root}/sources/{RESOURCE_ID}",
         status=422,
         json={"title": "invalid-input", "detail": detail},
     )
 
     with pytest.raises(AirbyteCloudError) as exc_info:
         api_util.patch_source(
-            source_id="source-id",
+            source_id=RESOURCE_ID,
             api_root=api_root,
             client_id=None,
             client_secret=None,
@@ -3645,3 +3648,138 @@ def test_patch_source_wraps_sdk_validation_error_with_problem_detail() -> None:
     assert exc_info.value.get_message() == detail
     assert isinstance(exc_info.value.__cause__, SDKError)
     assert exc_info.value.context["status_code"] == 422
+
+
+_MANIFEST = {"type": "DeclarativeSource"}
+
+
+@responses.activate
+@pytest.mark.parametrize(
+    ("function", "parameter", "kwargs"),
+    [
+        pytest.param(api_util.get_workspace, "workspace_id", {}, id="get_workspace"),
+        pytest.param(
+            api_util.rename_workspace,
+            "workspace_id",
+            {"name": "n"},
+            id="rename_workspace",
+        ),
+        pytest.param(
+            api_util.permanently_delete_workspace,
+            "workspace_id",
+            {},
+            id="permanently_delete_workspace",
+        ),
+        pytest.param(api_util.get_source, "source_id", {}, id="get_source"),
+        pytest.param(api_util.patch_source, "source_id", {}, id="patch_source"),
+        pytest.param(api_util.delete_source, "source_id", {}, id="delete_source"),
+        pytest.param(
+            api_util.get_destination, "destination_id", {}, id="get_destination"
+        ),
+        pytest.param(
+            api_util.patch_destination, "destination_id", {}, id="patch_destination"
+        ),
+        pytest.param(
+            api_util.delete_destination, "destination_id", {}, id="delete_destination"
+        ),
+        pytest.param(api_util.get_connection, "connection_id", {}, id="get_connection"),
+        pytest.param(
+            api_util.patch_connection, "connection_id", {}, id="patch_connection"
+        ),
+        pytest.param(
+            api_util.delete_connection,
+            "connection_id",
+            {"workspace_id": RESOURCE_ID},
+            id="delete_connection",
+        ),
+        pytest.param(
+            api_util.get_source_definition,
+            "workspace_id",
+            {"definition_id": RESOURCE_ID},
+            id="get_source_definition-workspace_id",
+        ),
+        pytest.param(
+            api_util.get_source_definition,
+            "definition_id",
+            {"workspace_id": RESOURCE_ID},
+            id="get_source_definition-definition_id",
+        ),
+        pytest.param(
+            api_util.get_destination_definition,
+            "workspace_id",
+            {"definition_id": RESOURCE_ID},
+            id="get_destination_definition-workspace_id",
+        ),
+        pytest.param(
+            api_util.get_destination_definition,
+            "definition_id",
+            {"workspace_id": RESOURCE_ID},
+            id="get_destination_definition-definition_id",
+        ),
+        pytest.param(
+            api_util.create_custom_yaml_source_definition,
+            "workspace_id",
+            {"name": "n", "manifest": _MANIFEST},
+            id="create_custom_yaml_source_definition",
+        ),
+        pytest.param(
+            api_util.list_custom_yaml_source_definitions,
+            "workspace_id",
+            {},
+            id="list_custom_yaml_source_definitions",
+        ),
+        pytest.param(
+            api_util.get_custom_yaml_source_definition,
+            "workspace_id",
+            {"definition_id": RESOURCE_ID},
+            id="get_custom_yaml_source_definition-workspace_id",
+        ),
+        pytest.param(
+            api_util.get_custom_yaml_source_definition,
+            "definition_id",
+            {"workspace_id": RESOURCE_ID},
+            id="get_custom_yaml_source_definition-definition_id",
+        ),
+        pytest.param(
+            api_util.update_custom_yaml_source_definition,
+            "workspace_id",
+            {"definition_id": RESOURCE_ID, "manifest": _MANIFEST},
+            id="update_custom_yaml_source_definition-workspace_id",
+        ),
+        pytest.param(
+            api_util.update_custom_yaml_source_definition,
+            "definition_id",
+            {"workspace_id": RESOURCE_ID, "manifest": _MANIFEST},
+            id="update_custom_yaml_source_definition-definition_id",
+        ),
+        pytest.param(
+            api_util.delete_custom_yaml_source_definition,
+            "workspace_id",
+            {"definition_id": RESOURCE_ID},
+            id="delete_custom_yaml_source_definition-workspace_id",
+        ),
+        pytest.param(
+            api_util.delete_custom_yaml_source_definition,
+            "definition_id",
+            {"workspace_id": RESOURCE_ID},
+            id="delete_custom_yaml_source_definition-definition_id",
+        ),
+    ],
+)
+def test_cloud_api_wrappers_validate_resource_ids(
+    function: Callable[..., object],
+    parameter: str,
+    kwargs: dict[str, Any],
+) -> None:
+    """Each wrapper rejects a non-UUID resource ID before any HTTP call."""
+    with pytest.raises(AirbyteLibInputError, match=f"`{parameter}` must be a UUID."):
+        function(
+            **kwargs,
+            **{parameter: "not-a-uuid"},
+            api_root="https://api.airbyte.test/api/public/v1",
+            client_id=None,
+            client_secret=None,
+            bearer_token=SecretString("bearer-token"),
+        )
+
+    assert not responses.calls

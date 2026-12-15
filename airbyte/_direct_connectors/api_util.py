@@ -36,6 +36,7 @@ from airbyte._util.api_util import (
 )
 from airbyte._util.cloud_errors import parse_cloud_error
 from airbyte._util.meta import is_mcp_mode
+from airbyte._util.resource_ids import validate_resource_id
 from airbyte.exceptions import (
     AirbyteAgentsUnavailableError,
     AirbyteCloudApiError,
@@ -200,6 +201,7 @@ def execute_cloud_connector_action(
     `ExternalApiExecuteResult` without changing the payload or extracting nested
     pagination metadata.
     """
+    validate_resource_id(connector_id, parameter="connector_id")
     path = (
         f"/sources/{connector_id}/execute"
         if connector_type == ConnectorType.SOURCE
@@ -241,6 +243,7 @@ def execute_cloud_connector_search(
     The connector kind selects the route: `/sources/{id}/search` for sources and
     `/destinations/{id}/search` for destinations. The request body is forwarded as-is.
     """
+    validate_resource_id(connector_id, parameter="connector_id")
     path = (
         f"/sources/{connector_id}/search"
         if connector_type == ConnectorType.SOURCE
@@ -272,6 +275,7 @@ def get_cloud_connector_search_status(
     The connector kind selects the route: `/sources/{id}/search-status` for sources and
     `/destinations/{id}/search-status` for destinations.
     """
+    validate_resource_id(connector_id, parameter="connector_id")
     path = (
         f"/sources/{connector_id}/search-status"
         if connector_type == ConnectorType.SOURCE
@@ -301,6 +305,7 @@ def request_cloud_connection_search_index_backfill(
 
     Posts to `/connections/{id}/backfill`. The request body is forwarded as-is.
     """
+    validate_resource_id(connection_id, parameter="connection_id")
     path = f"/connections/{connection_id}/backfill"
     response = make_cloud_agent_request(
         method="POST",
@@ -328,6 +333,7 @@ def get_cloud_connector_enablement(
     The connector kind selects the route: `/sources/{id}/enablement` for sources and
     `/destinations/{id}/enablement` for destinations.
     """
+    validate_resource_id(connector_id, parameter="connector_id")
     path = (
         f"/sources/{connector_id}/enablement"
         if connector_type == ConnectorType.SOURCE
@@ -359,6 +365,7 @@ def read_cloud_skill_docs(
     The `skill_id` is sent as the `id` query parameter, with `section` added only when
     provided.
     """
+    validate_resource_id(workspace_id, parameter="workspace_id")
     params: dict[str, Any] = {"id": skill_id}
     if section is not None:
         params["section"] = section

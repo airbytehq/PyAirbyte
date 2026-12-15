@@ -7,7 +7,7 @@ import json
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import requests
@@ -54,6 +54,7 @@ from airbyte.exceptions import (
 )
 
 
+RESOURCE_ID = "11111111-1111-4111-8111-111111111111"
 SNOWFLAKE_DEFINITION_ID = next(iter(_SQL_PASSTHROUGH_DESTINATION_DIALECTS))
 SNOWFLAKE_DIALECT = _SQL_PASSTHROUGH_DESTINATION_DIALECTS[SNOWFLAKE_DEFINITION_ID]
 
@@ -64,7 +65,7 @@ _MISSING: Any = object()
 def _make_workspace(monkeypatch: pytest.MonkeyPatch) -> CloudWorkspace:
     """Return a `CloudWorkspace` whose organization lookup is stubbed."""
     workspace = CloudWorkspace(
-        workspace_id="workspace-id",
+        workspace_id=RESOURCE_ID,
         bearer_token="token",
     )
     monkeypatch.setattr(
@@ -172,7 +173,7 @@ def test_execute_api_query_forwards_action(
     workspace = _make_workspace(monkeypatch)
     _patch_context_layer(monkeypatch)
     calls = _patch_execute(monkeypatch, {"data": [{"id": 1}]})
-    source = _seed_source(workspace, "source-1", "GitHub Issues")
+    source = _seed_source(workspace, RESOURCE_ID, "GitHub Issues")
 
     kwargs: dict[str, Any] = {}
     if action_input is not _MISSING:
@@ -193,7 +194,7 @@ def test_execute_api_query_forwards_action(
     assert result.status == "success"
     assert len(calls) == 1
     call = calls[0]
-    assert call["connector_id"] == "source-1"
+    assert call["connector_id"] == RESOURCE_ID
     assert call["connector_type"] is ConnectorType.SOURCE
     assert call["credentials"] is workspace._credentials  # noqa: SLF001
     assert call["request_body"] == {
@@ -217,7 +218,7 @@ def test_execute_api_action_forwards_to_cloud_api(
     workspace = _make_workspace(monkeypatch)
     _patch_context_layer(monkeypatch)
     calls = _patch_execute(monkeypatch, {"data": {"id": 1}})
-    source = _seed_source(workspace, "source-1", "GitHub Issues")
+    source = _seed_source(workspace, RESOURCE_ID, "GitHub Issues")
 
     result = source.execute_api_action(
         "issues",
@@ -456,17 +457,17 @@ def test_execute_sql_query_dialect(
         probes = _patch_connector_probes(
             monkeypatch,
             destination=_destination_payload(
-                "connector-1",
+                RESOURCE_ID,
                 definition_id=SNOWFLAKE_DEFINITION_ID,
             ),
         )
-        connector: CloudConnector = workspace.get_connector("connector-1")
+        connector: CloudConnector = workspace.get_connector(RESOURCE_ID)
     elif kind == "seeded_destination":
         probes = None
-        connector = _seed_destination(workspace, "connector-1", SNOWFLAKE_DEFINITION_ID)
+        connector = _seed_destination(workspace, RESOURCE_ID, SNOWFLAKE_DEFINITION_ID)
     else:
         probes = None
-        connector = _seed_source(workspace, "connector-1", "GitHub Issues")
+        connector = _seed_source(workspace, RESOURCE_ID, "GitHub Issues")
 
     result = connector.execute_sql_query(
         "SELECT 1",
@@ -482,8 +483,8 @@ def test_execute_sql_query_dialect(
     assert body["params"]["sql_dialect"] == expected_dialect
     assert body["params"]["dry_run"] is False
     assert body["params"]["limit"] == 5
-    assert body["params"]["workspace_id"] == "workspace-id"
-    assert calls[0]["connector_id"] == "connector-1"
+    assert body["params"]["workspace_id"] == RESOURCE_ID
+    assert calls[0]["connector_id"] == RESOURCE_ID
     if probes is not None:
         assert probes == ["source", "destination"]
 
@@ -495,7 +496,7 @@ def test_execute_sql_query_dry_run(
     workspace = _make_workspace(monkeypatch)
     _patch_context_layer(monkeypatch)
     calls = _patch_execute(monkeypatch, {"data": []})
-    connector = _seed_destination(workspace, "connector-1", SNOWFLAKE_DEFINITION_ID)
+    connector = _seed_destination(workspace, RESOURCE_ID, SNOWFLAKE_DEFINITION_ID)
 
     connector.execute_sql_query("SELECT 1", dry_run=True)
 
@@ -509,13 +510,13 @@ def test_execute_api_query_works_on_destinations(
     _patch_context_layer(monkeypatch)
     calls = _patch_execute(monkeypatch, {"data": []})
     destination = _seed_destination(
-        workspace, "destination-1", "not-a-passthrough-definition"
+        workspace, RESOURCE_ID, "not-a-passthrough-definition"
     )
 
     result = destination.execute_api_query("tables", "list")  # type: ignore[arg-type]
 
     assert result.status == "success"
-    assert calls[0]["connector_id"] == "destination-1"
+    assert calls[0]["connector_id"] == RESOURCE_ID
     assert calls[0]["request_body"]["action"] == "list"
 
 
@@ -736,8 +737,8 @@ def test_untyped_connector_execute_resolves_kind_for_routing(
     workspace = _make_workspace(monkeypatch)
     _patch_context_layer(monkeypatch)
     calls = _patch_execute(monkeypatch, {"data": []})
-    probes = _patch_connector_probes(monkeypatch, source=_source_payload("connector-1"))
-    connector = workspace.get_connector(connector_id="connector-1")
+    probes = _patch_connector_probes(monkeypatch, source=_source_payload(RESOURCE_ID))
+    connector = workspace.get_connector(connector_id=RESOURCE_ID)
 
     result = connector.execute_api_query("issues", "list")  # type: ignore[arg-type]
 
@@ -836,9 +837,9 @@ def test_cloud_execute_preserves_payload(
     _patch_context_layer(monkeypatch)
     _patch_execute(monkeypatch, {"data": data})
     connector = (
-        _seed_source(workspace, "source-1", "Source")
+        _seed_source(workspace, RESOURCE_ID, "Source")
         if kind == "source"
-        else _seed_destination(workspace, "destination-1", SNOWFLAKE_DEFINITION_ID)
+        else _seed_destination(workspace, RESOURCE_ID, SNOWFLAKE_DEFINITION_ID)
     )
 
     result = connector.execute_api_query("records")
@@ -862,7 +863,7 @@ def test_cloud_execute_maps_top_level_metadata(monkeypatch: pytest.MonkeyPatch) 
     data = {"data": [{"n": 1}], "meta": {"end_cursor": "nested-cursor"}}
     meta = {"has_next_page": True, "end_cursor": "outer-cursor", "custom": {"total": 2}}
     _patch_execute(monkeypatch, {"data": data, "meta": meta})
-    destination = _seed_destination(workspace, "destination-1", SNOWFLAKE_DEFINITION_ID)
+    destination = _seed_destination(workspace, RESOURCE_ID, SNOWFLAKE_DEFINITION_ID)
 
     result = destination.execute_sql_query("SELECT 1")
 
@@ -890,12 +891,12 @@ def test_cloud_execute_rejects_malformed_envelope(
     workspace = _make_workspace(monkeypatch)
     _patch_context_layer(monkeypatch)
     _patch_execute(monkeypatch, payload)
-    source = _seed_source(workspace, "source-1", "Source")
+    source = _seed_source(workspace, RESOURCE_ID, "Source")
 
     with pytest.raises(AirbyteCloudError, match=message) as exc_info:
         source.execute_api_query("records")
 
-    assert (exc_info.value.context or {})["path"] == "/sources/source-1/execute"
+    assert (exc_info.value.context or {})["path"] == f"/sources/{RESOURCE_ID}/execute"
 
 
 _SEARCH_RESPONSE: dict[str, Any] = {
@@ -1000,21 +1001,21 @@ def test_search_routes_by_connector_type(
     workspace = _make_workspace(monkeypatch)
     _patch_context_layer(monkeypatch)
     connector = (
-        _seed_source(workspace, "connector-1", "GitHub Issues")
+        _seed_source(workspace, RESOURCE_ID, "GitHub Issues")
         if kind == "source"
-        else _seed_destination(workspace, "connector-1", SNOWFLAKE_DEFINITION_ID)
+        else _seed_destination(workspace, RESOURCE_ID, SNOWFLAKE_DEFINITION_ID)
     )
     route = "sources" if kind == "source" else "destinations"
 
     calls = _patch_search(monkeypatch, _SEARCH_RESPONSE)
     connector.execute_search_query("refunds")
     assert calls[0]["method"] == "POST"
-    assert calls[0]["url"].endswith(f"/{route}/connector-1/search")
+    assert calls[0]["url"].endswith(f"/{route}/{RESOURCE_ID}/search")
 
     calls = _patch_search(monkeypatch, _SEARCH_STATUS_RESPONSE)
     connector.get_search_status()
     assert calls[0]["method"] == "GET"
-    assert calls[0]["url"].endswith(f"/{route}/connector-1/search-status")
+    assert calls[0]["url"].endswith(f"/{route}/{RESOURCE_ID}/search-status")
     assert calls[0]["json"] is None
 
 
@@ -1024,7 +1025,7 @@ def test_search_request_body_omits_none_and_maps_names(
     workspace = _make_workspace(monkeypatch)
     _patch_context_layer(monkeypatch)
     calls = _patch_search(monkeypatch, _SEARCH_RESPONSE)
-    source = _seed_source(workspace, "source-1", "GitHub Issues")
+    source = _seed_source(workspace, RESOURCE_ID, "GitHub Issues")
 
     source.execute_search_query("refunds")
     source.execute_search_query(
@@ -1039,7 +1040,7 @@ def test_search_request_body_omits_none_and_maps_names(
         max_context_chars=200,
         min_similarity=0.3,
         max_similarity_diff=0.1,
-        destination_id="destination-1",
+        destination_id=RESOURCE_ID,
     )
 
     assert calls[0]["json"] == {"type": "hybrid", "prompt": "refunds"}
@@ -1055,7 +1056,7 @@ def test_search_request_body_omits_none_and_maps_names(
         "max_context_chars": 200,
         "min_similarity": 0.3,
         "max_similarity_diff": 0.1,
-        "destination_id": "destination-1",
+        "destination_id": RESOURCE_ID,
     }
 
 
@@ -1065,7 +1066,7 @@ def test_snippet_search_projects_given_streams_server_side(
     workspace = _make_workspace(monkeypatch)
     _patch_context_layer(monkeypatch)
     calls = _patch_search(monkeypatch, _SEARCH_RESPONSE)
-    source = _seed_source(workspace, "source-1", "GitHub Issues")
+    source = _seed_source(workspace, RESOURCE_ID, "GitHub Issues")
 
     result = source.execute_search_query(
         "refunds",
@@ -1092,12 +1093,12 @@ def test_snippet_search_without_streams_strips_entity_data(
     workspace = _make_workspace(monkeypatch)
     _patch_context_layer(monkeypatch)
     calls = _patch_search(monkeypatch, _SEARCH_RESPONSE)
-    source = _seed_source(workspace, "source-1", "GitHub Issues")
+    source = _seed_source(workspace, RESOURCE_ID, "GitHub Issues")
 
     result = source.execute_search_query("refunds", include_entity_data=False)
 
     assert len(calls) == 1
-    assert calls[0]["url"].endswith("/sources/source-1/search")
+    assert calls[0]["url"].endswith(f"/sources/{RESOURCE_ID}/search")
     assert calls[0]["json"] == {
         "type": "hybrid",
         "prompt": "refunds",
@@ -1114,7 +1115,7 @@ def test_snippet_search_with_empty_streams_strips_entity_data(
     workspace = _make_workspace(monkeypatch)
     _patch_context_layer(monkeypatch)
     _patch_search(monkeypatch, _SEARCH_RESPONSE)
-    source = _seed_source(workspace, "source-1", "GitHub Issues")
+    source = _seed_source(workspace, RESOURCE_ID, "GitHub Issues")
 
     result = source.execute_search_query(
         "refunds", streams=[], include_entity_data=False
@@ -1130,7 +1131,7 @@ def test_full_record_search_forwards_unchanged_and_keeps_entity_data(
     workspace = _make_workspace(monkeypatch)
     _patch_context_layer(monkeypatch)
     calls = _patch_search(monkeypatch, _SEARCH_RESPONSE)
-    source = _seed_source(workspace, "source-1", "GitHub Issues")
+    source = _seed_source(workspace, RESOURCE_ID, "GitHub Issues")
 
     result = source.execute_search_query(
         "refunds", streams=[{"stream_name": "issues"}], include_entity_data=True
@@ -1150,7 +1151,7 @@ def test_snippet_search_keeps_caller_max_context_chars(
     workspace = _make_workspace(monkeypatch)
     _patch_context_layer(monkeypatch)
     calls = _patch_search(monkeypatch, _SEARCH_RESPONSE)
-    source = _seed_source(workspace, "source-1", "GitHub Issues")
+    source = _seed_source(workspace, RESOURCE_ID, "GitHub Issues")
 
     source.execute_search_query(
         "refunds", max_context_chars=2000, include_entity_data=False
@@ -1165,7 +1166,7 @@ def test_snippet_destination_search_still_requires_source_id(
     workspace = _make_workspace(monkeypatch)
     _patch_context_layer(monkeypatch)
     calls = _patch_search(monkeypatch, _SEARCH_RESPONSE)
-    destination = _seed_destination(workspace, "destination-1", SNOWFLAKE_DEFINITION_ID)
+    destination = _seed_destination(workspace, RESOURCE_ID, SNOWFLAKE_DEFINITION_ID)
 
     with pytest.raises(AirbyteLibInputError, match="`source_id`"):
         destination.execute_search_query(
@@ -1173,13 +1174,13 @@ def test_snippet_destination_search_still_requires_source_id(
         )
     destination.execute_search_query(
         "refunds",
-        streams=[{"stream_name": "issues", "source_id": "source-1"}],
+        streams=[{"stream_name": "issues", "source_id": RESOURCE_ID}],
         include_entity_data=False,
     )
 
     assert len(calls) == 1
     assert calls[0]["json"]["streams"] == [
-        {"stream_name": "issues", "source_id": "source-1", "fields": []}
+        {"stream_name": "issues", "source_id": RESOURCE_ID, "fields": []}
     ]
 
 
@@ -1235,7 +1236,7 @@ def test_search_parses_response_and_collects_index_errors(
     workspace = _make_workspace(monkeypatch)
     _patch_context_layer(monkeypatch)
     _patch_search(monkeypatch, _SEARCH_RESPONSE)
-    source = _seed_source(workspace, "source-1", "GitHub Issues")
+    source = _seed_source(workspace, RESOURCE_ID, "GitHub Issues")
 
     result = source.execute_search_query("refunds", search_type="keyword")  # type: ignore[arg-type]
 
@@ -1257,7 +1258,7 @@ def test_search_status_parses_response(monkeypatch: pytest.MonkeyPatch) -> None:
     workspace = _make_workspace(monkeypatch)
     _patch_context_layer(monkeypatch)
     _patch_search(monkeypatch, _SEARCH_STATUS_RESPONSE)
-    destination = _seed_destination(workspace, "destination-1", SNOWFLAKE_DEFINITION_ID)
+    destination = _seed_destination(workspace, RESOURCE_ID, SNOWFLAKE_DEFINITION_ID)
 
     result = destination.get_search_status()
 
@@ -1294,7 +1295,7 @@ def test_search_rejects_malformed_response(
     workspace = _make_workspace(monkeypatch)
     _patch_context_layer(monkeypatch)
     _patch_search(monkeypatch, payload)
-    source = _seed_source(workspace, "source-1", "GitHub Issues")
+    source = _seed_source(workspace, RESOURCE_ID, "GitHub Issues")
     args = ("refunds",) if method_name == "execute_search_query" else ()
 
     with pytest.raises(
@@ -1302,7 +1303,9 @@ def test_search_rejects_malformed_response(
     ) as exc_info:
         getattr(source, method_name)(*args)
 
-    assert (exc_info.value.context or {})["path"].startswith("/sources/source-1/search")
+    assert (exc_info.value.context or {})["path"].startswith(
+        f"/sources/{RESOURCE_ID}/search"
+    )
 
 
 @pytest.mark.parametrize(
@@ -1386,7 +1389,7 @@ def test_search_not_enabled_sets_organization_enablement_url(
     workspace = _make_workspace(monkeypatch)
     _patch_context_layer(monkeypatch)
     _patch_search(monkeypatch, {}, error=AirbyteCloudApiError(status_code=403))
-    source = _seed_source(workspace, "source-1", "GitHub Issues")
+    source = _seed_source(workspace, RESOURCE_ID, "GitHub Issues")
     source._enablement = ConnectorEnablement(  # noqa: SLF001
         enable_agent_access=False,
         enable_indexing=False,
@@ -1448,7 +1451,7 @@ def test_search_error_handling(
         {},
         error=AirbyteCloudApiError(status_code=status_code),
     )
-    source = _seed_source(workspace, "source-1", "GitHub Issues")
+    source = _seed_source(workspace, RESOURCE_ID, "GitHub Issues")
     args = ("refunds",) if method_name == "execute_search_query" else ()
 
     flag_patch = (
@@ -1469,7 +1472,7 @@ def test_search_error_handling(
         flag_mock.assert_not_called()
     if expected_exc is AirbyteExternalAccessNotEnabledError:
         assert isinstance(exc_info.value, AirbyteExternalAccessNotEnabledError)
-        assert exc_info.value.connector_id == "source-1"
+        assert exc_info.value.connector_id == RESOURCE_ID
         assert exc_info.value.connector_name == "GitHub Issues"
         assert "search_indexing" in (exc_info.value.guidance or "")
         assert exc_info.value.enablement_url == source.connector_url
@@ -1511,7 +1514,7 @@ def test_search_conflict_relays_cloud_detail(
     _patch_context_layer(monkeypatch)
     cloud_error = AirbyteCloudApiError(status_code=409, message=message)
     _patch_search(monkeypatch, {}, error=cloud_error)
-    source = _seed_source(workspace, "source-1", "GitHub Issues")
+    source = _seed_source(workspace, RESOURCE_ID, "GitHub Issues")
     args = ("refunds",) if method_name == "execute_search_query" else ()
 
     with (
@@ -1597,7 +1600,7 @@ def test_forbidden_recheck_uses_enablement(
         raise AirbyteCloudApiError(status_code=403)
 
     monkeypatch.setattr(agents_api_util, "make_cloud_agent_request", fake_request)
-    source = _seed_source(workspace, "source-1", "GitHub Issues")
+    source = _seed_source(workspace, RESOURCE_ID, "GitHub Issues")
     args = ("refunds",) if method_name == "execute_search_query" else ("issues",)
 
     expected_exc = (
@@ -1608,7 +1611,7 @@ def test_forbidden_recheck_uses_enablement(
     with pytest.raises(expected_exc):
         getattr(source, method_name)(*args)
 
-    assert seen_paths[1:] == ["/sources/source-1/enablement"]
+    assert seen_paths[1:] == [f"/sources/{RESOURCE_ID}/enablement"]
 
 
 _HIT = {"source_id": "source-1", "stream_name": "issues", "score": 0.5}
@@ -1732,7 +1735,7 @@ def test_forbidden_recheck_uses_enablement_outcome(
         return enablement_response
 
     monkeypatch.setattr(agents_api_util, "make_cloud_agent_request", fake_request)
-    destination = _seed_destination(workspace, "destination-1", SNOWFLAKE_DEFINITION_ID)
+    destination = _seed_destination(workspace, RESOURCE_ID, SNOWFLAKE_DEFINITION_ID)
     args = ("refunds",) if method_name == "execute_search_query" else ("issues",)
 
     for _ in range(2):
@@ -1760,7 +1763,7 @@ def test_forbidden_recheck_uses_enablement_outcome(
             assert "connector_type" not in guidance
             assert "have access" not in guidance
 
-    assert seen_paths.count("/destinations/destination-1/enablement") == (
+    assert seen_paths.count(f"/destinations/{RESOURCE_ID}/enablement") == (
         expected_enablement_calls
     )
 
@@ -1990,13 +1993,13 @@ def test_request_search_index_backfill_request_shape(
     workspace = _make_workspace(monkeypatch)
     _patch_context_layer(monkeypatch)
     calls = _patch_search(monkeypatch, _BACKFILL_RESPONSE)
-    connection = CloudConnection(workspace=workspace, connection_id="connection-1")
+    connection = CloudConnection(workspace=workspace, connection_id=RESOURCE_ID)
 
     connection.request_search_index_backfill(**kwargs)
 
     assert len(calls) == 1
     assert calls[0]["method"] == "POST"
-    assert calls[0]["url"].endswith("/api/v1/connections/connection-1/backfill")
+    assert calls[0]["url"].endswith(f"/api/v1/connections/{RESOURCE_ID}/backfill")
     assert calls[0]["json"] == expected_body
 
 
@@ -2006,7 +2009,7 @@ def test_request_search_index_backfill_parses_response(
     workspace = _make_workspace(monkeypatch)
     _patch_context_layer(monkeypatch)
     _patch_search(monkeypatch, _BACKFILL_RESPONSE)
-    connection = CloudConnection(workspace=workspace, connection_id="connection-1")
+    connection = CloudConnection(workspace=workspace, connection_id=RESOURCE_ID)
 
     result = connection.request_search_index_backfill(streams=["issues", "users"])
 
@@ -2055,7 +2058,7 @@ def test_request_search_index_backfill_rejects_malformed_response(
     workspace = _make_workspace(monkeypatch)
     _patch_context_layer(monkeypatch)
     _patch_search(monkeypatch, payload)
-    connection = CloudConnection(workspace=workspace, connection_id="connection-1")
+    connection = CloudConnection(workspace=workspace, connection_id=RESOURCE_ID)
 
     with pytest.raises(AirbyteCloudError, match="Malformed Airbyte Cloud backfill"):
         connection.request_search_index_backfill()
@@ -2067,7 +2070,7 @@ def test_request_search_index_backfill_requires_context_layer(
     workspace = _make_workspace(monkeypatch)
     _patch_context_layer(monkeypatch, available=False)
     calls = _patch_search(monkeypatch, _BACKFILL_RESPONSE)
-    connection = CloudConnection(workspace=workspace, connection_id="connection-1")
+    connection = CloudConnection(workspace=workspace, connection_id=RESOURCE_ID)
 
     with pytest.raises(AirbyteAgentsUnavailableError):
         connection.request_search_index_backfill()
@@ -2111,3 +2114,63 @@ def test_search_status_parses_failed_backfill() -> None:
     assert backfill.failed_at == datetime(2026, 10, 16, 11, 5, tzinfo=timezone.utc)
     assert backfill.cancelled_at is None
     assert backfill.completed_at is None
+
+
+@pytest.mark.parametrize(
+    ("function", "parameter", "kwargs"),
+    [
+        pytest.param(
+            agents_api_util.execute_cloud_connector_action,
+            "connector_id",
+            {"connector_type": ConnectorType.SOURCE, "request_body": {}},
+            id="execute_cloud_connector_action",
+        ),
+        pytest.param(
+            agents_api_util.execute_cloud_connector_search,
+            "connector_id",
+            {"connector_type": ConnectorType.SOURCE, "request_body": {}},
+            id="execute_cloud_connector_search",
+        ),
+        pytest.param(
+            agents_api_util.get_cloud_connector_search_status,
+            "connector_id",
+            {"connector_type": ConnectorType.SOURCE},
+            id="get_cloud_connector_search_status",
+        ),
+        pytest.param(
+            agents_api_util.get_cloud_connector_enablement,
+            "connector_id",
+            {"connector_type": ConnectorType.SOURCE},
+            id="get_cloud_connector_enablement",
+        ),
+        pytest.param(
+            agents_api_util.request_cloud_connection_search_index_backfill,
+            "connection_id",
+            {"request_body": {}},
+            id="request_cloud_connection_search_index_backfill",
+        ),
+        pytest.param(
+            agents_api_util.read_cloud_skill_docs,
+            "workspace_id",
+            {"skill_id": "skill"},
+            id="read_cloud_skill_docs",
+        ),
+    ],
+)
+def test_cloud_agent_requests_validate_resource_ids(
+    monkeypatch: pytest.MonkeyPatch,
+    function: Any,
+    parameter: str,
+    kwargs: dict[str, Any],
+) -> None:
+    """Each Cloud agent request rejects a non-UUID resource ID before any HTTP call."""
+    monkeypatch.setattr(
+        requests, "request", Mock(side_effect=AssertionError("Unexpected HTTP call"))
+    )
+
+    with pytest.raises(AirbyteLibInputError, match=f"`{parameter}` must be a UUID."):
+        function(
+            **kwargs,
+            **{parameter: "not-a-uuid"},
+            credentials=_AirbyteCredentials.from_auth(bearer_token="token"),
+        )
