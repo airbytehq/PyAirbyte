@@ -32,6 +32,7 @@ _MAX_MANIFEST_DIFF_LABEL = (
 _MAX_MANIFEST_DIFF_CHANGED_LINES = 512
 _MAX_MANIFEST_DIFF_MATCH_PAIRS = 1_000_000
 _SEQUENCE_MATCHER_AUTOJUNK_MIN_LINES = 200
+_UNIFIED_DIFF_FILE_HEADER_LINES = 2
 _SECRETS_MASK = "**********"
 """Placeholder Cloud returns instead of a stored secret value."""
 CONNECTOR_BUILDER_TEST_DESTINATION_NAME = "Connector Builder Test (No-op)"
@@ -83,35 +84,48 @@ def build_manifest_diff(previous_text: str, saved_text: str) -> str:
         return _manifest_diff_omitted(f"a draft rendering exceeds {_MAX_INLINE_MANIFEST_LABEL}")
     previous_lines = previous_text.splitlines(keepends=True)
     saved_lines = saved_text.splitlines(keepends=True)
+    if _estimate_manifest_diff_match_pairs(previous_lines, saved_lines) > (
+        _MAX_MANIFEST_DIFF_MATCH_PAIRS
+    ):
+        return _manifest_diff_omitted("the drafts have too many possible line matches to compare")
+
+    diff_lines: list[str] = []
+    changed_lines = diff_bytes = 0
+    for index, line in enumerate(
+        difflib.unified_diff(previous_lines, saved_lines, fromfile="previous", tofile="saved")
+    ):
+        if index >= _UNIFIED_DIFF_FILE_HEADER_LINES and line.startswith(("+", "-")):
+            changed_lines += 1
+            if changed_lines > _MAX_MANIFEST_DIFF_CHANGED_LINES:
+                return _manifest_diff_omitted(
+                    f"more than {_MAX_MANIFEST_DIFF_CHANGED_LINES:,} lines were added or removed"
+                )
+        diff_bytes += len(line.encode())
+        if diff_bytes > _MAX_MANIFEST_DIFF_BYTES:
+            return _manifest_diff_omitted(f"the diff exceeds {_MAX_MANIFEST_DIFF_LABEL}")
+        diff_lines.append(line)
+    return "".join(diff_lines)
+
+
+def _estimate_manifest_diff_match_pairs(previous_lines: list[str], saved_lines: list[str]) -> int:
+    """Estimate comparison cost, not the number of changed lines.
+
+    This approximates `SequenceMatcher`'s autojunk popularity rule, a CPython
+    implementation detail, so it is a heuristic rather than a runtime guarantee.
+    """
     previous_counts = Counter(previous_lines)
     saved_counts = Counter(saved_lines)
-    changed_lines = (previous_counts - saved_counts).total() + (
-        saved_counts - previous_counts
-    ).total()
-    if changed_lines > _MAX_MANIFEST_DIFF_CHANGED_LINES:
-        return _manifest_diff_omitted(
-            f"more than {_MAX_MANIFEST_DIFF_CHANGED_LINES:,} lines were added or removed"
-        )
-    # Match SequenceMatcher's popularity cutoff so common boilerplate doesn't consume the budget.
     saved_line_count = len(saved_lines)
     max_frequency = (
         saved_line_count // 100 + 1
         if saved_line_count >= _SEQUENCE_MATCHER_AUTOJUNK_MIN_LINES
         else saved_line_count
     )
-    match_pairs = sum(
+    return sum(
         previous_counts[line] * frequency
         for line, frequency in saved_counts.items()
         if frequency <= max_frequency
     )
-    if match_pairs > _MAX_MANIFEST_DIFF_MATCH_PAIRS:
-        return _manifest_diff_omitted("the drafts have too many possible line matches to compare")
-    diff = "".join(
-        difflib.unified_diff(previous_lines, saved_lines, fromfile="previous", tofile="saved")
-    )
-    if len(diff.encode()) > _MAX_MANIFEST_DIFF_BYTES:
-        return _manifest_diff_omitted(f"the diff exceeds {_MAX_MANIFEST_DIFF_LABEL}")
-    return diff
 
 
 def _manifest_diff_omitted(reason: str) -> str:

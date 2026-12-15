@@ -524,7 +524,7 @@ def test_update_draft_manifest_yaml_skips_diff_for_large_rendering(
     )
 
     assert len(store["saved"]) == 1
-    assert "Diff omitted because a draft rendering exceeds 2 MiB" in result
+    assert "Diff omitted because a draft rendering exceeds" in result
     unified_diff.assert_not_called()
 
 
@@ -535,7 +535,7 @@ def test_update_draft_manifest_yaml_skips_diff_for_large_rendering(
         pytest.param(
             "name: new\n",
             40,
-            "Diff omitted because the diff exceeds 64 KiB",
+            "Diff omitted because the diff exceeds",
             id="diff-limit",
         ),
         pytest.param("name: old\n", 100, "", id="no-change"),
@@ -562,19 +562,51 @@ def test_update_draft_manifest_yaml_bounds_diff(
         assert result == ""
 
 
-def test_build_manifest_diff_skips_large_changed_line_count(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    previous = "name: sample\n" + "  - first\n" * 300
-    saved = "name: sample\n" + "  - second\n" * 300
-    unified_diff = MagicMock(side_effect=AssertionError("Unexpected diff generation"))
-    monkeypatch.setattr(_util.difflib, "unified_diff", unified_diff)
+def test_build_manifest_diff_displays_configured_byte_limit() -> None:
+    limit = _util._MAX_MANIFEST_DIFF_BYTES
 
+    result = build_manifest_diff("name: old\n", "name: " + "x" * limit + "\n")
+
+    assert (
+        f"Diff omitted because the diff exceeds {limit // 1024} KiB ({limit:,} UTF-8 bytes)."
+        in result
+    )
+
+
+@pytest.mark.parametrize(
+    ("previous", "saved"),
+    [
+        pytest.param(
+            "name: sample\n" + "  - first\n" * 300,
+            "name: sample\n" + "  - second\n" * 300,
+            id="replacement",
+        ),
+        pytest.param(
+            "streams:\n" + "".join(f"  - stream_{i:03d}\n" for i in range(600)),
+            "streams:\n"
+            + "".join(f"  - stream_{i:03d}\n" for i in (*range(300, 600), *range(300))),
+            id="reorder",
+        ),
+    ],
+)
+def test_build_manifest_diff_skips_large_changed_line_count(
+    previous: str, saved: str
+) -> None:
     result = build_manifest_diff(previous, saved)
 
     assert "Diff omitted because more than 512 lines were added or removed." in result
     assert "`get_connector_builder_draft_manifest`" in result
-    unified_diff.assert_not_called()
+
+
+def test_build_manifest_diff_excludes_file_headers_from_changed_line_count() -> None:
+    previous = "streams:\n" + "  - first\n" * 256
+    saved = "streams:\n" + "  - second\n" * 256
+
+    diff = build_manifest_diff(previous, saved)
+
+    assert diff.startswith("--- previous\n+++ saved\n")
+    assert diff.count("-  - first\n") == 256
+    assert diff.count("+  - second\n") == 256
 
 
 def test_build_manifest_diff_skips_too_many_possible_line_matches(
@@ -663,7 +695,7 @@ def test_update_draft_manifest_yaml_without_draft_requires_replace_full(
         pytest.param(
             "streams: []\nname: replacement\n",
             64,
-            "cannot exceed 2 MiB",
+            "Inline connector manifests cannot exceed",
             id="oversized",
         ),
     ],
@@ -746,7 +778,9 @@ def test_inline_manifest_size_limit_uses_utf8_bytes(
     )
     monkeypatch.setattr(_util, "_InlineManifestLoader", loader)
 
-    with pytest.raises(AirbyteLibInputError, match="cannot exceed 2 MiB"):
+    with pytest.raises(
+        AirbyteLibInputError, match="Inline connector manifests cannot exceed"
+    ):
         parse_manifest_yaml(oversized)
 
     path = tmp_path / "manifest.yaml"
