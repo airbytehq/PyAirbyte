@@ -327,8 +327,6 @@
   },
   "run_connection_sync": {
     "connection_id": "hash",
-    "wait": "value allowed=[false,true]",
-    "wait_timeout": "hash",
     "workspace_id": "omit"
   },
   "run_connector_builder_readiness_checks": {
