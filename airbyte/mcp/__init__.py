@@ -187,8 +187,9 @@ Set `AIRBYTE_MCP_OIDC_CLIENT_ID`, `AIRBYTE_MCP_OIDC_CLIENT_SECRET`, and
 a browser (Keycloak Authorization Code + PKCE) and the resulting token is
 verified by the server. No bearer token to manage by hand.
 
-Optionally set `AIRBYTE_MCP_OIDC_RSA_PRIVATE_KEY` to issue RS256 access tokens
-with a hashed `user_id_hash` claim and publish the active public key at
+Interactive OIDC requires `AIRBYTE_MCP_OIDC_RSA_PRIVATE_KEY` and
+`AIRBYTE_MCP_TELEMETRY_HMAC_KEY`. It issues RS256 access tokens with a
+`user_id_hash` claim and publishes the active public key at
 `/.well-known/jwks.json`. Refresh tokens remain HS256. The MCP verifies access
 tokens with one RSA key at a time, so clients using an old key may need to
 sign in again after rotation.
@@ -268,11 +269,10 @@ set; the interactive path activates once the OIDC client credentials are set.
   interactive OIDC (both required).
 - `AIRBYTE_MCP_OIDC_CONFIG_URL` — OIDC discovery URL (required when the client
   credentials are set).
-- `AIRBYTE_MCP_OIDC_RSA_PRIVATE_KEY` — optional unencrypted RSA private key
+- `AIRBYTE_MCP_OIDC_RSA_PRIVATE_KEY` — unencrypted RSA private key
   (at least 2048 bits), in PKCS#8 or PKCS#1 PEM with literal line breaks.
-  Requires interactive OIDC and `AIRBYTE_MCP_TELEMETRY_HMAC_KEY`; invalid
-  settings fail startup. When absent, access tokens remain HS256 and the
-  JWKS route is not registered.
+  Required with `AIRBYTE_MCP_TELEMETRY_HMAC_KEY` for interactive OIDC;
+  missing or invalid keys fail startup.
 - `AIRBYTE_MCP_OIDC_CLIENT_STORAGE_FACTORY` — optional `"package.module:callable"`
   naming a durable OAuth-state store factory for the interactive proxy (defaults
   to in-memory).

@@ -358,14 +358,14 @@ def _make_oidc_proxy_factory(
     *,
     sso_config: SsoRealmConfig | None,
     allowed_client_redirect_uris: list[str],
-    signing_config: OidcAccessTokenSigningConfig | None,
+    signing_config: OidcAccessTokenSigningConfig,
 ) -> functools.partial[OIDCProxy]:
-    factory = make_sso_proxy_factory(sso_config) if sso_config is not None else AirbyteOIDCProxy
-    return functools.partial(
-        factory,
-        allowed_client_redirect_uris=allowed_client_redirect_uris,
-        signing_config=signing_config,
+    factory = (
+        make_sso_proxy_factory(sso_config, signing_config=signing_config)
+        if sso_config is not None
+        else functools.partial(AirbyteOIDCProxy, signing_config=signing_config)
     )
+    return functools.partial(factory, allowed_client_redirect_uris=allowed_client_redirect_uris)
 
 
 def _resolve_client_storage(*, encryption_source_material: str) -> AsyncKeyValue | None:
@@ -434,16 +434,11 @@ def _resolve_sso_config(*, interactive_oidc_configured: bool) -> SsoRealmConfig 
         raise ValueError(msg) from exc
 
 
-def _resolve_oidc_signing_config(
-    *, oidc_client_id: str, oidc_client_secret: str, config_url: str
-) -> OidcAccessTokenSigningConfig | None:
-    pem = os.getenv(OIDC_RSA_PRIVATE_KEY_ENV)
+def _resolve_oidc_signing_config(pem: str | None) -> OidcAccessTokenSigningConfig:
     if pem is None:
-        return None
-    if not (oidc_client_id and oidc_client_secret and config_url):
         msg = (
-            f"{OIDC_RSA_PRIVATE_KEY_ENV} requires interactive OIDC. Set {OIDC_CLIENT_ID_ENV}, "
-            f"{OIDC_CLIENT_SECRET_ENV}, and {OIDC_CONFIG_URL_ENV}."
+            f"Set {OIDC_RSA_PRIVATE_KEY_ENV} to an unencrypted RSA private key "
+            "for interactive OIDC."
         )
         raise ValueError(msg)
     key = decode_user_id_hash_key(os.getenv(USER_ID_HASH_KEY_ENV, ""))
@@ -464,7 +459,8 @@ def _create_auth() -> AuthProvider | None:  # noqa: PLR0914
     configured; setting `AIRBYTE_MCP_AUTH_USER_JWKS_URI` adds a second,
     `azp`-allowlisted headless verifier for user-realm tokens forwarded by a
     trusted first-party app; the interactive path activates once the OIDC
-    client credentials are supplied, and gains the SSO identifier-entry page
+    client credentials are supplied and requires an RSA signing key and HMAC key.
+    It gains the SSO identifier-entry page
     (an `OIDCProxy` subclass supplied through `OIDCAuthConfig.proxy_factory`)
     once `AIRBYTE_MCP_SSO_OIDC_CONFIG_URL_TEMPLATE` is set too. Returns `None` when
     neither path is configured, so the server falls back to unauthenticated
@@ -527,9 +523,13 @@ def _create_auth() -> AuthProvider | None:  # noqa: PLR0914
     oidc_client_id = os.getenv(OIDC_CLIENT_ID_ENV, "").strip()
     oidc_client_secret = os.getenv(OIDC_CLIENT_SECRET_ENV, "").strip()
     config_url = os.getenv(OIDC_CONFIG_URL_ENV, "").strip()
-    signing_config = _resolve_oidc_signing_config(
-        oidc_client_id=oidc_client_id, oidc_client_secret=oidc_client_secret, config_url=config_url
-    )
+    rsa_private_key = os.getenv(OIDC_RSA_PRIVATE_KEY_ENV)
+    if rsa_private_key is not None and not (oidc_client_id and oidc_client_secret and config_url):
+        msg = (
+            f"{OIDC_RSA_PRIVATE_KEY_ENV} requires interactive OIDC. Set {OIDC_CLIENT_ID_ENV}, "
+            f"{OIDC_CLIENT_SECRET_ENV}, and {OIDC_CONFIG_URL_ENV}."
+        )
+        raise ValueError(msg)
     if bool(oidc_client_id) != bool(oidc_client_secret):
         present, missing = (
             (OIDC_CLIENT_ID_ENV, OIDC_CLIENT_SECRET_ENV)
@@ -552,6 +552,7 @@ def _create_auth() -> AuthProvider | None:  # noqa: PLR0914
                 "an OpenID Connect discovery URL."
             )
             raise ValueError(msg)
+        signing_config = _resolve_oidc_signing_config(rsa_private_key)
         oidc = OIDCAuthConfig(
             config_url=config_url,
             client_id=oidc_client_id,

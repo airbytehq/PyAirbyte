@@ -498,9 +498,7 @@ def test_create_auth_activates_oidc_when_credentials_present(
 ) -> None:
     """OIDC client id + secret + discovery URL activate the interactive path."""
     _clear_all_auth_env(monkeypatch)
-    monkeypatch.setenv(server.OIDC_CLIENT_ID_ENV, "cid")
-    monkeypatch.setenv(server.OIDC_CLIENT_SECRET_ENV, "csecret")
-    monkeypatch.setenv(server.OIDC_CONFIG_URL_ENV, "https://idp.example/.well-known")
+    _set_interactive_oidc_env(monkeypatch)
     captured = _capture_build_mcp_auth(monkeypatch)
     server._create_auth()
 
@@ -528,9 +526,7 @@ def test_create_auth_oidc_defers_consent_to_the_idp(
     an existing browser session and skipping its page too.
     """
     _clear_all_auth_env(monkeypatch)
-    monkeypatch.setenv(server.OIDC_CLIENT_ID_ENV, "cid")
-    monkeypatch.setenv(server.OIDC_CLIENT_SECRET_ENV, "csecret")
-    monkeypatch.setenv(server.OIDC_CONFIG_URL_ENV, "https://idp.example/.well-known")
+    _set_interactive_oidc_env(monkeypatch)
     captured = _capture_build_mcp_auth(monkeypatch)
     server._create_auth()
 
@@ -618,9 +614,7 @@ def test_create_auth_injects_resolved_storage_on_oidc(monkeypatch: MonkeyPatch) 
     """The resolved storage object is passed through to `OIDCAuthConfig.client_storage`."""
     _STORAGE_FACTORY_CALLS.clear()
     _clear_all_auth_env(monkeypatch)
-    monkeypatch.setenv(server.OIDC_CLIENT_ID_ENV, "cid")
-    monkeypatch.setenv(server.OIDC_CLIENT_SECRET_ENV, "csecret")
-    monkeypatch.setenv(server.OIDC_CONFIG_URL_ENV, "https://idp.example/.well-known")
+    _set_interactive_oidc_env(monkeypatch)
     monkeypatch.setenv(
         server.OIDC_CLIENT_STORAGE_FACTORY_ENV,
         f"{__name__}:_fake_store_factory",
@@ -640,13 +634,18 @@ _SSO_TEMPLATE = (
 )
 
 
-def _set_interactive_oidc_env(monkeypatch: MonkeyPatch) -> None:
+def _set_interactive_oidc_env(
+    monkeypatch: MonkeyPatch, *, with_signing: bool = True
+) -> None:
     monkeypatch.setenv(server.OIDC_CLIENT_ID_ENV, "cid")
     monkeypatch.setenv(server.OIDC_CLIENT_SECRET_ENV, "csecret")
     monkeypatch.setenv(server.OIDC_CONFIG_URL_ENV, "https://idp.example/.well-known")
+    if with_signing:
+        monkeypatch.setenv(server.OIDC_RSA_PRIVATE_KEY_ENV, _rsa_private_key_pem())
+        monkeypatch.setenv(server.USER_ID_HASH_KEY_ENV, _ENCODED_HASH_KEY)
 
 
-def test_create_auth_without_sso_template_builds_stock_proxy(
+def test_create_auth_without_sso_template_builds_signing_proxy(
     monkeypatch: MonkeyPatch,
 ) -> None:
     """Without a template, the proxy validates redirects without SSO routing."""
@@ -708,6 +707,25 @@ def test_create_auth_blank_sso_template_is_unset(monkeypatch: MonkeyPatch) -> No
 _ENCODED_HASH_KEY = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
 
 
+@functools.cache
+def _rsa_private_key_pem() -> str:
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    return key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()).decode()
+
+
+@pytest.mark.parametrize("with_sso", [False, True], ids=["oidc", "sso"])
+def test_create_auth_requires_rsa_private_key(
+    monkeypatch: MonkeyPatch, with_sso: bool
+) -> None:
+    _clear_all_auth_env(monkeypatch)
+    _set_interactive_oidc_env(monkeypatch, with_signing=False)
+    monkeypatch.setenv(server.USER_ID_HASH_KEY_ENV, _ENCODED_HASH_KEY)
+    if with_sso:
+        monkeypatch.setenv(server.SSO_OIDC_CONFIG_URL_TEMPLATE_ENV, _SSO_TEMPLATE)
+    with pytest.raises(ValueError, match=server.OIDC_RSA_PRIVATE_KEY_ENV):
+        server._create_auth()
+
+
 @pytest.fixture(scope="module")
 def rsa_private_key() -> rsa.RSAPrivateKey:
     return rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -728,7 +746,7 @@ def test_create_auth_rsa_factory(
     proxy_class: type[AirbyteOIDCProxy],
 ) -> None:
     _clear_all_auth_env(monkeypatch)
-    _set_interactive_oidc_env(monkeypatch)
+    _set_interactive_oidc_env(monkeypatch, with_signing=False)
     if sso:
         monkeypatch.setenv(server.SSO_OIDC_CONFIG_URL_TEMPLATE_ENV, _SSO_TEMPLATE)
     pem = rsa_private_key.private_bytes(
@@ -772,7 +790,7 @@ def test_invalid_rsa_settings_fail_startup(
 ) -> None:
     _clear_all_auth_env(monkeypatch)
     if failure != "no-oidc":
-        _set_interactive_oidc_env(monkeypatch)
+        _set_interactive_oidc_env(monkeypatch, with_signing=False)
     key: rsa.RSAPrivateKey | ec.EllipticCurvePrivateKey = rsa_private_key
     if failure == "ec":
         key = ec.generate_private_key(ec.SECP256R1())

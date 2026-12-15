@@ -253,7 +253,7 @@ def test_openai_apps_challenge_serves_configured_token(
     assert response.text == "challenge-token-123"
 
 
-def test_jwks_is_not_served_without_rsa_signing() -> None:
+def test_jwks_is_not_served_without_interactive_oidc() -> None:
     assert asyncio.run(_get("/.well-known/jwks.json")).status_code == 404
 
 

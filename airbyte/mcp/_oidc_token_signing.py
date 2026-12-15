@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Airbyte, Inc., all rights reserved.
-"""Optional asymmetric signing for OAuth proxy access tokens."""
+"""Asymmetric signing for OAuth proxy access tokens."""
 
 from __future__ import annotations
 
@@ -218,43 +218,37 @@ class _Grant:
 
 
 class AirbyteOidcProxy(OIDCProxy):
-    """OIDC proxy with optional RSA access-token signing."""
+    """OIDC proxy with RSA access-token signing."""
 
     def __init__(
         self,
         *,
-        signing_config: OidcAccessTokenSigningConfig | None = None,
+        signing_config: OidcAccessTokenSigningConfig,
         **oidc_kwargs: Any,  # noqa: ANN401
     ) -> None:
-        if signing_config is not None:
-            _check_fastmcp_compatibility()
+        _check_fastmcp_compatibility()
         self._signing_config = signing_config
         self._signing_grant: ContextVar[_Grant | None] = ContextVar(
             "mcp_oidc_signing_grant", default=None
         )
         super().__init__(**oidc_kwargs)
-        if signing_config is not None:
-            _check_fastmcp_compatibility(proxy=self)
+        _check_fastmcp_compatibility(proxy=self)
 
     def set_mcp_path(self, mcp_path: str | None) -> None:
         """Use FastMCP's advertised issuer and audience for the RSA tokens."""
         super().set_mcp_path(mcp_path)
-        if self._signing_config is not None:
-            issuer = self.jwt_issuer
-            self._jwt_issuer = Rs256AccessTokenIssuer(
-                issuer.issuer, issuer.audience, self._jwt_signing_key, self._signing_config
-            )
+        issuer = self.jwt_issuer
+        self._jwt_issuer = Rs256AccessTokenIssuer(
+            issuer.issuer, issuer.audience, self._jwt_signing_key, self._signing_config
+        )
 
     def get_routes(self, mcp_path: str | None = None) -> list[Route]:
-        """Expose the active public key alongside the OAuth routes when configured."""
+        """Expose the active public key alongside the OAuth routes."""
         routes = super().get_routes(mcp_path)
-        if self._signing_config is not None:
-            routes.append(Route("/.well-known/jwks.json", self._jwks, methods=["GET"]))
+        routes.append(Route("/.well-known/jwks.json", self._jwks, methods=["GET"]))
         return routes
 
     async def _jwks(self, _request: Request) -> JSONResponse:
-        if self._signing_config is None:
-            return JSONResponse({"keys": []}, status_code=404)
         return JSONResponse({"keys": [self._signing_config.public_jwk]})
 
     async def _verified_digest(self, idp_tokens: dict[str, Any], *, key: bytes) -> str:
@@ -269,8 +263,6 @@ class AirbyteOidcProxy(OIDCProxy):
         self, client: OAuthClientInformationFull, authorization_code: AuthorizationCode
     ) -> OAuthToken:
         """Validate identity before FastMCP stores the upstream grant."""
-        if self._signing_config is None:
-            return await super().exchange_authorization_code(client, authorization_code)
         code = await self._code_store.get(key=authorization_code.code)
         if code is None:
             return await super().exchange_authorization_code(client, authorization_code)
@@ -290,8 +282,6 @@ class AirbyteOidcProxy(OIDCProxy):
         self, client: OAuthClientInformationFull, refresh_token: RefreshToken, scopes: list[str]
     ) -> OAuthToken:
         """Require a verified identity from the fresh IdP response."""
-        if self._signing_config is None:
-            return await super().exchange_refresh_token(client, refresh_token, scopes)
         grant = self._signing_grant.set(_Grant(refresh=True))
         try:
             return await super().exchange_refresh_token(client, refresh_token, scopes)
@@ -303,7 +293,7 @@ class AirbyteOidcProxy(OIDCProxy):
     def _create_upstream_oauth_client(self) -> AsyncOAuth2Client:
         client = super()._create_upstream_oauth_client()
         grant = self._signing_grant.get()
-        if self._signing_config is None or grant is None or not grant.refresh:
+        if grant is None or not grant.refresh:
             return client
         active_grant: _Grant = grant
         key = self._signing_config.user_hash_key
@@ -319,8 +309,9 @@ class AirbyteOidcProxy(OIDCProxy):
         client.refresh_token = validated_refresh  # type: ignore[method-assign]
         return client
 
-    async def _extract_upstream_claims(self, idp_tokens: dict[str, Any]) -> dict[str, Any] | None:
-        if self._signing_config is None:
-            return await super()._extract_upstream_claims(idp_tokens)
+    async def _extract_upstream_claims(
+        self,
+        idp_tokens: dict[str, Any],  # noqa: ARG002
+    ) -> dict[str, Any] | None:
         grant = self._signing_grant.get()
         return {_HASH_CLAIM: grant.digest} if grant is not None else None

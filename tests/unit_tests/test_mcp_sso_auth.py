@@ -686,6 +686,7 @@ def _proxy_kwargs(**overrides: Any) -> dict[str, Any]:
         "extra_authorize_params": {"prompt": "consent"},
         "enable_cimd": False,
         "forward_resource": False,
+        "signing_config": _signing_config(),
     }
     kwargs.update(overrides)
     return kwargs
@@ -810,6 +811,11 @@ def test_redirect_policy_on_auth_routes(
     monkeypatch.setenv(server.OIDC_CLIENT_ID_ENV, CLIENT_ID)
     monkeypatch.setenv(server.OIDC_CLIENT_SECRET_ENV, CLIENT_SECRET)
     monkeypatch.setenv(server.OIDC_CONFIG_URL_ENV, DEFAULT_CONFIG_URL)
+    monkeypatch.setenv(server.OIDC_RSA_PRIVATE_KEY_ENV, _signing_pem())
+    monkeypatch.setenv(
+        server.USER_ID_HASH_KEY_ENV,
+        base64.urlsafe_b64encode(_HASH_KEY).decode().rstrip("="),
+    )
     if with_sso:
         monkeypatch.setenv(server.SSO_OIDC_CONFIG_URL_TEMPLATE_ENV, TEMPLATE)
     else:
@@ -927,7 +933,7 @@ def test_proxy_rejects_custom_token_verifier(monkeypatch: MonkeyPatch) -> None:
 
 def test_proxy_factory_plugs_into_build_mcp_auth(monkeypatch: MonkeyPatch) -> None:
     _patch_default_discovery(monkeypatch)
-    factory = sso.make_sso_proxy_factory(_config())
+    factory = sso.make_sso_proxy_factory(_config(), signing_config=_signing_config())
     assert isinstance(factory, functools.partial)
     assert factory.func is sso.AirbyteSsoOidcProxy
     auth = build_mcp_auth(
@@ -1349,13 +1355,24 @@ _OAUTH_IDENTITY_ERROR = {
 }
 
 
+@functools.cache
+def _signing_pem() -> str:
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    return key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()).decode()
+
+
+@functools.cache
+def _signing_config() -> OidcAccessTokenSigningConfig:
+    return OidcAccessTokenSigningConfig.from_pem(
+        _signing_pem(),
+        user_hash_key=_HASH_KEY,
+        env_name=server.OIDC_RSA_PRIVATE_KEY_ENV,
+    )
+
+
 @pytest.fixture(scope="module")
 def signing_config() -> OidcAccessTokenSigningConfig:
-    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    pem = key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()).decode()
-    return OidcAccessTokenSigningConfig.from_pem(
-        pem, user_hash_key=_HASH_KEY, env_name="AIRBYTE_MCP_OIDC_RSA_PRIVATE_KEY"
-    )
+    return _signing_config()
 
 
 @pytest.fixture(scope="module")
@@ -1994,10 +2011,11 @@ def test_transparent_refresh_uses_the_issuing_realm(
 
 def test_refresh_token_exchange_uses_the_issuing_realm(
     monkeypatch: MonkeyPatch,
+    idp_key: RSAKey,
 ) -> None:
     proxy = _make_proxy(monkeypatch)
     proxy.get_routes("/mcp")  # initializes the JWT issuer
-    fake = _install_fake_upstream(monkeypatch, proxy, _issuer("acme"))
+    fake = _stub_signed_idp(monkeypatch, idp_key, _issuer("acme"))
 
     async def scenario() -> list[dict[str, Any]]:
         await proxy.register_client(

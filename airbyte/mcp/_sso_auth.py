@@ -1358,11 +1358,11 @@ class AirbyteSsoOidcProxy(AirbyteOIDCProxy):
 
 
 def make_sso_proxy_factory(
-    config: SsoRealmConfig, *, signing_config: OidcAccessTokenSigningConfig | None = None
+    config: SsoRealmConfig, *, signing_config: OidcAccessTokenSigningConfig
 ) -> Callable[..., OIDCProxy]:
     """Return the `OIDCAuthConfig.proxy_factory` that builds an `AirbyteSsoOidcProxy`.
 
     `build_mcp_auth` calls the factory with the standard `OIDCProxy` keyword
-    arguments; the partial binds `sso_config`.
+    arguments; the partial binds the SSO and signing configurations.
     """
     return functools.partial(AirbyteSsoOidcProxy, sso_config=config, signing_config=signing_config)
