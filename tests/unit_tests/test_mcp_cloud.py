@@ -1294,6 +1294,48 @@ def test_list_cloud_sync_jobs_includes_duration_and_last_updated_at(
     assert result.jobs[1].last_updated_at is None
 
 
+def test_run_connection_sync_schema_excludes_wait_args() -> None:
+    """The tool advertises submitting a sync without waiting for completion."""
+    from airbyte.mcp import server
+
+    registered_tool = asyncio.run(server.app.get_tool("run_connection_sync"))
+
+    assert registered_tool is not None
+    properties = registered_tool.parameters["properties"]
+    assert "connection_id" in properties
+    assert "wait" not in properties
+    assert "wait_timeout" not in properties
+    description = registered_tool.description or ""
+    assert "get_connection_sync_status" in description
+    assert "wait=True" not in description
+
+
+def test_run_connection_sync_starts_without_waiting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The tool submits a sync and returns its job information without polling."""
+    sync_result = SimpleNamespace(
+        job_id=42,
+        job_url="https://cloud.airbyte.com/jobs/42",
+        get_job_status=MagicMock(),
+    )
+    connection = SimpleNamespace(run_sync=MagicMock(return_value=sync_result))
+    _patch_sync_status_workspace(monkeypatch, connection)
+
+    result = cloud_mcp.run_connection_sync(
+        ctx=cast(Context, object()),
+        connection_id="connection-1",
+        workspace_id=None,
+    )
+
+    connection.run_sync.assert_called_once_with(wait=False)
+    sync_result.get_job_status.assert_not_called()
+    assert (
+        result
+        == "Sync started. Job ID is '42' and job URL is: https://cloud.airbyte.com/jobs/42"
+    )
+
+
 def test_get_cloud_sync_status_includes_duration_and_last_updated_at(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
