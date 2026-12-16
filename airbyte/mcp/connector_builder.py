@@ -245,7 +245,8 @@ def create_connector_builder_project(
         Field(
             description=(
                 "Optional initial draft. Full YAML contents of the declarative (low-code) "
-                "connector manifest: the file's text, not a filename or path."
+                "connector manifest: the file's text, not a filename or path. "
+                "Maximum 2 MiB of UTF-8 text."
             ),
             default=None,
         ),
@@ -348,7 +349,7 @@ def update_connector_builder_manifest_text(
                 "`replace_full`: `new_text` is the whole manifest. "
                 "`replace_text`: replace the single exact match of `old_text`; fails if "
                 "`old_text` matches zero or several places (add surrounding text to make it "
-                "unique). `replace_all`: replace every exact match of `old_text`."
+                "unique)."
             ),
         ),
     ],
@@ -405,8 +406,10 @@ def update_connector_builder_manifest_text(
     """Edit and save a Connector Builder project's draft manifest. Does not publish anything.
 
     Text edits match against `draft_manifest_yaml` from `get_connector_builder_draft_manifest`.
-    Returns a unified diff from the previous text to the saved text; base later edits on the
-    saved text.
+    The resulting manifest must not exceed 2 MiB of UTF-8 text.
+    Returns a unified diff from the previous text to the saved text, or a message if the
+    renderings, changed-line count, possible line matches, or diff exceeds its limit.
+    Base later edits on the saved text.
     """
     workspace: CloudWorkspace = _get_cloud_workspace(ctx, workspace_id)
     project = workspace.get_connector_builder_project(

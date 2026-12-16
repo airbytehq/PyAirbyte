@@ -34,6 +34,7 @@ from airbyte._util.meta import (
     get_cloud_api_analytic_source,
     is_mcp_mode,
 )
+from airbyte._util.resource_ids import validate_resource_id
 from airbyte.constants import CLOUD_API_ROOT, CLOUD_CONFIG_API_ROOT, CLOUD_CONFIG_API_ROOT_ENV_VAR
 from airbyte.exceptions import (
     AirbyteCloudApiError,
@@ -397,6 +398,7 @@ def get_workspace(
     bearer_token: SecretString | None,
 ) -> models.WorkspaceResponse:
     """Get a workspace object."""
+    validate_resource_id(workspace_id, parameter="workspace_id")
     airbyte_instance = get_airbyte_server_instance(
         api_root=api_root,
         client_id=client_id,
@@ -484,6 +486,7 @@ def rename_workspace(
     bearer_token: SecretString | None,
 ) -> models.WorkspaceResponse:
     """Rename a workspace."""
+    validate_resource_id(workspace_id, parameter="workspace_id")
     airbyte_instance = get_airbyte_server_instance(
         api_root=api_root,
         client_id=client_id,
@@ -547,6 +550,7 @@ def permanently_delete_workspace(
             the safety requirements.
         AirbyteWorkspaceNotEmptyError: If the workspace contains connections.
     """
+    validate_resource_id(workspace_id, parameter="workspace_id")
     if delete_guard:
         if workspace_name is None:
             workspace_info = get_workspace(
@@ -990,6 +994,7 @@ def get_connection(
     bearer_token: SecretString | None,
 ) -> models.ConnectionResponse:
     """Get a connection, optionally refusing fallback decoding that drops stream mappers."""
+    validate_resource_id(connection_id, parameter="connection_id")
     _ = workspace_id  # Not used (yet)
     airbyte_instance = get_airbyte_server_instance(
         client_id=client_id,
@@ -1421,6 +1426,7 @@ def get_source(
 
     Secrets in the returned configuration are redacted by the API.
     """
+    validate_resource_id(source_id, parameter="source_id")
     airbyte_instance = get_airbyte_server_instance(
         client_id=client_id,
         client_secret=client_secret,
@@ -1484,6 +1490,7 @@ def delete_source(
         AirbyteDeletionGuardError: If delete_guard is True and the source name does not meet
             the safety requirements.
     """
+    validate_resource_id(source_id, parameter="source_id")
     resource_workspace_id = workspace_id
 
     if delete_guard:
@@ -1566,6 +1573,7 @@ def patch_source(
     Returns:
         Updated SourceResponse object
     """
+    validate_resource_id(source_id, parameter="source_id")
     airbyte_instance = get_airbyte_server_instance(
         client_id=client_id,
         client_secret=client_secret,
@@ -1679,6 +1687,7 @@ def get_destination(
 
     Secrets in the returned configuration are redacted by the API.
     """
+    validate_resource_id(destination_id, parameter="destination_id")
     airbyte_instance = get_airbyte_server_instance(
         client_id=client_id,
         client_secret=client_secret,
@@ -1729,6 +1738,7 @@ def get_connector(
     both lookups 404; otherwise re-raises the source lookup's error when the
     destination lookup also 403s or 404s. Other failures (401, 5xx) raise as-is.
     """
+    validate_resource_id(connector_id, parameter="connector_id")
     try:
         return ConnectorType.SOURCE, get_source(
             source_id=connector_id,
@@ -1791,6 +1801,8 @@ def get_source_definition(
     bearer_token: SecretString | None,
 ) -> models.DefinitionResponse:
     """Get a source connector definition, including its `docker_repository` name."""
+    validate_resource_id(workspace_id, parameter="workspace_id")
+    validate_resource_id(definition_id, parameter="definition_id")
     airbyte_instance = get_airbyte_server_instance(
         client_id=client_id,
         client_secret=client_secret,
@@ -1835,6 +1847,8 @@ def get_destination_definition(
     bearer_token: SecretString | None,
 ) -> models.DefinitionResponse:
     """Get a destination connector definition, including its `docker_repository` name."""
+    validate_resource_id(workspace_id, parameter="workspace_id")
+    validate_resource_id(definition_id, parameter="definition_id")
     airbyte_instance = get_airbyte_server_instance(
         client_id=client_id,
         client_secret=client_secret,
@@ -1898,6 +1912,7 @@ def delete_destination(
         AirbyteDeletionGuardError: If delete_guard is True and the destination name does not meet
             the safety requirements.
     """
+    validate_resource_id(destination_id, parameter="destination_id")
     resource_workspace_id = workspace_id
 
     if delete_guard:
@@ -1980,6 +1995,7 @@ def patch_destination(
     Returns:
         Updated DestinationResponse object
     """
+    validate_resource_id(destination_id, parameter="destination_id")
     airbyte_instance = get_airbyte_server_instance(
         client_id=client_id,
         client_secret=client_secret,
@@ -2336,6 +2352,7 @@ def delete_connection(
         AirbyteDeletionGuardError: If delete_guard is True and the connection name does not meet
             the safety requirements.
     """
+    validate_resource_id(connection_id, parameter="connection_id")
     if delete_guard:
         if connection_name is None:
             connection_info = get_connection(
@@ -2426,6 +2443,7 @@ def patch_connection(  # noqa: PLR0913  # Too many arguments
     Returns:
         Updated ConnectionResponse object
     """
+    validate_resource_id(connection_id, parameter="connection_id")
     validate_namespace_settings(namespace_provider, custom_namespace_pattern)
     airbyte_instance = get_airbyte_server_instance(
         client_id=client_id,
@@ -3062,6 +3080,7 @@ def create_custom_yaml_source_definition(
     bearer_token: SecretString | None,
 ) -> models.DeclarativeSourceDefinitionResponse:
     """Create a custom YAML source definition."""
+    validate_resource_id(workspace_id, parameter="workspace_id")
     airbyte_instance = get_airbyte_server_instance(
         api_root=api_root,
         client_id=client_id,
@@ -3102,6 +3121,7 @@ def list_custom_yaml_source_definitions(
     bearer_token: SecretString | None,
 ) -> list[models.DeclarativeSourceDefinitionResponse]:
     """List all custom YAML source definitions in a workspace."""
+    validate_resource_id(workspace_id, parameter="workspace_id")
     airbyte_instance = get_airbyte_server_instance(
         api_root=api_root,
         client_id=client_id,
@@ -3145,6 +3165,8 @@ def get_custom_yaml_source_definition(
     bearer_token: SecretString | None,
 ) -> models.DeclarativeSourceDefinitionResponse:
     """Get a specific custom YAML source definition."""
+    validate_resource_id(workspace_id, parameter="workspace_id")
+    validate_resource_id(definition_id, parameter="definition_id")
     airbyte_instance = get_airbyte_server_instance(
         api_root=api_root,
         client_id=client_id,
@@ -3191,6 +3213,8 @@ def update_custom_yaml_source_definition(
     bearer_token: SecretString | None,
 ) -> models.DeclarativeSourceDefinitionResponse:
     """Update a custom YAML source definition."""
+    validate_resource_id(workspace_id, parameter="workspace_id")
+    validate_resource_id(definition_id, parameter="definition_id")
     airbyte_instance = get_airbyte_server_instance(
         api_root=api_root,
         client_id=client_id,
@@ -3256,6 +3280,8 @@ def delete_custom_yaml_source_definition(
         AirbyteDeletionGuardError: If delete_guard is True and the connector name does not meet
             the safety requirements.
     """
+    validate_resource_id(workspace_id, parameter="workspace_id")
+    validate_resource_id(definition_id, parameter="definition_id")
     if delete_guard:
         definition_info = get_custom_yaml_source_definition(
             workspace_id=workspace_id,

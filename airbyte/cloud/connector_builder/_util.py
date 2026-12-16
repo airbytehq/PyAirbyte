@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import difflib
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +21,18 @@ from airbyte.cloud.connector_builder._models import (
 
 _MANIFEST_KEYS = frozenset({"streams", "definitions", "check"})
 _YAML_LINE_WIDTH = 2**31 - 1
+_MAX_INLINE_MANIFEST_BYTES = 2 * 1024 * 1024
+_MAX_INLINE_MANIFEST_LABEL = (
+    f"{_MAX_INLINE_MANIFEST_BYTES // 1024**2} MiB ({_MAX_INLINE_MANIFEST_BYTES:,} UTF-8 bytes)"
+)
+_MAX_MANIFEST_DIFF_BYTES = 64 * 1024
+_MAX_MANIFEST_DIFF_LABEL = (
+    f"{_MAX_MANIFEST_DIFF_BYTES // 1024} KiB ({_MAX_MANIFEST_DIFF_BYTES:,} UTF-8 bytes)"
+)
+_MAX_MANIFEST_DIFF_CHANGED_LINES = 512
+_MAX_MANIFEST_DIFF_MATCH_PAIRS = 1_000_000
+_SEQUENCE_MATCHER_AUTOJUNK_MIN_LINES = 200
+_UNIFIED_DIFF_FILE_HEADER_LINES = 2
 _SECRETS_MASK = "**********"
 """Placeholder Cloud returns instead of a stored secret value."""
 CONNECTOR_BUILDER_TEST_DESTINATION_NAME = "Connector Builder Test (No-op)"
@@ -59,6 +73,65 @@ def render_manifest_text(manifest: dict[str, Any]) -> str:
     )
 
 
+def build_manifest_diff(previous_text: str, saved_text: str) -> str:
+    """Return the unified diff or explain which limit prevented it."""
+    if previous_text == saved_text:
+        return ""
+    if (
+        len(previous_text.encode()) > _MAX_INLINE_MANIFEST_BYTES
+        or len(saved_text.encode()) > _MAX_INLINE_MANIFEST_BYTES
+    ):
+        return _manifest_diff_omitted(f"a draft rendering exceeds {_MAX_INLINE_MANIFEST_LABEL}")
+    previous_lines = previous_text.splitlines(keepends=True)
+    saved_lines = saved_text.splitlines(keepends=True)
+    if _estimate_manifest_diff_match_pairs(previous_lines, saved_lines) > (
+        _MAX_MANIFEST_DIFF_MATCH_PAIRS
+    ):
+        return _manifest_diff_omitted("the drafts have too many possible line matches to compare")
+
+    diff_lines: list[str] = []
+    changed_lines = diff_bytes = 0
+    for index, line in enumerate(
+        difflib.unified_diff(previous_lines, saved_lines, fromfile="previous", tofile="saved")
+    ):
+        if index >= _UNIFIED_DIFF_FILE_HEADER_LINES and line.startswith(("+", "-")):
+            changed_lines += 1
+            if changed_lines > _MAX_MANIFEST_DIFF_CHANGED_LINES:
+                return _manifest_diff_omitted(
+                    f"more than {_MAX_MANIFEST_DIFF_CHANGED_LINES:,} lines were added or removed"
+                )
+        diff_bytes += len(line.encode())
+        if diff_bytes > _MAX_MANIFEST_DIFF_BYTES:
+            return _manifest_diff_omitted(f"the diff exceeds {_MAX_MANIFEST_DIFF_LABEL}")
+        diff_lines.append(line)
+    return "".join(diff_lines)
+
+
+def _estimate_manifest_diff_match_pairs(previous_lines: list[str], saved_lines: list[str]) -> int:
+    """Estimate comparison cost, not the number of changed lines.
+
+    This approximates `SequenceMatcher`'s autojunk popularity rule, a CPython
+    implementation detail, so it is a heuristic rather than a runtime guarantee.
+    """
+    saved_counts = Counter(saved_lines)
+    saved_line_count = len(saved_lines)
+    max_frequency = (
+        saved_line_count // 100 + 1
+        if saved_line_count >= _SEQUENCE_MATCHER_AUTOJUNK_MIN_LINES
+        else saved_line_count
+    )
+    return sum(
+        frequency for line in previous_lines if (frequency := saved_counts[line]) <= max_frequency
+    )
+
+
+def _manifest_diff_omitted(reason: str) -> str:
+    return (
+        f"Diff omitted because {reason}. "
+        "Use `get_connector_builder_draft_manifest` to read the saved draft."
+    )
+
+
 def apply_manifest_text_edit(
     current_text: str,
     *,
@@ -91,13 +164,10 @@ def apply_manifest_text_edit(
             message="`old_text` was not found in the draft manifest text.",
             guidance="Copy `old_text` verbatim from the latest draft manifest text.",
         )
-    if edit_mode == "replace_text" and match_count > 1:
+    if match_count > 1:
         raise exc.AirbyteLibInputError(
             message=f"`old_text` matches {match_count} places in the draft manifest text.",
-            guidance=(
-                "Include more surrounding text in `old_text` so it matches once, "
-                "or use `replace_all` to replace every match."
-            ),
+            guidance="Include more surrounding text in `old_text` so it matches once.",
             context={"match_count": match_count},
         )
     return current_text.replace(old_text, new_text)
@@ -122,6 +192,11 @@ def parse_manifest_yaml(manifest_yaml: dict[str, Any] | Path | str) -> dict[str,
     if isinstance(manifest_yaml, Path):
         manifest_yaml = yaml.safe_load(manifest_yaml.read_text())
     elif isinstance(manifest_yaml, str):
+        if len(manifest_yaml.encode()) > _MAX_INLINE_MANIFEST_BYTES:
+            raise exc.AirbyteLibInputError(
+                message=f"Inline connector manifests cannot exceed {_MAX_INLINE_MANIFEST_LABEL}.",
+                guidance="Reduce the size of the manifest and retry.",
+            )
         loader = _InlineManifestLoader(manifest_yaml)
         try:
             manifest_yaml = loader.get_single_data()

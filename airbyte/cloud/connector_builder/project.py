@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import difflib
 import time
 from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import UTC, datetime
@@ -30,6 +29,7 @@ from airbyte.cloud.connector_builder._util import (
     TEST_READ_MAX_RECORDS,
     TEST_READ_MAX_SLICES,
     apply_manifest_text_edit,
+    build_manifest_diff,
     builder_testing_values_spec,
     draft_from_project_data,
     drop_masked_secrets,
@@ -358,7 +358,8 @@ class CloudConnectorBuilderProject:
         """Edit the draft manifest as text and save it. Does not publish anything.
 
         Edits match against `draft_manifest_yaml`. Returns a unified diff from the previous
-        rendering to the rendering of the saved draft.
+        rendering to the rendering of the saved draft, or a message if comparison or output
+        exceeds a limit.
 
         Args:
             edit_mode: See `ManifestTextEditMode`.
@@ -382,14 +383,7 @@ class CloudConnectorBuilderProject:
         self.replace_draft_manifest(edited_text, pre_validate=pre_validate)
 
         saved_text = self.draft_manifest_yaml or ""
-        return "".join(
-            difflib.unified_diff(
-                (current_text or "").splitlines(keepends=True),
-                saved_text.splitlines(keepends=True),
-                fromfile="previous",
-                tofile="saved",
-            )
-        )
+        return build_manifest_diff(current_text or "", saved_text)
 
     def replace_testing_values(
         self,

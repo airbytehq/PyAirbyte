@@ -3,8 +3,11 @@
 
 from __future__ import annotations
 
+import difflib
+
 import re
 
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
@@ -15,7 +18,7 @@ import requests
 
 from airbyte._util import api_util
 from airbyte.cloud import connector_builder
-from airbyte.cloud.connector_builder import _models
+from airbyte.cloud.connector_builder import _models, _util
 from airbyte.cloud.connector_builder import (
     CloudConnectorBuilderProject,
     ConnectorBuilderPageSummary,
@@ -28,6 +31,7 @@ from airbyte.cloud.connector_builder._models import (
 )
 from airbyte.cloud.connector_builder._util import (
     apply_manifest_text_edit,
+    build_manifest_diff,
     drop_masked_secrets,
     parse_manifest_yaml,
     publish_spec,
@@ -92,7 +96,6 @@ CREDENTIALS_ONE_OF_SPEC: dict[str, Any] = {
         pytest.param(
             "replace_text", "y", "x", "a: y\nb: z\n", id="replace-text-single"
         ),
-        pytest.param("replace_all", "q", "z", "a: x\nb: q\n", id="replace-all-single"),
     ],
 )
 def test_apply_manifest_text_edit(
@@ -110,19 +113,11 @@ def test_apply_manifest_text_edit(
     assert result == expected
 
 
-def test_apply_manifest_text_edit_replace_all_replaces_every_match() -> None:
-    result = apply_manifest_text_edit(
-        "a: x\nb: x\n", edit_mode="replace_all", new_text="y", old_text="x"
-    )
-    assert result == "a: y\nb: y\n"
-
-
 @pytest.mark.parametrize(
     ("edit_mode", "old_text", "match"),
     [
         pytest.param("replace_text", "x", "matches 2 places", id="multiple-matches"),
         pytest.param("replace_text", "nope", "was not found", id="no-match"),
-        pytest.param("replace_all", "nope", "was not found", id="replace-all-no-match"),
         pytest.param("replace_text", None, "is required", id="missing-old-text"),
         pytest.param("replace_text", "", "is required", id="empty-old-text"),
         pytest.param("replace_full", "x", "not allowed", id="old-text-with-full"),
@@ -505,6 +500,167 @@ def test_update_draft_manifest_yaml_saves_and_returns_diff(
     assert "+version: 6.1.0" in diff
 
 
+@pytest.mark.parametrize(
+    ("draft", "new_text"),
+    [
+        pytest.param({"name": "a longer name"}, "name: new\n", id="previous"),
+        # The flow list fits the input limit, but renders as a longer block list.
+        pytest.param({"name": "old"}, "a: [1,2,3]\n", id="saved"),
+    ],
+)
+def test_update_draft_manifest_yaml_skips_diff_for_large_rendering(
+    monkeypatch: pytest.MonkeyPatch, draft: dict[str, Any], new_text: str
+) -> None:
+    store = _patch_project_store(monkeypatch, draft=draft)
+    project = CloudConnectorBuilderProject(
+        workspace=_fake_workspace(), builder_project_id="bp"
+    )
+    monkeypatch.setattr(_util, "_MAX_INLINE_MANIFEST_BYTES", 12)
+    unified_diff = MagicMock(side_effect=AssertionError("Unexpected diff generation"))
+    monkeypatch.setattr(_util.difflib, "unified_diff", unified_diff)
+
+    result = project._update_draft_manifest_yaml(
+        edit_mode="replace_full", new_text=new_text
+    )
+
+    assert len(store["saved"]) == 1
+    assert "Diff omitted because a draft rendering exceeds" in result
+    unified_diff.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("new_text", "diff_limit", "expected"),
+    [
+        pytest.param("name: new\n", 100, "+name: new", id="combined-renderings"),
+        pytest.param(
+            "name: new\n",
+            40,
+            "Diff omitted because the diff exceeds",
+            id="diff-limit",
+        ),
+        pytest.param("name: old\n", 100, "", id="no-change"),
+    ],
+)
+def test_update_draft_manifest_yaml_bounds_diff(
+    monkeypatch: pytest.MonkeyPatch, new_text: str, diff_limit: int, expected: str
+) -> None:
+    store = _patch_project_store(monkeypatch, draft={"name": "old"})
+    project = CloudConnectorBuilderProject(
+        workspace=_fake_workspace(), builder_project_id="bp"
+    )
+    monkeypatch.setattr(_util, "_MAX_INLINE_MANIFEST_BYTES", 12)
+    monkeypatch.setattr(_util, "_MAX_MANIFEST_DIFF_BYTES", diff_limit)
+
+    result = project._update_draft_manifest_yaml(
+        edit_mode="replace_full", new_text=new_text
+    )
+
+    assert len(store["saved"]) == 1
+    if expected:
+        assert expected in result
+    else:
+        assert result == ""
+
+
+def test_build_manifest_diff_displays_configured_byte_limit() -> None:
+    limit = _util._MAX_MANIFEST_DIFF_BYTES
+
+    result = build_manifest_diff("name: old\n", "name: " + "x" * limit + "\n")
+
+    assert (
+        f"Diff omitted because the diff exceeds {limit // 1024} KiB ({limit:,} UTF-8 bytes)."
+        in result
+    )
+
+
+@pytest.mark.parametrize(
+    ("previous", "saved"),
+    [
+        pytest.param(
+            "name: sample\n" + "  - first\n" * 300,
+            "name: sample\n" + "  - second\n" * 300,
+            id="replacement",
+        ),
+        pytest.param(
+            "streams:\n" + "".join(f"  - stream_{i:03d}\n" for i in range(600)),
+            "streams:\n"
+            + "".join(f"  - stream_{i:03d}\n" for i in (*range(300, 600), *range(300))),
+            id="reorder",
+        ),
+    ],
+)
+def test_build_manifest_diff_skips_large_changed_line_count(
+    previous: str, saved: str
+) -> None:
+    result = build_manifest_diff(previous, saved)
+
+    assert "Diff omitted because more than 512 lines were added or removed." in result
+    assert "`get_connector_builder_draft_manifest`" in result
+
+
+def test_build_manifest_diff_excludes_file_headers_from_changed_line_count() -> None:
+    previous = "streams:\n" + "  - first\n" * 256
+    saved = "streams:\n" + "  - second\n" * 256
+
+    diff = build_manifest_diff(previous, saved)
+
+    assert diff.startswith("--- previous\n+++ saved\n")
+    assert diff.count("-  - first\n") == 256
+    assert diff.count("+  - second\n") == 256
+
+
+def test_build_manifest_diff_skips_too_many_possible_line_matches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(_util, "_MAX_MANIFEST_DIFF_MATCH_PAIRS", 4)
+    unified_diff = MagicMock(side_effect=AssertionError("Unexpected diff generation"))
+    monkeypatch.setattr(_util.difflib, "unified_diff", unified_diff)
+
+    result = build_manifest_diff("a: 1\nb: 2\na: 1\n", "a: 1\na: 1\nb: 2\n")
+
+    assert (
+        "Diff omitted because the drafts have too many possible line matches" in result
+    )
+    unified_diff.assert_not_called()
+
+
+@pytest.mark.parametrize("middle_lines", [300, 50_000])
+def test_build_manifest_diff_returns_distant_sparse_changes(middle_lines: int) -> None:
+    middle = "".join(
+        f"stream_{index:05d}: sample stream description\n"
+        for index in range(middle_lines)
+    )
+    previous = "first: old\n" + middle + "last: old\n"
+    saved = "first: new\n" + middle + "last: new\n"
+
+    diff = build_manifest_diff(previous, saved)
+
+    assert "@@ -1,4 +1,4 @@" in diff
+    assert f"@@ -{middle_lines - 1},4 +{middle_lines - 1},4 @@" in diff
+    assert "-first: old\n+first: new\n" in diff
+    assert "-last: old\n+last: new\n" in diff
+
+
+@pytest.mark.parametrize(
+    ("old_line", "new_line"), [("old\n", "new\n"), ("", "new\n"), ("old\n", "")]
+)
+def test_build_manifest_diff_preserves_context_and_line_numbers(
+    old_line: str, new_line: str
+) -> None:
+    prefix = "".join(f"before_{i}: value\n" for i in range(1_000))
+    suffix = "".join(f"after_{i}: value\n" for i in range(1_000))
+    previous, saved = prefix + old_line + suffix, prefix + new_line + suffix
+
+    assert build_manifest_diff(previous, saved) == "".join(
+        difflib.unified_diff(
+            previous.splitlines(keepends=True),
+            saved.splitlines(keepends=True),
+            fromfile="previous",
+            tofile="saved",
+        )
+    )
+
+
 def test_update_draft_manifest_yaml_without_draft_requires_replace_full(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -515,7 +671,7 @@ def test_update_draft_manifest_yaml_without_draft_requires_replace_full(
 
     with pytest.raises(AirbyteLibInputError, match="no draft manifest"):
         project._update_draft_manifest_yaml(
-            edit_mode="replace_all", old_text="a", new_text="b"
+            edit_mode="replace_text", old_text="a", new_text="b"
         )
 
     project._update_draft_manifest_yaml(
@@ -525,10 +681,31 @@ def test_update_draft_manifest_yaml_without_draft_requires_replace_full(
 
 
 @pytest.mark.parametrize(
-    "operation", ["create", "edit", "publish", "publish_draft", "update"]
+    "operation", ["create", "replace", "edit", "publish", "publish_draft", "update"]
 )
-def test_inline_manifest_writes_reject_aliases(
-    monkeypatch: pytest.MonkeyPatch, operation: str
+@pytest.mark.parametrize(
+    ("manifest_body", "max_bytes", "error"),
+    [
+        pytest.param(
+            "definitions: &example {name: users}\nstreams: [*example]\n",
+            None,
+            "cannot contain YAML aliases",
+            id="alias",
+        ),
+        pytest.param(
+            "streams: []\nname: replacement\n",
+            64,
+            "Inline connector manifests cannot exceed",
+            id="oversized",
+        ),
+    ],
+)
+def test_inline_manifest_writes_reject_invalid_text(
+    monkeypatch: pytest.MonkeyPatch,
+    operation: str,
+    manifest_body: str,
+    max_bytes: int | None,
+    error: str,
 ) -> None:
     workspace = CloudWorkspace(
         workspace_id="ws",
@@ -541,7 +718,11 @@ def test_inline_manifest_writes_reject_aliases(
         monkeypatch,
         draft={"version": "6.0.0", "type": "DeclarativeSource", "streams": []},
     )
-    write = MagicMock(side_effect=AssertionError("Alias reached a Cloud write"))
+    if max_bytes is not None:
+        monkeypatch.setattr(_util, "_MAX_INLINE_MANIFEST_BYTES", max_bytes)
+    write = MagicMock(
+        side_effect=AssertionError("Invalid manifest reached a Cloud write")
+    )
     for endpoint in (
         "create_connector_builder_project",
         "create_custom_yaml_source_definition",
@@ -550,20 +731,21 @@ def test_inline_manifest_writes_reject_aliases(
     ):
         monkeypatch.setattr(api_util, endpoint, write)
 
-    manifest = (
-        "version: 6.0.0\ntype: DeclarativeSource\n"
-        "definitions: &example {name: users}\nstreams: [*example]\n"
-    )
-    with pytest.raises(AirbyteLibInputError, match="cannot contain YAML aliases"):
+    manifest = f"version: 6.0.0\ntype: DeclarativeSource\n{manifest_body}"
+    with pytest.raises(AirbyteLibInputError, match=error):
         if operation == "create":
             workspace.create_connector_builder_project(
                 "My API", manifest_yaml=manifest, pre_validate=False
+            )
+        elif operation == "replace":
+            project._update_draft_manifest_yaml(
+                edit_mode="replace_full", new_text=manifest, pre_validate=False
             )
         elif operation == "edit":
             project._update_draft_manifest_yaml(
                 edit_mode="replace_text",
                 old_text="streams: []",
-                new_text=manifest.split("\n", 2)[2],
+                new_text=manifest_body,
                 pre_validate=False,
             )
         elif operation == "update":
@@ -582,6 +764,41 @@ def test_inline_manifest_writes_reject_aliases(
 
 def test_inline_manifest_loader_allows_literal_asterisks_and_unused_anchors() -> None:
     assert parse_manifest_yaml('name: &example "*literal"\n') == {"name": "*literal"}
+
+
+def test_inline_manifest_size_limit_uses_utf8_bytes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    manifest = "name: café\n"
+    oversized = "name: cafés\n"
+    monkeypatch.setattr(_util, "_MAX_INLINE_MANIFEST_BYTES", len(manifest.encode()))
+    assert parse_manifest_yaml(manifest) == {"name": "café"}
+    loader = MagicMock(
+        side_effect=AssertionError("Unexpected inline loader construction")
+    )
+    monkeypatch.setattr(_util, "_InlineManifestLoader", loader)
+
+    with pytest.raises(
+        AirbyteLibInputError, match="Inline connector manifests cannot exceed"
+    ):
+        parse_manifest_yaml(oversized)
+
+    path = tmp_path / "manifest.yaml"
+    path.write_text("name: example\n", encoding="ascii")
+    assert parse_manifest_yaml(path) == {"name": "example"}
+    assert parse_manifest_yaml({"name": "cafés"}) == {"name": "cafés"}
+    loader.assert_not_called()
+
+
+def test_inline_manifest_size_error_displays_the_configured_limit() -> None:
+    limit = _util._MAX_INLINE_MANIFEST_BYTES
+
+    with pytest.raises(AirbyteLibInputError) as caught:
+        parse_manifest_yaml("name: " + "x" * limit)
+
+    assert caught.value.message == (
+        f"Inline connector manifests cannot exceed {limit // 1024**2} MiB ({limit:,} UTF-8 bytes)."
+    )
 
 
 def test_replace_testing_values_uses_draft_spec(
