@@ -44,10 +44,11 @@ from airbyte.mcp._error_handling import (
     mcp_tool_error_reason,
     tool_error_trace_message,
 )
+from airbyte.mcp._oidc_token_signing import OwnerBoundAccessToken
 from airbyte.mcp._otel import _arg_key, _env, _flag
 from airbyte.mcp._scope import _as_uuid, current_call_scope, scope_from_request
 from airbyte.mcp._trace_attributes import agent_action_attributes
-from airbyte.mcp._user_id_hash import hash_user_id
+from airbyte.mcp._user_id_hash import is_user_id_hash
 from airbyte.version import get_version
 
 
@@ -597,10 +598,19 @@ def _hosted_request_attributes(method: str, app: FastMCP) -> dict[str, str]:
         return {}
 
     attrs: dict[str, str] = {}
-    if (key := _arg_key()) is not None:
-        with suppress(TypeError):
-            if digest := hash_user_id(get_access_token(), key=key):
-                attrs["airbyte.mcp.user_id_hash"] = digest
+    with suppress(TypeError):
+        token = get_access_token()
+        digest = None
+        if isinstance(token, OwnerBoundAccessToken):
+            digest = token.owner_hash
+        elif token is not None:
+            issuer = token.claims.get("iss")
+            if isinstance(issuer, str) and issuer.rstrip("/").endswith(
+                "/realms/_airbyte-application-clients"
+            ):
+                digest = token.claims.get("user_id_hash")
+        if isinstance(digest, str) and is_user_id_hash(digest):
+            attrs["airbyte.mcp.user_id_hash"] = digest
     if method == "tools/list":
         with suppress(AttributeError, KeyError, RuntimeError, ValueError):
             if workspace := _as_uuid(get_mcp_config(app, MCP_CONFIG_WORKSPACE_ID)):

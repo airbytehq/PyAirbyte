@@ -5,19 +5,18 @@ from __future__ import annotations
 
 import base64
 import hmac
-import json
 import re
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 
 if TYPE_CHECKING:
-    from fastmcp.server.auth import AccessToken
+    from uuid import UUID
 
 
 USER_ID_HASH_KEY_ENV = "AIRBYTE_MCP_TELEMETRY_HMAC_KEY"
 _KEY_PATTERN = re.compile(r"[A-Za-z0-9_-]+")
 _KEY_LENGTH = 32
-_APPLICATION_REALM_SUFFIX = "/realms/_airbyte-application-clients"
+_HASH_PATTERN = re.compile(r"v1:[0-9a-f]{64}")
 
 
 def decode_user_id_hash_key(encoded: str) -> bytes:
@@ -34,30 +33,14 @@ def decode_user_id_hash_key(encoded: str) -> bytes:
     return key
 
 
-def _claim(claims: dict[str, Any], name: str) -> str | None:
-    value = claims.get(name)
-    return value if isinstance(value, str) and value.strip() else None
+def is_user_id_hash(value: object) -> bool:
+    """Check the wire format of a canonical owner hash."""
+    return isinstance(value, str) and _HASH_PATTERN.fullmatch(value) is not None
 
 
-def hash_user_id(token: AccessToken | None, *, key: bytes) -> str | None:
-    """Hash the issuer-scoped principal of an already verified token."""
-    return hash_verified_user_claims((token.claims or {}) if token else {}, key=key)
-
-
-def hash_verified_user_claims(claims: dict[str, Any], *, key: bytes) -> str | None:
-    """Hash the principal from trusted claims."""
+def hash_user_id(user_id: UUID, *, key: bytes) -> str:
+    """Hash the canonical Airbyte user UUID returned by the platform."""
     if len(key) != _KEY_LENGTH:
         msg = "The decoded user hash key must be 32 bytes."
         raise ValueError(msg)
-    if (issuer := _claim(claims, "iss")) is None:
-        return None
-    subject = _claim(claims, "sub")
-    if issuer.rstrip("/").endswith(_APPLICATION_REALM_SUFFIX):
-        owner = _claim(claims, "user_id")
-        kind, principal_id = ("user", owner) if owner is not None else ("application", subject)
-    else:
-        kind, principal_id = "user", subject
-    if principal_id is None:
-        return None
-    message = json.dumps((issuer, kind, principal_id), separators=(",", ":"), ensure_ascii=True)
-    return hmac.digest(key, message.encode("utf-8"), "sha256").hex()
+    return "v1:" + hmac.digest(key, str(user_id).encode("utf-8"), "sha256").hex()

@@ -37,7 +37,7 @@ Environment variables:
   may carry one for readability, but matching is on hostname only, so
   `example.com:8443` also allows `example.com` on any port.
 - `AIRBYTE_MCP_HTTP_HOST`: Host interface to bind for the HTTP server. Defaults
-  to `0.0.0.0`.
+  to `127.0.0.1`. Set `AIRBYTE_MCP_HTTP_HOST=0.0.0.0` to bind to all interfaces.
 - `AIRBYTE_MCP_LOG_FORMAT`: log output format, case-insensitive. Valid values:
   - `text` (default; also used when unset or blank): leaves the existing
     console logging untouched. Root loggers use the handler `airbyte_cdk`
@@ -81,6 +81,8 @@ credentials are set:
   `user_id_hash` claim, and the public key is served at
   `/.well-known/jwks.json`. Refresh tokens remain HS256. Clients using an old
   RSA key may need to sign in again after key rotation.
+  All replicas must use the same `AIRBYTE_MCP_TELEMETRY_HMAC_KEY`. Browser grants
+  without an owner binding or bound under an old HMAC key require sign-in again.
 - `AIRBYTE_MCP_OIDC_CLIENT_STORAGE_FACTORY`: optional `"package.module:callable"`
   naming a durable OAuth-state store factory (defaults to in-memory)
 - `AIRBYTE_MCP_SSO_OIDC_CONFIG_URL_TEMPLATE`: optional; enables SSO realm login.

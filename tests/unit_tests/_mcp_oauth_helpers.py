@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
+from airbyte._util import api_util
 from airbyte.mcp import _sso_auth as sso
 from fastmcp.server.auth.oauth_proxy import proxy as fastmcp_proxy_module
 from fastmcp.server.auth.oidc_proxy import OIDCConfiguration
@@ -40,6 +41,7 @@ CLIENT_SECRET = "s3cret"
 SCOPES = ["openid", "email", "profile"]
 MCP_CLIENT_ID = "client-1"
 MCP_REDIRECT_URI = "http://localhost:1234/cb"
+OWNER_ID = "00000000-0000-4000-8000-000000000001"
 
 
 def issuer_for_realm(realm: str) -> str:
@@ -166,9 +168,9 @@ def make_proxy(
 
     def fake_get_user_by_auth_id(auth_user_id: str, **kwargs: Any) -> dict[str, Any]:
         recorded_calls.append({"auth_user_id": auth_user_id, **kwargs})
-        return {"userId": "user-1"}
+        return fake_user_by_auth_id(auth_user_id)
 
-    monkeypatch.setattr(sso.api_util, "get_user_by_auth_id", fake_get_user_by_auth_id)
+    monkeypatch.setattr(api_util, "get_user_by_auth_id", fake_get_user_by_auth_id)
     return sso.AirbyteSsoOidcProxy(
         sso_config=config or sso_config(),
         discovery_fetch=fetch or FakeFetch({"acme": realm_ok("acme")}),
@@ -186,6 +188,7 @@ def signed_idp_token(
     *,
     subject: str | None = "upstream-user",
     expires_in: int = 300,
+    extra_claims: dict[str, object] | None = None,
 ) -> str:
     return jwt.encode(
         {"alg": "RS256", "kid": "synthetic-idp"},
@@ -196,15 +199,16 @@ def signed_idp_token(
             "scope": " ".join(SCOPES),
             "email": "user@example.test",
             "exp": int(time.time()) + expires_in,
+            **(extra_claims or {}),
         },
         key,
         algorithms=["RS256"],
     )
 
 
-def browser_code(
+def browser_callback(
     client: TestClient, portal: Any, proxy: SignedOidcProxy, *, sso_choice: str | None
-) -> str:
+) -> httpx.Response:
     portal.call(
         proxy.register_client,
         OAuthClientInformationFull(
@@ -256,7 +260,16 @@ def browser_code(
         follow_redirects=False,
     )
     assert callback.is_redirect, callback.text
-    return parse_qs(urlsplit(callback.headers["location"]).query)["code"][0]
+    return callback
+
+
+def browser_code(
+    client: TestClient, portal: Any, proxy: SignedOidcProxy, *, sso_choice: str | None
+) -> str:
+    callback = browser_callback(client, portal, proxy, sso_choice=sso_choice)
+    query = parse_qs(urlsplit(callback.headers["location"]).query)
+    assert "code" in query, query
+    return query["code"][0]
 
 
 def redeem_code(client: TestClient, code: str) -> httpx.Response:
@@ -272,6 +285,15 @@ def redeem_code(client: TestClient, code: str) -> httpx.Response:
     )
 
 
+def fake_user_by_auth_id(subject: str, **_kwargs: object) -> dict[str, str]:
+    owner = {
+        "different-user": "00000000-0000-4000-8000-000000000002",
+        "refreshed-user": "00000000-0000-4000-8000-000000000002",
+        "bad-owner": "not-a-uuid",
+    }.get(subject, OWNER_ID)
+    return {"userId": owner}
+
+
 def stub_signed_idp(
     monkeypatch: MonkeyPatch, key: RSAKey, issuer: str
 ) -> FakeUpstreamOAuthClient:
@@ -281,6 +303,7 @@ def stub_signed_idp(
         return {"keys": [key.as_dict(private=False)]}
 
     monkeypatch.setattr(JWTVerifier, "_fetch_jwks", jwks)
+    monkeypatch.setattr(api_util, "get_user_by_auth_id", fake_user_by_auth_id)
     monkeypatch.setattr(
         fastmcp_proxy_module.OAuthProxy,
         "_create_upstream_oauth_client",

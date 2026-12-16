@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import difflib
 import time
 from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import UTC, datetime
@@ -30,6 +29,7 @@ from airbyte.cloud.connector_builder._util import (
     TEST_READ_MAX_RECORDS,
     TEST_READ_MAX_SLICES,
     apply_manifest_text_edit,
+    build_manifest_diff,
     builder_testing_values_spec,
     draft_from_project_data,
     drop_masked_secrets,
@@ -358,7 +358,8 @@ class CloudConnectorBuilderProject:
         """Edit the draft manifest as text and save it. Does not publish anything.
 
         Edits match against `draft_manifest_yaml`. Returns a unified diff from the previous
-        rendering to the rendering of the saved draft.
+        rendering to the rendering of the saved draft, or a message if comparison or output
+        exceeds a limit.
 
         Args:
             edit_mode: See `ManifestTextEditMode`.
@@ -382,14 +383,7 @@ class CloudConnectorBuilderProject:
         self.replace_draft_manifest(edited_text, pre_validate=pre_validate)
 
         saved_text = self.draft_manifest_yaml or ""
-        return "".join(
-            difflib.unified_diff(
-                (current_text or "").splitlines(keepends=True),
-                saved_text.splitlines(keepends=True),
-                fromfile="previous",
-                tofile="saved",
-            )
-        )
+        return build_manifest_diff(current_text or "", saved_text)
 
     def replace_testing_values(
         self,
@@ -526,17 +520,13 @@ class CloudConnectorBuilderProject:
         page_limit: int = TEST_READ_MAX_PAGES,
         slice_limit: int = TEST_READ_MAX_SLICES,
         timeout_seconds: float | None = None,
-        run_full_sync: bool = False,
-        test_source_id: str | None = None,
-        on_resource_created: Callable[[str], None] | None = None,
     ) -> ConnectorBuilderReadinessReport:
         """Check the draft's progress and test-read the given streams on Airbyte Cloud.
 
         Reads run in parallel. A stream is `failed` when its read errored, returned HTTP
         errors, or logged errors. The report lists failures and warnings without judging
         readiness; `read_to_end` indicates whether the read ended within the test-read caps.
-        The readiness checks are derived from the project, so nothing is stored. A full sync
-        after publishing validates the whole connector.
+        The readiness checks are derived from the project, so nothing is stored.
 
         Args:
             stream_names: Streams to test-read (at least 1). For
@@ -547,34 +537,14 @@ class CloudConnectorBuilderProject:
             timeout_seconds: Return after this many seconds with the streams finished so far;
                 the rest are listed in `pending_streams` and `not_attempted_streams`. No limit
                 by default.
-            run_full_sync: If no named stream failed or is still pending (or none are named),
-                publish the draft and start a full sync with `_run_full_sync()`.
-            test_source_id: The source for the full sync. See `_run_full_sync()`.
-            on_resource_created: Passed to `_run_full_sync()`.
         """
         _check_test_read_limits(record_limit, page_limit, slice_limit)
         stream_names = list(dict.fromkeys(stream_names))
-        if not stream_names and not run_full_sync:
+        if not stream_names:
             raise exc.AirbyteLibInputError(
-                message="Pass at least 1 stream name, or set `run_full_sync`.",
+                message="Pass at least one stream name.",
             )
         project_data = self._get_project_data()
-        if not stream_names:
-            # A full sync alone can run on the published manifest; the first publish clears
-            # the draft.
-            manifest = draft_from_project_data(project_data) or self._published_manifest(
-                project_data["builderProject"].get("sourceDefinitionId")
-            )
-            if manifest is None:
-                manifest = self._require_draft_manifest(project_data)
-            return self._readiness_report(project_data, manifest, [], [], []).model_copy(
-                update={
-                    "full_sync": self._run_full_sync(
-                        test_source_id=test_source_id,
-                        on_resource_created=on_resource_created,
-                    ),
-                },
-            )
 
         draft = self._require_draft_manifest(project_data)
         deadline = None if timeout_seconds is None else time.monotonic() + timeout_seconds
@@ -622,17 +592,9 @@ class CloudConnectorBuilderProject:
         ]
         pending_streams = [name for name, future in unfinished if not future.cancelled()]
         not_attempted_streams = [name for name, future in unfinished if future.cancelled()]
-        report = self._readiness_report(
+        return self._readiness_report(
             project_data, draft, streams, pending_streams, not_attempted_streams
         )
-        if run_full_sync and not (
-            report.failed_streams or report.pending_streams or report.not_attempted_streams
-        ):
-            report.full_sync = self._run_full_sync(
-                test_source_id=test_source_id,
-                on_resource_created=on_resource_created,
-            )
-        return report
 
     def _readiness_report(
         self,

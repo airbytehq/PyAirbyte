@@ -97,15 +97,10 @@ def list_connector_definitions(
     )
 
     if install_types_list:
-        # If install_types is provided, filter connectors based on the specified install types.
-        connectors = [
-            connector
-            for connector in connectors
-            if any(
-                connector in get_available_connectors(install_type=install_type)
-                for install_type in install_types_list
-            )
-        ]
+        allowed: set[str] = set()
+        for install_type in dict.fromkeys(install_types_list):
+            allowed.update(get_available_connectors(install_type=install_type))
+        connectors = [connector for connector in connectors if connector in allowed]
 
     if keyword_filter:
         # Filter connectors by keyword, case-insensitive.
@@ -137,23 +132,12 @@ def get_connector_definition_version_history(
         ),
         TraceArg.FINGERPRINT,
     ],
-    num_versions_to_validate: Annotated[
-        int,
-        Field(
-            description=(
-                "Number of most recent versions to validate with registry data for accurate "
-                "release dates. Defaults to 5."
-            ),
-            default=5,
-        ),
-    ] = 5,
     limit: Annotated[
         int | None,
         Field(
             description=(
-                "DEPRECATED: Use num_versions_to_validate instead. "
                 "Maximum number of versions to return (most recent first). "
-                "If specified, only the first N versions will be returned."
+                "Omit or use a nonpositive value to return all versions."
             ),
             default=None,
         ),
@@ -169,17 +153,13 @@ def get_connector_definition_version_history(
     - Changelog URL
     - PR URL and title (scraped from changelog)
 
-    For the most recent N versions (default 5), release dates are fetched from the
-    registry for accuracy. For older versions, changelog dates are used.
+    For the first five versions, registry dates override changelog dates when available.
 
     Returns:
         List of version information, sorted by most recent first.
     """
     try:
-        versions = _get_connector_version_history(
-            connector_name=connector_name,
-            num_versions_to_validate=num_versions_to_validate,
-        )
+        versions = _get_connector_version_history(connector_name=connector_name)
     except exc.AirbyteConnectorNotRegisteredError:
         return "Connector not found."
     except requests.exceptions.RequestException:

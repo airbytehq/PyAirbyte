@@ -133,9 +133,10 @@ HTTP clients that cannot send custom headers can use the shared standard filter'
 ### Local Demo Mode
 
 Local demo mode is opt-in and STDIO-only: set `AIRBYTE_CLOUD_MCP_LOCAL_DEMO_MODE=1` to
-enable it (it is ignored over the hosted HTTP transport). When enabled, updates and
-deletions are only allowed on resources created in the current session; renames are
-still allowed. The delete guard still applies.
+enable it (it is ignored over the hosted HTTP transport). When enabled, updates (including
+renames), deletions (including cascade targets), starting syncs, and requesting search
+backfills are only allowed on resources created in the current session. Local demo mode
+does not restrict cancelling syncs. The delete guard still applies.
 
 ### Delete Guard
 
@@ -193,6 +194,10 @@ Interactive OIDC requires `AIRBYTE_MCP_OIDC_RSA_PRIVATE_KEY` and
 `/.well-known/jwks.json`. Refresh tokens remain HS256. The MCP verifies access
 tokens with one RSA key at a time, so clients using an old key may need to
 sign in again after rotation.
+
+Browser access tokens carry the versioned hash of the canonical Airbyte user ID.
+All replicas must use the same `AIRBYTE_MCP_TELEMETRY_HMAC_KEY`.
+Browser grants without an owner binding or bound under an old HMAC key require sign-in again.
 
 **SSO customers.** Airbyte Cloud SSO customers sign in through their own Keycloak
 realm, named after their company identifier. When the deployment also sets
@@ -255,8 +260,8 @@ set; the interactive path activates once the OIDC client credentials are set.
   patterns for HTTP `Host` and `Origin` validation. Ports are ignored: an entry
   may carry one for readability, but matching is on hostname only, so
   `example.com:8443` also allows `example.com` on any port.
-- `AIRBYTE_MCP_HTTP_HOST` — host interface to bind for the HTTP server (defaults
-  to `0.0.0.0`).
+- `AIRBYTE_MCP_HTTP_HOST` — host interface to bind for the HTTP server. Defaults
+  to `127.0.0.1`. Set `AIRBYTE_MCP_HTTP_HOST=0.0.0.0` to bind to all interfaces.
 - `AIRBYTE_MCP_LOG_FORMAT` — `text` (default) leaves the existing console
   logging untouched; `json` writes one JSON object per line on stdout,
   including fastmcp and uvicorn logs and Datadog trace-correlation fields.

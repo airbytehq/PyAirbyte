@@ -36,7 +36,6 @@ workspace.permanently_delete_source(deployed_source)
 from __future__ import annotations
 
 import contextlib
-import uuid
 from dataclasses import dataclass, field
 from functools import cached_property
 from typing import TYPE_CHECKING, Any, Literal, overload
@@ -52,6 +51,7 @@ from airbyte._direct_connectors.models import (
 from airbyte._util import api_util, deployment, text_util
 from airbyte._util.api_util import get_web_url_root
 from airbyte._util.registry_spec import get_connector_spec_from_registry
+from airbyte._util.resource_ids import validate_resource_id
 from airbyte.cloud import connectors as cloud_connectors
 from airbyte.cloud import organizations as cloud_organizations
 from airbyte.cloud._credentials import _AirbyteCredentials
@@ -489,13 +489,7 @@ class CloudWorkspace:
         Raises:
             AirbyteLibInputError: If `connection_id` is not a valid UUID.
         """
-        try:
-            uuid.UUID(connection_id)
-        except ValueError:
-            raise exc.AirbyteLibInputError(
-                message="`connection_id` must be a UUID.",
-                context={"connection_id": connection_id},
-            ) from None
+        validate_resource_id(connection_id, parameter="connection_id")
         return CloudConnection(
             workspace=self,
             connection_id=connection_id,

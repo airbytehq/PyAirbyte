@@ -83,10 +83,11 @@ def test_get_connection_validates_connection_id_uuid() -> None:
         api_root="https://api.airbyte.com/v1",
     )
 
-    with pytest.raises(AirbyteLibInputError) as exc_info:
-        workspace.get_connection("not-a-uuid")
+    for connection_id in ("not-a-uuid", "{12345678-1234-1234-1234-1234567890ab}"):
+        with pytest.raises(AirbyteLibInputError) as exc_info:
+            workspace.get_connection(connection_id)
 
-    assert "`connection_id` must be a UUID." in str(exc_info.value)
+        assert "`connection_id` must be a UUID." in str(exc_info.value)
 
     connection_id = "12345678-1234-1234-1234-1234567890ab"
     connection = workspace.get_connection(connection_id)

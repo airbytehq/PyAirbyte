@@ -4,31 +4,46 @@
 from __future__ import annotations
 
 import base64
+import hmac
 import json
 import math
-import re
+import os
 import time
+from asyncio import to_thread
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
+from uuid import UUID
 
+import httpx
+import requests
 from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
 from fastmcp.server.auth import AccessToken
 from fastmcp.server.auth.jwt_issuer import JWTIssuer
+from fastmcp.server.auth.oauth_proxy.models import ClientCode, UpstreamTokenSet
 from fastmcp.server.auth.oidc_proxy import OIDCProxy
 from joserfc import jwt
 from joserfc.errors import JoseError
 from joserfc.jwk import RSAKey
+from key_value.aio.adapters.pydantic import PydanticAdapter
 from mcp.server.auth.provider import TokenError
+from pydantic import BaseModel
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from airbyte.mcp._user_id_hash import hash_user_id, hash_verified_user_claims
+from airbyte import exceptions as exc
+from airbyte._util import api_util
+from airbyte.constants import CLOUD_API_ROOT, CLOUD_API_ROOT_ENV_VAR, CLOUD_CONFIG_API_ROOT_ENV_VAR
+from airbyte.mcp._user_id_hash import hash_user_id, is_user_id_hash
+from airbyte.secrets.base import SecretString
 
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+    from typing import SupportsFloat
+
     from fastmcp.server.auth.oauth_proxy.upstream import AsyncOAuth2Client
     from mcp.server.auth.provider import AuthorizationCode, RefreshToken
     from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
@@ -56,8 +71,8 @@ _ALGORITHM = "RS256"
 _MIN_RSA_BITS = 2048
 _HASH_CLAIM = "user_id_hash"
 _JWT_SEGMENT_COUNT = 3
-_HASH_PATTERN = re.compile(r"[0-9a-f]{64}")
 _IDENTITY_ERROR = "Could not verify the upstream user identity"
+_LINKED_USER_CHECK_TIMEOUT_SECONDS = 10.0
 
 
 def missing_fastmcp_methods(methods: tuple[str, ...]) -> list[str]:
@@ -120,8 +135,34 @@ class OidcAccessTokenSigningConfig:
         )
 
 
-def _valid_hash(value: object) -> bool:
-    return isinstance(value, str) and _HASH_PATTERN.fullmatch(value) is not None
+def _lookup_airbyte_user(access_token: str, subject: str) -> UUID | None:
+    api_root = os.getenv(CLOUD_API_ROOT_ENV_VAR, "").strip() or CLOUD_API_ROOT
+    config_api_root = os.getenv(CLOUD_CONFIG_API_ROOT_ENV_VAR, "").strip() or None
+    timeout = _LINKED_USER_CHECK_TIMEOUT_SECONDS
+    try:
+        user = api_util.get_user_by_auth_id(
+            subject,
+            api_root=api_root,
+            config_api_root=config_api_root,
+            client_id=None,
+            client_secret=None,
+            bearer_token=SecretString(access_token),
+            timeout=(timeout, timeout),
+        )
+    except exc.AirbyteMissingResourceError:
+        return None
+    except exc.AirbyteCloudError as error:
+        if error.context is not None and error.context.get("status_code") in {401, 404}:
+            return None
+        raise
+
+    user_id = user.get("userId")
+    if not isinstance(user_id, str):
+        return None
+    try:
+        return UUID(user_id)
+    except ValueError:
+        return None
 
 
 def peek_jwt_claims(token: str) -> dict[str, Any] | None:
@@ -175,7 +216,7 @@ class Rs256AccessTokenIssuer(JWTIssuer):
     ) -> str:
         """Issue an RSA-signed reference JWT carrying only a hashed identity."""
         digest = (upstream_claims or {}).get(_HASH_CLAIM)
-        if not _valid_hash(digest) or subject is not None or extra_claims:
+        if not is_user_id_hash(digest) or subject is not None or extra_claims:
             msg = "RS256 access tokens require a verified OAuth principal."
             raise JoseError(msg)
         now = int(time.time())
@@ -227,7 +268,7 @@ class Rs256AccessTokenIssuer(JWTIssuer):
             or not isinstance(jti, str)
             or not jti.strip()
             or not _valid_expiry(expiry)
-            or not _valid_hash(claims.get(_HASH_CLAIM))
+            or not is_user_id_hash(claims.get(_HASH_CLAIM))
         ):
             msg = "Invalid RS256 access token claims"
             raise JoseError(msg)
@@ -240,12 +281,72 @@ class _InvalidUpstreamIdentityError(Exception):
     pass
 
 
+class _OwnerBinding(BaseModel):
+    digest: str
+    fingerprint: str
+
+
+class _BoundClientCode(ClientCode):
+    owner: _OwnerBinding | None = None
+
+
+class _BoundUpstreamTokenSet(UpstreamTokenSet):
+    owner: _OwnerBinding | None = None
+
+
+class _BoundCodeStore(PydanticAdapter[_BoundClientCode]):
+    async def put(
+        self,
+        key: str,
+        value: ClientCode,
+        *,
+        collection: str | None = None,
+        ttl: SupportsFloat | None = None,
+    ) -> None:
+        bound = (
+            value
+            if isinstance(value, _BoundClientCode)
+            else _BoundClientCode.model_validate(value.model_dump())
+        )
+        await super().put(key, bound, collection=collection, ttl=ttl)
+
+
+class _BoundUpstreamStore(PydanticAdapter[_BoundUpstreamTokenSet]):
+    on_read: Callable[[_BoundUpstreamTokenSet], None]
+    on_write: Callable[[UpstreamTokenSet], _BoundUpstreamTokenSet]
+
+    def _validate_model(self, value: dict[str, Any]) -> _BoundUpstreamTokenSet | None:
+        record = super()._validate_model(value)
+        if record is not None:
+            self.on_read(record)
+        return record
+
+    async def put(
+        self,
+        key: str,
+        value: UpstreamTokenSet,
+        *,
+        collection: str | None = None,
+        ttl: SupportsFloat | None = None,
+    ) -> None:
+        await super().put(key, self.on_write(value), collection=collection, ttl=ttl)
+
+
 @dataclass
 class _Grant:
     refresh: bool = False
-    digest: str | None = None
+    explicit_refresh: bool = False
+    upstream_id: str | None = None
+    binding: _OwnerBinding | None = None
     expected_digest: str | None = None
+    accepted_fingerprints: set[str] = field(default_factory=set)
     rejected: bool = False
+
+
+class OwnerBoundAccessToken(AccessToken):
+    """The upstream token with the owner hash verified by the proxy."""
+
+    owner_hash: str
 
 
 class SignedOidcProxy(OIDCProxy):
@@ -270,6 +371,24 @@ class SignedOidcProxy(OIDCProxy):
         )
         super().__init__(**oidc_kwargs)
         _check_fastmcp_compatibility(proxy=self)
+        if self._uses_alternate_verification():
+            msg = "Signed OAuth grants require upstream access token verification."
+            raise ValueError(msg)
+        self._code_store = _BoundCodeStore(  # type: ignore[assignment]
+            key_value=self._client_storage,
+            pydantic_model=_BoundClientCode,
+            default_collection="mcp-authorization-codes",
+            raise_on_validation_error=True,
+        )
+        upstream_store = _BoundUpstreamStore(
+            key_value=self._client_storage,
+            pydantic_model=_BoundUpstreamTokenSet,
+            default_collection="mcp-upstream-tokens",
+            raise_on_validation_error=True,
+        )
+        upstream_store.on_read = self._check_explicit_refresh_snapshot
+        upstream_store.on_write = self._bind_upstream_write
+        self._upstream_token_store = upstream_store  # type: ignore[assignment]
 
     def set_mcp_path(self, mcp_path: str | None) -> None:
         """Use FastMCP's advertised issuer and audience for the RSA tokens."""
@@ -292,30 +411,93 @@ class SignedOidcProxy(OIDCProxy):
     async def _jwks(self, _request: Request) -> JSONResponse:
         return JSONResponse({"keys": [self._signing_config.public_jwk]})
 
-    async def _verified_digest(self, idp_tokens: dict[str, Any], *, key: bytes) -> str:
-        token = idp_tokens.get("access_token")
-        if isinstance(token, str) and token.strip():
-            verified = await self._token_validator.verify_token(token)
-            if digest := hash_user_id(verified, key=key):
-                return digest
-        raise _InvalidUpstreamIdentityError
+    def _owner_issuer(self) -> str:
+        return str(self.oidc_config.issuer)
+
+    def _matches_owner_issuer(self, issuer: object) -> bool:
+        return isinstance(issuer, str) and issuer.rstrip("/") == self._owner_issuer().rstrip("/")
+
+    def _fingerprint(self, token: str) -> str:
+        return hmac.digest(
+            self._signing_config.user_hash_key,
+            b"mcp-oauth-bearer\x00" + token.encode("utf-8"),
+            "sha256",
+        ).hex()
+
+    def _matches_bearer(self, binding: _OwnerBinding | None, token: object) -> bool:
+        return (
+            binding is not None
+            and is_user_id_hash(binding.digest)
+            and isinstance(token, str)
+            and binding.fingerprint == self._fingerprint(token)
+        )
+
+    async def _resolve_owner(self, token: object) -> _OwnerBinding | None:
+        if not isinstance(token, str) or not token:
+            return None
+
+        claimed_issuer = (peek_jwt_claims(token) or {}).get("iss")
+        if not self._matches_owner_issuer(claimed_issuer):
+            return None
+        verified = await self._token_validator.verify_token(token)
+        if verified is None or verified.token != token:
+            return None
+        claims = verified.claims or {}
+        issuer, subject = claims.get("iss"), claims.get("sub")
+        if (
+            not self._matches_owner_issuer(issuer)
+            or not isinstance(subject, str)
+            or not subject.strip()
+        ):
+            return None
+        user_id = await to_thread(_lookup_airbyte_user, token, subject)
+        if user_id is None:
+            return None
+        return _OwnerBinding(
+            digest=hash_user_id(user_id, key=self._signing_config.user_hash_key),
+            fingerprint=self._fingerprint(token),
+        )
+
+    def _check_explicit_refresh_snapshot(self, upstream: _BoundUpstreamTokenSet) -> None:
+        grant = self._signing_grant.get()
+        if grant is None or not grant.explicit_refresh:
+            return
+        binding = upstream.owner
+        issuer = (peek_jwt_claims(upstream.access_token) or {}).get("iss")
+        if (
+            upstream.upstream_token_id != grant.upstream_id
+            or binding is None
+            or binding.digest != grant.expected_digest
+            or not self._matches_bearer(binding, upstream.access_token)
+            or not self._matches_owner_issuer(issuer)
+        ):
+            raise _InvalidUpstreamIdentityError
+
+    def _bind_upstream_write(self, upstream: UpstreamTokenSet) -> _BoundUpstreamTokenSet:
+        if not isinstance(upstream, _BoundUpstreamTokenSet):
+            upstream = _BoundUpstreamTokenSet.model_validate(upstream.model_dump())
+        grant = self._signing_grant.get()
+        if grant is not None:
+            if not self._matches_bearer(grant.binding, upstream.access_token):
+                grant.rejected = True
+                raise _InvalidUpstreamIdentityError
+            upstream.owner = grant.binding
+        return upstream
 
     async def exchange_authorization_code(
         self, client: OAuthClientInformationFull, authorization_code: AuthorizationCode
     ) -> OAuthToken:
         """Validate identity before FastMCP stores the upstream grant."""
         code = await self._code_store.get(key=authorization_code.code)
-        if code is None:
-            return await super().exchange_authorization_code(client, authorization_code)
+        if not isinstance(code, _BoundClientCode) or not self._matches_bearer(
+            code.owner, code.idp_tokens.get("access_token")
+        ):
+            raise TokenError("invalid_grant", _IDENTITY_ERROR)
+        grant = self._signing_grant.set(_Grant(binding=code.owner))
         try:
-            digest = await self._verified_digest(
-                code.idp_tokens, key=self._signing_config.user_hash_key
-            )
+            return await super().exchange_authorization_code(client, authorization_code)
         except _InvalidUpstreamIdentityError:
             raise TokenError("invalid_grant", _IDENTITY_ERROR) from None
-        grant = self._signing_grant.set(_Grant(digest=digest))
-        try:
-            return await super().exchange_authorization_code(client, authorization_code)
         finally:
             self._signing_grant.reset(grant)
 
@@ -323,24 +505,39 @@ class SignedOidcProxy(OIDCProxy):
         self, client: OAuthClientInformationFull, refresh_token: RefreshToken, scopes: list[str]
     ) -> OAuthToken:
         """Require the refreshed identity to match the original grant."""
+        upstream = await self._load_refresh_upstream_token(refresh_token.token)
+        if upstream is None:
+            raise TokenError("invalid_grant", _IDENTITY_ERROR)
+        return await self._exchange_refresh_token(client, refresh_token, scopes, upstream)
+
+    async def _load_refresh_upstream_token(self, token: str) -> UpstreamTokenSet | None:
         try:
-            jti = self.jwt_issuer.verify_token(refresh_token.token, expected_token_use="refresh")[
-                "jti"
-            ]
+            jti = self.jwt_issuer.verify_token(token, expected_token_use="refresh")["jti"]
         except (JoseError, KeyError, TypeError) as exc:
             raise TokenError("invalid_grant", "Invalid refresh token") from exc
         mapping = await self._jti_mapping_store.get(key=jti)
-        upstream = (
+        return (
             await self._upstream_token_store.get(key=mapping.upstream_token_id) if mapping else None
         )
-        # Stored access tokens were verified before storage and may now be expired.
-        claims = peek_jwt_claims(upstream.access_token) if upstream else None
-        expected_digest = hash_verified_user_claims(
-            claims or {}, key=self._signing_config.user_hash_key
-        )
-        if expected_digest is None:
+
+    async def _exchange_refresh_token(
+        self,
+        client: OAuthClientInformationFull,
+        refresh_token: RefreshToken,
+        scopes: list[str],
+        upstream: UpstreamTokenSet,
+    ) -> OAuthToken:
+        binding = upstream.owner if isinstance(upstream, _BoundUpstreamTokenSet) else None
+        if binding is None or not self._matches_bearer(binding, upstream.access_token):
             raise TokenError("invalid_grant", _IDENTITY_ERROR)
-        grant = self._signing_grant.set(_Grant(refresh=True, expected_digest=expected_digest))
+        grant = self._signing_grant.set(
+            _Grant(
+                refresh=True,
+                explicit_refresh=True,
+                upstream_id=upstream.upstream_token_id,
+                expected_digest=binding.digest,
+            )
+        )
         try:
             return await super().exchange_refresh_token(client, refresh_token, scopes)
         except _InvalidUpstreamIdentityError:
@@ -357,12 +554,43 @@ class SignedOidcProxy(OIDCProxy):
             # FastMCP may accept the previous bearer after a proactive refresh fails.
             if active_grant.rejected or not isinstance(verified, AccessToken):
                 return None
-            digest = hash_user_id(verified, key=self._signing_config.user_hash_key)
-            return (
-                verified if digest is not None and digest == active_grant.expected_digest else None
+            if self._fingerprint(verified.token) not in active_grant.accepted_fingerprints:
+                return None
+            if active_grant.expected_digest is None:
+                return None
+            return OwnerBoundAccessToken(
+                **verified.model_dump(), owner_hash=active_grant.expected_digest
             )
         finally:
             self._signing_grant.reset(grant)
+
+    def _get_verification_token(self, upstream_token_set: UpstreamTokenSet) -> str | None:
+        token = super()._get_verification_token(upstream_token_set)
+        grant = self._signing_grant.get()
+        if grant is None:
+            return token
+        binding = (
+            upstream_token_set.owner
+            if isinstance(upstream_token_set, _BoundUpstreamTokenSet)
+            else None
+        )
+        if (
+            binding is None
+            or binding.digest != grant.expected_digest
+            or not self._matches_bearer(binding, token)
+        ):
+            return None
+        grant.accepted_fingerprints.add(binding.fingerprint)
+        return token
+
+    async def _try_transparent_refresh(
+        self, upstream_token_set: UpstreamTokenSet
+    ) -> UpstreamTokenSet:
+        grant = self._signing_grant.get()
+        if grant is not None and self._get_verification_token(upstream_token_set) is None:
+            grant.rejected = True
+            raise _InvalidUpstreamIdentityError
+        return await super()._try_transparent_refresh(upstream_token_set)
 
     def _create_upstream_oauth_client(self) -> AsyncOAuth2Client:
         client = super()._create_upstream_oauth_client()
@@ -370,22 +598,21 @@ class SignedOidcProxy(OIDCProxy):
         if grant is None or not grant.refresh:
             return client
         active_grant: _Grant = grant
-        key = self._signing_config.user_hash_key
         refresh = client.refresh_token
 
         async def validated_refresh(
             url: str, *, refresh_token: str | None = None, **params: object
         ) -> dict[str, Any]:
-            response = await refresh(url=url, refresh_token=refresh_token, **params)
             try:
-                digest = await self._verified_digest(response, key=key)
-            except _InvalidUpstreamIdentityError:
+                response = await refresh(url=url, refresh_token=refresh_token, **params)
+                binding = await self._resolve_owner(response.get("access_token"))
+            except (exc.AirbyteCloudError, requests.RequestException, httpx.TransportError):
                 active_grant.rejected = True
-                raise
-            if active_grant.expected_digest is not None and digest != active_grant.expected_digest:
+                raise _InvalidUpstreamIdentityError from None
+            if binding is None or binding.digest != active_grant.expected_digest:
                 active_grant.rejected = True
                 raise _InvalidUpstreamIdentityError
-            active_grant.digest = digest
+            active_grant.binding = binding
             return response
 
         client.refresh_token = validated_refresh  # type: ignore[method-assign]
@@ -396,4 +623,4 @@ class SignedOidcProxy(OIDCProxy):
         idp_tokens: dict[str, Any],  # noqa: ARG002
     ) -> dict[str, Any] | None:
         grant = self._signing_grant.get()
-        return {_HASH_CLAIM: grant.digest} if grant is not None else None
+        return {_HASH_CLAIM: grant.binding.digest} if grant and grant.binding else None

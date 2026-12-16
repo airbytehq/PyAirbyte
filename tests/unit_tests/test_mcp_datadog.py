@@ -33,7 +33,7 @@ from airbyte.exceptions import (
 )
 from airbyte.mcp import _datadog, _error_handling, _otel, _telemetry
 from airbyte.mcp._tool_utils import WORKSPACE_ID_CONFIG_ARG
-from airbyte.mcp._user_id_hash import USER_ID_HASH_KEY_ENV, hash_user_id
+from airbyte.mcp._user_id_hash import USER_ID_HASH_KEY_ENV
 from airbyte.version import get_version
 from airbyte_api.errors import SDKError
 from fastmcp import FastMCP
@@ -44,7 +44,7 @@ from fastmcp_extensions import mcp_server
 from fastmcp_extensions.tool_filters import ToolUnavailableError
 from starlette.testclient import TestClient
 from tests.unit_tests import _mcp_oauth_helpers as oauth
-from tests.unit_tests._mcp_signing_fixtures import ENCODED_HASH_KEY, HASH_KEY
+from tests.unit_tests._mcp_signing_fixtures import ENCODED_HASH_KEY
 
 
 @pytest.mark.parametrize(
@@ -1217,6 +1217,7 @@ def _native_user_hash_contract(spans: list[Any]) -> None:
                 for private in (
                     "upstream-user",
                     "user@example.test",
+                    oauth.OWNER_ID,
                     token,
                     fake.access_token,
                     session,
@@ -1240,25 +1241,35 @@ def _native_user_hash_contract(spans: list[Any]) -> None:
             assert request("tools/list", {}, token).get_tag(workspace_tag) == workspace
 
             fake.access_token = oauth.signed_idp_token(
-                idp_key, issuer, subject="other-user"
+                idp_key,
+                issuer,
+                subject="different-user",
+                extra_claims={"user_id_hash": claim},
             )
             other_token, other_claim = issue()
             assert other_claim != claim
             assert (
                 request("tools/list", {}, other_token).get_tag(hash_tag) == other_claim
             )
-            headless_token = oauth.signed_idp_token(
-                idp_key, application_issuer, subject="service-account"
+            owner_hash = (
+                "v1:58e7008dc86da549f214a5051a7632898205e0a3f3a45c233350710d0851d88d"
             )
-            verified = client.portal.call(
-                headless_verifier.verify_token, headless_token
-            )
-            assert verified is not None
-            headless_digest = hash_user_id(verified, key=HASH_KEY)
-            assert headless_digest is not None
-            assert request("tools/list", {}, headless_token).get_tag(hash_tag) == (
-                headless_digest
-            )
+            assert claim == owner_hash
+            for app_claim in (owner_hash, None, "v1:invalid"):
+                headless_token = oauth.signed_idp_token(
+                    idp_key,
+                    application_issuer,
+                    subject="service-account",
+                    extra_claims={
+                        "user_id": "owner-login-subject",
+                        **(
+                            {"user_id_hash": app_claim} if app_claim is not None else {}
+                        ),
+                    },
+                )
+                assert request("tools/list", {}, headless_token).get_tag(hash_tag) == (
+                    owner_hash if app_claim == owner_hash else None
+                )
             start = len(spans)
             rejected = client.post(
                 "/mcp",
@@ -1275,15 +1286,15 @@ def _native_user_hash_contract(spans: list[Any]) -> None:
                     mp.delenv(USER_ID_HASH_KEY_ENV)
                 else:
                     mp.setenv(USER_ID_HASH_KEY_ENV, invalid_key)
-                without_hash = request(
+                existing_grant = request(
                     "tools/call", {"name": "hash_probe", "arguments": {}}, token
                 )
-                assert without_hash.get_tag(hash_tag) is None
+                assert existing_grant.get_tag(hash_tag) == owner_hash
                 assert (
-                    "user_id_hash"
-                    not in without_hash._get_ctx_item("_llmobs.cached_event")["meta"][
+                    existing_grant._get_ctx_item("_llmobs.cached_event")["meta"][
                         "metadata"
-                    ]
+                    ]["user_id_hash"]
+                    == owner_hash
                 )
 
 

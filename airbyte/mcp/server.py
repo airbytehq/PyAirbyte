@@ -56,7 +56,7 @@ import os
 import pkgutil
 import sys
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, ParamSpec, Protocol
 
 from fastmcp_extensions import (
     JWTAuthConfig,
@@ -71,11 +71,12 @@ from starlette.responses import JSONResponse, PlainTextResponse
 
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Callable
 
     from fastmcp import FastMCP
     from fastmcp.server.auth import AuthProvider
     from fastmcp.server.auth.oidc_proxy import OIDCProxy
+    from fastmcp.server.http import StarletteWithLifespan
     from key_value.aio.protocols.key_value import AsyncKeyValue
     from starlette.requests import Request
 
@@ -316,7 +317,7 @@ OPENAI_APPS_CHALLENGE_PATH = "/.well-known/openai-apps-challenge"
 # Keycloak's own admin realm needs listing. `airbyte` is a regular customer realm.
 AIRBYTE_CLOUD_RESERVED_SSO_REALMS: frozenset[str] = frozenset({"master"})
 
-DEFAULT_HTTP_HOST = "0.0.0.0"
+DEFAULT_HTTP_HOST = "127.0.0.1"
 DEFAULT_HTTP_PORT = 8080
 DEFAULT_MCP_SERVER_URL = f"http://localhost:{DEFAULT_HTTP_PORT}"
 
@@ -714,6 +715,25 @@ def initialize_http_app() -> FastMCP:
     """Configure authentication before serving the shared app over HTTP or SSE."""
     app.auth = _create_auth()
     return app
+
+
+_HttpAppParams = ParamSpec("_HttpAppParams")
+
+
+def _with_http_auth(
+    http_app: Callable[_HttpAppParams, StarletteWithLifespan],
+) -> Callable[_HttpAppParams, StarletteWithLifespan]:
+    @functools.wraps(http_app)
+    def create_app(
+        *args: _HttpAppParams.args, **kwargs: _HttpAppParams.kwargs
+    ) -> StarletteWithLifespan:
+        initialize_http_app()
+        return http_app(*args, **kwargs)
+
+    return create_app
+
+
+app.http_app = _with_http_auth(app.http_app)  # type: ignore[method-assign]
 
 
 def main() -> None:

@@ -15,6 +15,7 @@ from fastmcp_extensions import TraceArg, register_mcp_tools
 from pydantic import BaseModel, Field
 
 from airbyte.cloud.connector_builder._models import (
+    ConnectorBuilderFullSync,
     ConnectorBuilderPublishedVersion,
     ConnectorBuilderReadinessReport,
     ConnectorBuilderStreamReadResult,
@@ -25,10 +26,7 @@ from airbyte.cloud.connector_builder._util import (
     TEST_READ_MAX_RECORDS,
     TEST_READ_MAX_SLICES,
 )
-from airbyte.exceptions import (
-    AirbyteDestructiveToolsDisabledError,
-    AirbyteLibInputError,
-)
+from airbyte.exceptions import AirbyteLibInputError
 from airbyte.mcp._arg_resolvers import (
     resolve_connector_config,
     resolve_list_of_strings,
@@ -38,7 +36,6 @@ from airbyte.mcp._error_handling import redact_agent_text
 from airbyte.mcp._guards import is_trusted_execution_enabled
 from airbyte.mcp._tool_utils import (
     AIRBYTE_CLOUD_WORKSPACE_ID_IS_SET,
-    destructive_tools_allowed,
     mcp_tool,
     register_guid_created_in_session,
 )
@@ -248,7 +245,8 @@ def create_connector_builder_project(
         Field(
             description=(
                 "Optional initial draft. Full YAML contents of the declarative (low-code) "
-                "connector manifest: the file's text, not a filename or path."
+                "connector manifest: the file's text, not a filename or path. "
+                "Maximum 2 MiB of UTF-8 text."
             ),
             default=None,
         ),
@@ -351,7 +349,7 @@ def update_connector_builder_manifest_text(
                 "`replace_full`: `new_text` is the whole manifest. "
                 "`replace_text`: replace the single exact match of `old_text`; fails if "
                 "`old_text` matches zero or several places (add surrounding text to make it "
-                "unique). `replace_all`: replace every exact match of `old_text`."
+                "unique)."
             ),
         ),
     ],
@@ -408,8 +406,10 @@ def update_connector_builder_manifest_text(
     """Edit and save a Connector Builder project's draft manifest. Does not publish anything.
 
     Text edits match against `draft_manifest_yaml` from `get_connector_builder_draft_manifest`.
-    Returns a unified diff from the previous text to the saved text; base later edits on the
-    saved text.
+    The resulting manifest must not exceed 2 MiB of UTF-8 text.
+    Returns a unified diff from the previous text to the saved text, or a message if the
+    renderings, changed-line count, possible line matches, or diff exceeds its limit.
+    Base later edits on the saved text.
     """
     workspace: CloudWorkspace = _get_cloud_workspace(ctx, workspace_id)
     project = workspace.get_connector_builder_project(
@@ -857,23 +857,23 @@ def revert_connector_builder_published_version(
 
 
 @mcp_tool(
+    read_only=True,
     external_access=True,
     insiders_only=True,
 )
 def run_connector_builder_readiness_checks(
     ctx: Context,
     stream_names: Annotated[
-        str | list[str] | None,
+        str | list[str],
         Field(
             description=(
-                "Streams to test-read. The report covers only these streams. Required unless "
-                "`run_full_sync` is set. For dynamic streams, get the generated names from "
+                "One or more streams to test-read. The report covers only these streams. "
+                "For dynamic streams, get the generated names from "
                 "`get_connector_builder_resolved_manifest`."
             ),
-            default=None,
         ),
         TraceArg.FINGERPRINT,
-    ] = None,
+    ],
     *,
     builder_project_id: Annotated[
         str | None,
@@ -908,27 +908,6 @@ def run_connector_builder_readiness_checks(
             default=None,
         ),
     ] = None,
-    run_full_sync: Annotated[
-        bool,
-        Field(
-            description=(
-                "Optional. If no named stream failed or is still pending (or none are named), "
-                "publish the draft and start a full sync of every stream to a no-op destination. "
-                "Returns the job in `full_sync`; poll it with `get_connection_sync_status`."
-            ),
-            default=False,
-        ),
-    ] = False,
-    test_source_id: Annotated[
-        str | None,
-        Field(
-            description=(
-                "Optional. Source on the published definition for the full sync. Defaults to "
-                "the test source from `create_connector_builder_project(create_test_source=True)`."
-            ),
-            default=None,
-        ),
-    ] = None,
 ) -> ConnectorBuilderReadinessReportResult:
     """Check a Connector Builder draft's progress and test-read its streams on Airbyte Cloud.
 
@@ -938,32 +917,22 @@ def run_connector_builder_readiness_checks(
     schemas. A stream is `failed` when its read errored, returned HTTP errors, or logged
     errors. Cloud test reads stop at 5,000 records, 20 pages per slice, and 20 slices, so a
     stream that hits a cap isn't `read_to_end`. The report calls out failures and warnings
-    without judging readiness; report every failure and warning to the user. A full sync
-    validates the whole connector. With `run_full_sync`, the tool publishes the draft and
-    starts that sync once no named stream failed or is pending.
+    without judging readiness; report every failure and warning to the user.
     `warnings` flags reads that may be incomplete (round record counts, a full last page);
     check them, but they don't fail the read.
+
+    This tool does not publish or start a sync. To validate the whole connector, resolve
+    `failed_streams`, `pending_streams`, and `not_attempted_streams` before calling
+    `run_connector_builder_full_sync`, if that tool is available.
     """
-    if run_full_sync and destructive_tools_allowed(ctx) is False:
-        raise AirbyteDestructiveToolsDisabledError(
-            message=(
-                "Destructive tools are disabled by the MCP server policy. "
-                "Omit `run_full_sync` to run diagnostics without a full sync."
-            ),
-        )
     workspace: CloudWorkspace = _get_cloud_workspace(ctx, workspace_id)
     project = workspace.get_connector_builder_project(
         builder_project_id,
         definition_id=definition_id,
     )
-    if run_full_sync:
-        _check_builder_project_created_in_session(project)
     report = project._run_readiness_checks(  # noqa: SLF001
-        resolve_list_of_strings(stream_names) or [],
+        resolve_list_of_strings(stream_names),
         timeout_seconds=timeout_seconds,
-        run_full_sync=run_full_sync,
-        test_source_id=test_source_id,
-        on_resource_created=register_guid_created_in_session,
     )
     report_data = report.model_dump()
     report_data["streams"] = [
@@ -975,6 +944,56 @@ def run_connector_builder_readiness_checks(
             "connector_builder_project_url": project.connector_builder_project_url,
             **report_data,
         }
+    )
+
+
+@mcp_tool(
+    destructive=True,
+    external_access=True,
+    insiders_only=True,
+)
+def run_connector_builder_full_sync(
+    ctx: Context,
+    *,
+    builder_project_id: Annotated[
+        str | None, Field(description=_BUILDER_PROJECT_ID_DESCRIPTION, default=None)
+    ] = None,
+    definition_id: Annotated[
+        str | None, Field(description=_BUILDER_DEFINITION_ID_DESCRIPTION, default=None)
+    ] = None,
+    workspace_id: Annotated[
+        str | None, Field(description=WORKSPACE_ID_TIP_TEXT, default=None), TraceArg.OMIT
+    ],
+    test_source_id: Annotated[
+        str | None,
+        Field(
+            description=(
+                "Source on the published definition to sync from. Defaults to the existing "
+                "test source from `create_connector_builder_project(create_test_source=True)`."
+            ),
+            default=None,
+        ),
+    ] = None,
+) -> ConnectorBuilderFullSync:
+    """Publish the Connector Builder draft and start a full sync to a no-op destination.
+
+    If there is no draft, syncs the published version. Uses an existing test source with
+    completed settings. Creates or reuses the no-op destination and test connection, and
+    selects every stream the test source discovers, replacing the selection on a reused
+    connection. This does not run readiness checks. To test a draft first, use
+    `run_connector_builder_readiness_checks` and resolve failed, pending, or not-attempted
+    reads before starting this sync. Returns the job ID and URL without waiting for the
+    sync to finish; poll with `get_connection_sync_status`.
+    """
+    workspace: CloudWorkspace = _get_cloud_workspace(ctx, workspace_id)
+    project = workspace.get_connector_builder_project(
+        builder_project_id,
+        definition_id=definition_id,
+    )
+    _check_builder_project_created_in_session(project)
+    return project._run_full_sync(  # noqa: SLF001
+        test_source_id=test_source_id,
+        on_resource_created=register_guid_created_in_session,
     )
 
 
