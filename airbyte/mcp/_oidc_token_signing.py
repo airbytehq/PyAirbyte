@@ -8,11 +8,13 @@ import hmac
 import json
 import math
 import os
+import re
 import time
 from asyncio import to_thread
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 from uuid import UUID
 
 import httpx
@@ -47,6 +49,7 @@ if TYPE_CHECKING:
     from fastmcp.server.auth.oauth_proxy.upstream import AsyncOAuth2Client
     from mcp.server.auth.provider import AuthorizationCode, RefreshToken
     from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
+    from pydantic import AnyHttpUrl
     from starlette.requests import Request
 
 
@@ -135,9 +138,36 @@ class OidcAccessTokenSigningConfig:
         )
 
 
-def _lookup_airbyte_user(access_token: str, subject: str) -> UUID | None:
+DISCOVERY_SUFFIX = "/.well-known/openid-configuration"
+
+
+def _owner_lookup_roots() -> tuple[str, str]:
     api_root = os.getenv(CLOUD_API_ROOT_ENV_VAR, "").strip() or CLOUD_API_ROOT
     config_api_root = os.getenv(CLOUD_CONFIG_API_ROOT_ENV_VAR, "").strip() or None
+    return api_root, api_util.get_config_api_root(api_root, config_api_root=config_api_root)
+
+
+def _is_deployment_issuer(issuer: str, config_api_root: str) -> bool:
+    deployment = config_api_root.removesuffix("/api/v1")
+    root = urlsplit(config_api_root)
+    return bool(
+        deployment != config_api_root
+        and root.netloc
+        and not (root.username or root.password or root.query or root.fragment)
+        and re.fullmatch(
+            rf"{re.escape(deployment)}/auth/realms/[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*",
+            issuer.rstrip("/"),
+        )
+    )
+
+
+def _lookup_airbyte_user(access_token: str, subject: str, issuer: str) -> UUID | None:
+    try:
+        api_root, config_api_root = _owner_lookup_roots()
+    except NotImplementedError:
+        return None
+    if not _is_deployment_issuer(issuer, config_api_root):
+        return None
     timeout = _LINKED_USER_CHECK_TIMEOUT_SECONDS
     try:
         user = api_util.get_user_by_auth_id(
@@ -157,10 +187,8 @@ def _lookup_airbyte_user(access_token: str, subject: str) -> UUID | None:
         raise
 
     user_id = user.get("userId")
-    if not isinstance(user_id, str):
-        return None
     try:
-        return UUID(user_id)
+        return UUID(user_id) if isinstance(user_id, str) else None
     except ValueError:
         return None
 
@@ -356,6 +384,7 @@ class SignedOidcProxy(OIDCProxy):
         self,
         *,
         signing_config: OidcAccessTokenSigningConfig,
+        config_url: AnyHttpUrl | str,
         **oidc_kwargs: Any,  # noqa: ANN401
     ) -> None:
         _check_fastmcp_compatibility()
@@ -363,7 +392,16 @@ class SignedOidcProxy(OIDCProxy):
         self._signing_grant: ContextVar[_Grant | None] = ContextVar(
             "mcp_oidc_signing_grant", default=None
         )
-        super().__init__(**oidc_kwargs)
+        discovery_url = str(config_url)
+        expected_issuer = discovery_url.removesuffix(DISCOVERY_SUFFIX)
+        if expected_issuer == discovery_url:
+            msg = "Interactive OIDC requires an Airbyte realm discovery URL."
+            raise ValueError(msg)
+        self._require_deployment_issuer(expected_issuer)
+        super().__init__(config_url=config_url, **oidc_kwargs)
+        if str(self.oidc_config.issuer).rstrip("/") != expected_issuer:
+            msg = "Interactive OIDC discovery issuer does not match its configured Airbyte realm."
+            raise ValueError(msg)
         _check_fastmcp_compatibility(proxy=self)
         if self._uses_alternate_verification():
             msg = "Signed OAuth grants require upstream access token verification."
@@ -408,6 +446,17 @@ class SignedOidcProxy(OIDCProxy):
     def _owner_issuer(self) -> str:
         return str(self.oidc_config.issuer)
 
+    @staticmethod
+    def _require_deployment_issuer(issuer: str) -> None:
+        try:
+            _, config_api_root = _owner_lookup_roots()
+        except NotImplementedError as error:
+            msg = "Interactive OIDC requires an Airbyte Config API root."
+            raise ValueError(msg) from error
+        if not _is_deployment_issuer(issuer, config_api_root):
+            msg = "Interactive OIDC requires an Airbyte realm on the Config API deployment."
+            raise ValueError(msg)
+
     def _matches_owner_issuer(self, issuer: object) -> bool:
         return isinstance(issuer, str) and issuer.rstrip("/") == self._owner_issuer().rstrip("/")
 
@@ -439,12 +488,13 @@ class SignedOidcProxy(OIDCProxy):
         claims = verified.claims or {}
         issuer, subject = claims.get("iss"), claims.get("sub")
         if (
-            not self._matches_owner_issuer(issuer)
+            not isinstance(issuer, str)
+            or not self._matches_owner_issuer(issuer)
             or not isinstance(subject, str)
             or not subject.strip()
         ):
             return None
-        user_id = await to_thread(_lookup_airbyte_user, token, subject)
+        user_id = await to_thread(_lookup_airbyte_user, token, subject, issuer)
         if user_id is None:
             return None
         return _OwnerBinding(

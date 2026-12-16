@@ -187,6 +187,8 @@ Set `AIRBYTE_MCP_OIDC_CLIENT_ID`, `AIRBYTE_MCP_OIDC_CLIENT_SECRET`, and
 `AIRBYTE_MCP_OIDC_CONFIG_URL` (the OIDC discovery URL). Interactive clients open
 a browser (Keycloak Authorization Code + PKCE) and the resulting token is
 verified by the server. No bearer token to manage by hand.
+The default discovery URL and optional SSO discovery URL template must use
+Keycloak realms on the same Airbyte deployment as the Config API.
 
 Interactive OIDC requires `AIRBYTE_MCP_OIDC_RSA_PRIVATE_KEY` and
 `AIRBYTE_MCP_TELEMETRY_HMAC_KEY`. It issues RS256 access tokens with a
