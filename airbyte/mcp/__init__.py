@@ -195,6 +195,10 @@ Interactive OIDC requires `AIRBYTE_MCP_OIDC_RSA_PRIVATE_KEY` and
 tokens with one RSA key at a time, so clients using an old key may need to
 sign in again after rotation.
 
+Access-token validation uses `AIRBYTE_MCP_TELEMETRY_HMAC_KEY`, so all replicas
+must use the same value. Rotating it causes outstanding access tokens to
+return HTTP 401 until clients refresh them.
+
 **SSO customers.** Airbyte Cloud SSO customers sign in through their own Keycloak
 realm, named after their company identifier. When the deployment also sets
 `AIRBYTE_MCP_SSO_OIDC_CONFIG_URL_TEMPLATE`, every interactive login first shows a
