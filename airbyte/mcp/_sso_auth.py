@@ -46,7 +46,6 @@ import asyncio
 import functools
 import inspect
 import logging
-import os
 import re
 import secrets
 import time
@@ -77,20 +76,14 @@ from starlette.responses import RedirectResponse
 from starlette.routing import Route
 
 from airbyte import exceptions as exc
-from airbyte._util import api_util
-from airbyte.constants import (
-    CLOUD_API_ROOT,
-    CLOUD_API_ROOT_ENV_VAR,
-    CLOUD_CONFIG_API_ROOT_ENV_VAR,
-)
 from airbyte.mcp._oidc_token_signing import (
     SIGNING_FASTMCP_METHODS,
     SignedOidcProxy,
+    _BoundClientCode,
     missing_fastmcp_methods,
     peek_jwt_claims,
 )
 from airbyte.mcp._sso_login_page import CHOICE_DEFAULT, CHOICE_SSO, render_login_page
-from airbyte.secrets.base import SecretString
 
 
 if TYPE_CHECKING:
@@ -146,46 +139,12 @@ LOGIN_TTL_SECONDS = 15 * 60
 LAST_REALM_COOKIE_MAX_AGE_SECONDS = 365 * 24 * 3600
 _EMPTY_LIST_COOKIE_MAX_AGE_SECONDS = 60
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
-LINKED_USER_CHECK_TIMEOUT_SECONDS = 10.0
-"""Timeout for each side of the linked-user API request."""
 
 UNLINKED_LOGIN_ERROR_DESCRIPTION = (
     "Login was successful but could not be verified with Airbyte Cloud. Please try again "
     "using SSO or another authentication provider if you believe this was a mistake."
 )
 LOGIN_COMPLETION_ERROR_DESCRIPTION = "Login could not be completed. Please try again."
-
-
-def _token_has_airbyte_user(access_token: str) -> bool:
-    """Return whether `access_token` belongs to a linked user; raise if unverifiable."""
-    api_root = os.getenv(CLOUD_API_ROOT_ENV_VAR, "").strip() or CLOUD_API_ROOT
-    config_api_root = os.getenv(CLOUD_CONFIG_API_ROOT_ENV_VAR, "").strip() or None
-    bearer = SecretString(access_token)
-
-    try:
-        auth_user_id = api_util.get_user_id_from_bearer_token(bearer)
-    except exc.AirbyteLibInputError:
-        return False
-
-    try:
-        user = api_util.get_user_by_auth_id(
-            auth_user_id,
-            api_root=api_root,
-            config_api_root=config_api_root,
-            client_id=None,
-            client_secret=None,
-            bearer_token=bearer,
-            timeout=(LINKED_USER_CHECK_TIMEOUT_SECONDS, LINKED_USER_CHECK_TIMEOUT_SECONDS),
-        )
-    except exc.AirbyteMissingResourceError:
-        return False
-    except exc.AirbyteCloudError as error:
-        if error.context is not None and error.context.get("status_code") in {401, 404}:
-            return False
-        raise
-
-    user_id = user.get("userId")
-    return isinstance(user_id, str) and bool(user_id)
 
 
 class InvalidRealmIdentifierError(ValueError):
@@ -765,6 +724,77 @@ class AirbyteProxyDCRClient(ProxyDCRClient):
 class AirbyteOIDCProxy(SignedOidcProxy):
     """`OIDCProxy` with per-client and deployment-wide redirect validation."""
 
+    async def _handle_idp_callback(self, request: Request) -> HTMLResponse | RedirectResponse:
+        txn_id = request.query_params.get("state")
+        if txn_id and request.query_params.get("code") and not request.query_params.get("error"):
+            txn = await self._transaction_store.get(key=txn_id)
+            if txn is not None:
+                return await self._complete_owner_callback(request, txn)
+        return await super()._handle_idp_callback(request)
+
+    async def _complete_owner_callback(
+        self, request: Request, txn: OAuthTransaction
+    ) -> HTMLResponse | RedirectResponse:
+        response = await super()._handle_idp_callback(request)
+        if not isinstance(response, RedirectResponse) or not response.headers.get("location"):
+            return response
+
+        response_location = response.headers["location"]
+        query = parse_qs(urlsplit(response_location).query, keep_blank_values=True)
+        codes = query.get("code", [])
+        if not codes:
+            return response
+
+        code = codes[-1]
+        code_model = await self._code_store.get(key=code)
+        access_token = code_model.idp_tokens.get("access_token") if code_model is not None else None
+        if (
+            not isinstance(code_model, _BoundClientCode)
+            or code_model.redirect_uri != txn.client_redirect_uri
+            or not isinstance(access_token, str)
+            or not access_token
+        ):
+            if code_model is not None:
+                await self._code_store.delete(key=code)
+            return self._reject_login(
+                response, txn, "server_error", LOGIN_COMPLETION_ERROR_DESCRIPTION
+            )
+
+        try:
+            owner = await self._resolve_owner(access_token)
+        except (exc.AirbyteCloudError, requests.RequestException, httpx.TransportError):
+            await self._code_store.delete(key=code)
+            logger.warning("Unable to verify linked Airbyte user; rejecting interactive login")
+            return self._reject_login(
+                response, txn, "server_error", LOGIN_COMPLETION_ERROR_DESCRIPTION
+            )
+
+        if owner is not None and (ttl := code_model.expires_at - time.time()) > 0:
+            code_model.owner = owner
+            await self._code_store.put(key=code, value=code_model, ttl=ttl)
+            return response
+
+        await self._code_store.delete(key=code)
+        logger.info("Rejected interactive login: upstream token has no linked Airbyte user")
+        return self._reject_login(response, txn, "access_denied", UNLINKED_LOGIN_ERROR_DESCRIPTION)
+
+    def _reject_login(
+        self,
+        response: RedirectResponse,
+        txn: OAuthTransaction,
+        error: str,
+        description: str,
+    ) -> RedirectResponse:
+        error_params = {"error": error, "error_description": description}
+        if txn.client_state is not None:
+            error_params["state"] = txn.client_state
+        response.headers["location"] = build_client_redirect(
+            txn.client_redirect_uri,
+            error_params,
+            iss=str(self.issuer_url),
+        )
+        return response
+
     async def get_client(self, client_id: str) -> OAuthClientInformationFull | None:
         """Use intersection-aware validation for stored DCR clients."""
         client = await super().get_client(client_id)
@@ -1180,70 +1210,14 @@ class AirbyteSsoOidcProxy(AirbyteOIDCProxy):
         except _LoginFlowError as err:
             return err.response()
         with realm_context(endpoints):
-            response = await super()._handle_idp_callback(request)
+            response = await self._complete_owner_callback(request, txn)
         if choice is not None:
             await self._sso_choice_store.delete(key=txn_id)
-        return await self._require_linked_airbyte_user(response, txn)
-
-    async def _require_linked_airbyte_user(
-        self, response: HTMLResponse | RedirectResponse, txn: OAuthTransaction
-    ) -> HTMLResponse | RedirectResponse:
-        if not isinstance(response, RedirectResponse) or not response.headers.get("location"):
-            return response
-
-        response_location = response.headers["location"]
-        query = parse_qs(urlsplit(response_location).query, keep_blank_values=True)
-        codes = query.get("code", [])
-        if not codes:
-            return response
-
-        code = codes[-1]
-        code_model = await self._code_store.get(key=code)
-        access_token = code_model.idp_tokens.get("access_token") if code_model is not None else None
-        if (
-            code_model is None
-            or code_model.redirect_uri != txn.client_redirect_uri
-            or not isinstance(access_token, str)
-            or not access_token
-        ):
-            if code_model is not None:
-                await self._code_store.delete(key=code)
-            return self._reject_login(
-                response, txn, "server_error", LOGIN_COMPLETION_ERROR_DESCRIPTION
-            )
-
-        try:
-            linked = await asyncio.to_thread(_token_has_airbyte_user, access_token)
-        except (exc.AirbyteCloudError, requests.RequestException):
-            await self._code_store.delete(key=code)
-            logger.warning("Unable to verify linked Airbyte user; rejecting interactive login")
-            return self._reject_login(
-                response, txn, "server_error", LOGIN_COMPLETION_ERROR_DESCRIPTION
-            )
-
-        if linked:
-            return response
-
-        await self._code_store.delete(key=code)
-        logger.info("Rejected interactive login: upstream token has no linked Airbyte user")
-        return self._reject_login(response, txn, "access_denied", UNLINKED_LOGIN_ERROR_DESCRIPTION)
-
-    def _reject_login(
-        self,
-        response: RedirectResponse,
-        txn: OAuthTransaction,
-        error: str,
-        description: str,
-    ) -> RedirectResponse:
-        error_params = {"error": error, "error_description": description}
-        if txn.client_state is not None:
-            error_params["state"] = txn.client_state
-        response.headers["location"] = build_client_redirect(
-            txn.client_redirect_uri,
-            error_params,
-            iss=str(self.issuer_url),
-        )
         return response
+
+    def _owner_issuer(self) -> str:
+        endpoints = _active_realm.get()
+        return endpoints.issuer if endpoints is not None else super()._owner_issuer()
 
     async def _endpoints_for_issuer(self, issuer: str | None) -> RealmEndpoints | None:
         """Endpoints for the realm named by `issuer`, or `None` for the default realm.

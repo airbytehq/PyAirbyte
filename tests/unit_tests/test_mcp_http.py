@@ -297,7 +297,7 @@ def test_rs256_verifier_rejects_invalid_claims(
         "aud": issuer.audience,
         "jti": "valid",
         "exp": int(time.time()) + 60,
-        "user_id_hash": "a" * 64,
+        "user_id_hash": "v1:" + "a" * 64,
     }
     if claim == "kid":
         header[claim] = value
@@ -315,7 +315,7 @@ def test_rs256_verifier_does_not_accept_hs256_access(
     issuer, _ = rsa_issuer
     stock = JWTIssuer(issuer.issuer, issuer.audience, bytes(32))
     token = stock.issue_access_token(
-        "client", [], "jti", extra_claims={"user_id_hash": "a" * 64}
+        "client", [], "jti", extra_claims={"user_id_hash": "v1:" + "a" * 64}
     )
     with pytest.raises(JoseError):
         issuer.verify_token(token)

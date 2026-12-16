@@ -81,9 +81,8 @@ credentials are set:
   `user_id_hash` claim, and the public key is served at
   `/.well-known/jwks.json`. Refresh tokens remain HS256. Clients using an old
   RSA key may need to sign in again after key rotation.
-  Access-token validation uses `AIRBYTE_MCP_TELEMETRY_HMAC_KEY`, so all replicas
-  must use the same value. Rotating it causes outstanding access tokens to
-  return HTTP 401 until clients refresh them.
+  All replicas must use the same `AIRBYTE_MCP_TELEMETRY_HMAC_KEY`. Browser grants
+  without an owner binding or bound under an old HMAC key require sign-in again.
 - `AIRBYTE_MCP_OIDC_CLIENT_STORAGE_FACTORY`: optional `"package.module:callable"`
   naming a durable OAuth-state store factory (defaults to in-memory)
 - `AIRBYTE_MCP_SSO_OIDC_CONFIG_URL_TEMPLATE`: optional; enables SSO realm login.
