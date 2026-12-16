@@ -5,7 +5,7 @@ import pytest
 from airbyte.cloud.workspaces import CloudWorkspace
 
 TEST_YAML_MANIFEST = {
-    "version": "0.1.0",
+    "version": "7.0.0",
     "type": "DeclarativeSource",
     "check": {
         "type": "CheckStream",
@@ -86,11 +86,11 @@ def test_publish_custom_yaml_source(
         assert fetched.connector_type == "source"
 
         updated_manifest = TEST_YAML_MANIFEST.copy()
-        updated_manifest["version"] = "0.2.0"
+        updated_manifest["version"] = "7.1.0"
         updated = fetched.update_definition(
             manifest_yaml=updated_manifest,
         )
-        assert updated.manifest["version"] == "0.2.0"
+        assert updated.manifest["version"] == "7.1.0"
 
     finally:
         fetched = cloud_workspace.get_custom_source_definition(
