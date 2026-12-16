@@ -769,14 +769,19 @@ class AirbyteOIDCProxy(SignedOidcProxy):
                 response, txn, "server_error", LOGIN_COMPLETION_ERROR_DESCRIPTION
             )
 
-        if owner is not None and (ttl := code_model.expires_at - time.time()) > 0:
+        ttl = code_model.expires_at - time.time()
+        if owner is not None and ttl > 0:
             code_model.owner = owner
             await self._code_store.put(key=code, value=code_model, ttl=ttl)
             return response
 
         await self._code_store.delete(key=code)
-        logger.info("Rejected interactive login: upstream token has no linked Airbyte user")
-        return self._reject_login(response, txn, "access_denied", UNLINKED_LOGIN_ERROR_DESCRIPTION)
+        if owner is None:
+            logger.info("Rejected interactive login: upstream token has no linked Airbyte user")
+            error, description = "access_denied", UNLINKED_LOGIN_ERROR_DESCRIPTION
+        else:
+            error, description = "server_error", LOGIN_COMPLETION_ERROR_DESCRIPTION
+        return self._reject_login(response, txn, error, description)
 
     def _reject_login(
         self,

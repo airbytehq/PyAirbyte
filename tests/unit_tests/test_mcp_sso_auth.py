@@ -1866,6 +1866,69 @@ def test_rs256_transparent_refresh_requires_same_identity(
             assert current.model_dump() == previous
 
 
+@pytest.mark.parametrize("binding", ["same_owner", "unbound", "different_owner"])
+def test_transparent_refresh_recovers_only_same_owner(
+    monkeypatch: MonkeyPatch, idp_key: RSAKey, binding: str
+) -> None:
+    fake = _stub_signed_idp(monkeypatch, idp_key, DEFAULT_ISSUER)
+    _patch_default_discovery(monkeypatch)
+    proxy = sso.AirbyteOIDCProxy(**_proxy_kwargs(token_expiry_threshold_seconds=600))
+    with TestClient(
+        Starlette(routes=proxy.get_routes("/mcp")), base_url=BASE_URL
+    ) as client:
+        assert client.portal is not None
+        code = _browser_code(client, client.portal, proxy, sso_choice=None)
+        login = _redeem_code(client, code)
+        assert login.status_code == 200, login.text
+        access_token = login.json()["access_token"]
+        old_bearer = fake.access_token
+        subject = "different-user" if binding == "different_owner" else "upstream-user"
+        new_bearer = _signed_idp_token(
+            idp_key, DEFAULT_ISSUER, subject=subject, expires_in=3600
+        )
+        owner = client.portal.call(proxy._resolve_owner, new_bearer)  # noqa: SLF001
+        assert owner is not None
+
+        validator = proxy._token_validator  # noqa: SLF001
+        verify_token = validator.verify_token
+
+        async def verify(token: str) -> AccessToken | None:
+            return None if token == old_bearer else await verify_token(token)
+
+        monkeypatch.setattr(validator, "verify_token", verify)
+        jti = proxy.jwt_issuer.verify_token(access_token)["jti"]
+        storage = proxy._client_storage  # noqa: SLF001
+        refresh = fake.refresh_token
+
+        async def refresh_after_other_replica(**kwargs: Any) -> dict[str, Any]:
+            await refresh(**kwargs)
+            mapping = await proxy._jti_mapping_store.get(key=jti)  # noqa: SLF001
+            assert mapping is not None
+            key = mapping.upstream_token_id
+            record = await storage.get(key=key, collection="mcp-upstream-tokens")
+            assert record is not None
+            record.update(
+                access_token=new_bearer,
+                expires_at=time.time() + 3600,
+                refresh_token="rotated-by-other-replica",
+                owner=None if binding == "unbound" else owner.model_dump(),
+            )
+            await storage.put(
+                key=key, value=record, collection="mcp-upstream-tokens", ttl=3600
+            )
+            raise OAuthError(error="invalid_grant")
+
+        monkeypatch.setattr(fake, "refresh_token", refresh_after_other_replica)
+        verified = client.portal.call(proxy.load_access_token, access_token)
+        assert [call["refresh_token"] for call in fake.refresh_calls] == [
+            "upstream-refresh"
+        ]
+        if binding == "same_owner":
+            assert verified is not None and verified.token == new_bearer
+        else:
+            assert verified is None
+
+
 @pytest.mark.parametrize(
     "binding",
     ["valid", "legacy_code", "legacy_grant", "mismatched_grant", "explicit_reread"],
@@ -2247,6 +2310,36 @@ def test_callback_fails_closed_when_linked_user_lookup_is_unavailable(
         "__Host-MCP_CONSENT_BINDING" in header and "max-age=0" in header.lower()
         for header in set_cookie_headers
     )
+
+
+def test_callback_reports_server_error_when_code_expires_during_owner_lookup(
+    harness: _Harness, monkeypatch: MonkeyPatch
+) -> None:
+    txn_id, _ = _login_sso(harness, "acme")
+    _install_fake_upstream(monkeypatch, harness.proxy, _issuer("acme"))
+    code_keys = _capture_code_store_put(harness, monkeypatch)
+    clock = Mock(wraps=time)
+    monkeypatch.setattr(sso, "time", clock)
+
+    def expire_code(auth_user_id: str, **_kwargs: Any) -> dict[str, str]:
+        clock.time.return_value = (
+            time.time() + fastmcp_proxy_module.DEFAULT_AUTH_CODE_EXPIRY_SECONDS + 1
+        )
+        return _fake_user_by_auth_id(auth_user_id)
+
+    monkeypatch.setattr(api_util, "get_user_by_auth_id", expire_code)
+    response = harness.client.get(
+        f"/auth/callback?code=idp-code&state={txn_id}", follow_redirects=False
+    )
+
+    assert response.status_code == 302
+    query = parse_qs(urlsplit(response.headers["location"]).query)
+    assert query["error"] == ["server_error"]
+    assert query["error_description"] == [sso.LOGIN_COMPLETION_ERROR_DESCRIPTION]
+    assert query["state"] == ["client-state"]
+    assert "code" not in query
+    assert len(code_keys) == 1
+    assert harness.run(harness.proxy._code_store.get, key=code_keys[0]) is None
 
 
 def test_linked_user_lookup_uses_environment_api_roots(
