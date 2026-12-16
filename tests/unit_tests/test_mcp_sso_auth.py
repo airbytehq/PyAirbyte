@@ -936,11 +936,19 @@ def test_proxy_wires_multi_realm_verifier(monkeypatch: MonkeyPatch) -> None:
 
 
 @pytest.mark.parametrize("with_sso", [False, True], ids=["oidc", "sso"])
+@pytest.mark.parametrize(
+    "api_port", ["", ":443"], ids=["implicit-port", "explicit-port"]
+)
 def test_interactive_oidc_starts_with_hosted_cloud_defaults(
-    monkeypatch: MonkeyPatch, with_sso: bool
+    monkeypatch: MonkeyPatch, with_sso: bool, api_port: str
 ) -> None:
     monkeypatch.delenv("AIRBYTE_CLOUD_API_URL", raising=False)
     monkeypatch.delenv("AIRBYTE_CLOUD_CONFIG_API_URL", raising=False)
+    if api_port:
+        monkeypatch.setenv(
+            "AIRBYTE_CLOUD_CONFIG_API_URL",
+            f"https://cloud.airbyte.com{api_port}/api/v1",
+        )
     issuer = _issuer("airbyte")
     _patch_default_discovery(monkeypatch, issuer)
     kwargs = _proxy_kwargs(config_url=f"{issuer}{sso.DISCOVERY_SUFFIX}")
@@ -952,6 +960,16 @@ def test_interactive_oidc_starts_with_hosted_cloud_defaults(
     )
 
     assert str(proxy.oidc_config.issuer) == issuer
+
+
+def test_interactive_oidc_refuses_a_different_config_api_port(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(
+        "AIRBYTE_CLOUD_CONFIG_API_URL", "https://cloud.airbyte.com:8443/api/v1"
+    )
+    with pytest.raises(ValueError, match="realm on the Config API deployment"):
+        sso.AirbyteOIDCProxy(**_proxy_kwargs())
 
 
 @pytest.mark.parametrize("with_sso", [False, True], ids=["oidc", "sso"])
@@ -2400,7 +2418,9 @@ def test_linked_user_lookup_uses_environment_api_roots(
     harness: _Harness, monkeypatch: MonkeyPatch
 ) -> None:
     monkeypatch.setenv("AIRBYTE_CLOUD_API_URL", "https://custom-api.example/v1")
-    monkeypatch.setenv("AIRBYTE_CLOUD_CONFIG_API_URL", f"{CLOUD_CONFIG_API_ROOT}/")
+    monkeypatch.setenv(
+        "AIRBYTE_CLOUD_CONFIG_API_URL", "https://cloud.airbyte.com:443/api/v1/"
+    )
     txn_id, _ = _login_sso(harness, "acme")
     _install_fake_upstream(monkeypatch, harness.proxy, _issuer("acme"))
 
@@ -2412,7 +2432,7 @@ def test_linked_user_lookup_uses_environment_api_roots(
     assert len(harness.user_lookup_calls) == 1
     lookup = harness.user_lookup_calls[0]
     assert lookup["api_root"] == "https://custom-api.example/v1"
-    assert lookup["config_api_root"] == CLOUD_CONFIG_API_ROOT
+    assert lookup["config_api_root"] == "https://cloud.airbyte.com:443/api/v1"
 
 
 def test_linked_user_lookup_rejects_changed_config_api_deployment(

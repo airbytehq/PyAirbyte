@@ -45,6 +45,7 @@ from airbyte.secrets.base import SecretString
 if TYPE_CHECKING:
     from collections.abc import Callable
     from typing import SupportsFloat
+    from urllib.parse import SplitResult
 
     from fastmcp.server.auth.oauth_proxy.upstream import AsyncOAuth2Client
     from mcp.server.auth.provider import AuthorizationCode, RefreshToken
@@ -147,16 +148,31 @@ def _owner_lookup_roots() -> tuple[str, str]:
     return api_root, api_util.get_config_api_root(api_root, config_api_root=config_api_root)
 
 
+def _deployment_origin(url: SplitResult) -> tuple[str, str]:
+    default_port = {"http": 80, "https": 443}.get(url.scheme)
+    authority = (
+        url.netloc.rsplit(":", 1)[0] if default_port and url.port == default_port else url.netloc
+    )
+    return url.scheme, authority
+
+
 def _is_deployment_issuer(issuer: str, config_api_root: str) -> bool:
-    deployment = config_api_root.removesuffix("/api/v1")
-    root = urlsplit(config_api_root)
+    if any(character in issuer + config_api_root for character in "?#\r\n\t"):
+        return False
+    try:
+        root, realm = urlsplit(config_api_root), urlsplit(issuer)
+        same_origin = _deployment_origin(root) == _deployment_origin(realm)
+    except ValueError:
+        return False
+    deployment_path = root.path.removesuffix("/api/v1")
     return bool(
-        deployment != config_api_root
-        and root.netloc
-        and not (root.username or root.password or root.query or root.fragment)
+        deployment_path != root.path
+        and root.hostname
+        and not (root.username or root.password or realm.username or realm.password)
+        and same_origin
         and re.fullmatch(
-            rf"{re.escape(deployment)}/auth/realms/[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*",
-            issuer.rstrip("/"),
+            rf"{re.escape(deployment_path)}/auth/realms/[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*",
+            realm.path.rstrip("/"),
         )
     )
 
