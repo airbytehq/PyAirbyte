@@ -144,6 +144,7 @@ Tracing backend selection:
 from __future__ import annotations
 
 import logging
+import os
 import re
 from typing import TYPE_CHECKING
 from urllib.parse import urlparse
@@ -158,7 +159,17 @@ from fastmcp_extensions import (
 )
 
 from airbyte._util.unsupported_inputs import check_unsupported_env_vars
-from airbyte.constants import set_hosted_mcp_mode
+from airbyte.cloud._credentials import (
+    BEARER_TOKEN_ENV_VAR,
+    CLIENT_ID_ENV_VAR,
+    CLIENT_SECRET_ENV_VAR,
+)
+from airbyte.constants import (
+    CLOUD_BEARER_TOKEN_ENV_VAR,
+    CLOUD_CLIENT_ID_ENV_VAR,
+    CLOUD_CLIENT_SECRET_ENV_VAR,
+    set_hosted_mcp_mode,
+)
 from airbyte.mcp._client_credentials import (
     client_credentials_enabled,
     wrap_if_enabled,
@@ -295,10 +306,32 @@ def _require_http_auth(auth: AuthProvider | None) -> AuthProvider:
     return auth
 
 
+def _reject_hosted_cloud_credentials() -> None:
+    """Reject process-wide Cloud credentials for the hosted server."""
+    configured_names = [
+        name
+        for name in (
+            CLOUD_BEARER_TOKEN_ENV_VAR,
+            CLOUD_CLIENT_ID_ENV_VAR,
+            CLOUD_CLIENT_SECRET_ENV_VAR,
+            BEARER_TOKEN_ENV_VAR,
+            CLIENT_ID_ENV_VAR,
+            CLIENT_SECRET_ENV_VAR,
+        )
+        if name in os.environ
+    ]
+    if configured_names:
+        raise ValueError(
+            "Hosted Cloud MCP cannot start with Cloud credential environment variables set: "
+            f"{', '.join(configured_names)}. Unset these variables and restart."
+        )
+
+
 def main() -> None:
     """Start the Airbyte MCP server with HTTP transport."""
     from airbyte.mcp._otel import SessionIdHeaderDigest, install  # noqa: PLC0415
 
+    _reject_hosted_cloud_credentials()
     log_format = resolve_log_format()
     auth = _require_http_auth(app.auth)
     uvicorn_config = configure_logging(log_format)
