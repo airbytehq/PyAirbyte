@@ -1850,9 +1850,7 @@ def test_sso_rs256_rejected_refresh_preserves_previous_token_and_realm(
         jwks_unavailable = True
         monotonic_offset += 3601
         if failure == "bad_signature":
-            fake.access_token = _signed_idp_token(
-                signing_config.signing_key, issuer
-            )
+            fake.access_token = _signed_idp_token(signing_config.signing_key, issuer)
         else:
             subject = {
                 "missing_principal": None,
