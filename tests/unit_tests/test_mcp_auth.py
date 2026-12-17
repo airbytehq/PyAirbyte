@@ -777,6 +777,30 @@ def test_entrypoint_with_oidc_and_no_signing_keys(
         assert b"Airbyte MCP server stopped." in result.stderr
 
 
+@pytest.mark.parametrize("transport", ["http", "sse"])
+def test_http_app_preserves_explicit_auth(
+    monkeypatch: MonkeyPatch, transport: str
+) -> None:
+    _clear_all_auth_env(monkeypatch)
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from fastmcp.server.auth.providers.jwt import StaticTokenVerifier; "
+            "from airbyte.mcp.server import app; "
+            "provider = StaticTokenVerifier(tokens={}); "
+            "app.auth = provider; "
+            f"app.http_app(transport={transport!r}); "
+            "assert app.auth is provider",
+        ],
+        capture_output=True,
+        check=False,
+        timeout=60,
+    )
+
+    assert result.returncode == 0, result.stderr
+
+
 @pytest.fixture(scope="module")
 def rsa_private_key() -> rsa.RSAPrivateKey:
     return rsa.generate_private_key(public_exponent=65537, key_size=2048)

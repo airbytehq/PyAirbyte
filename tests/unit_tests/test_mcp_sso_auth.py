@@ -47,6 +47,7 @@ from fastmcp.server.auth import MultiAuth, TokenVerifier
 from fastmcp.server.auth.auth import AccessToken
 from fastmcp.server.auth.oauth_proxy import proxy as fastmcp_proxy_module
 from fastmcp.server.auth.oauth_proxy.models import JTIMapping, UpstreamTokenSet
+from fastmcp.server.auth.providers import jwt as jwt_provider
 from fastmcp.server.auth.providers.jwt import JWTVerifier
 from fastmcp_extensions import OIDCAuthConfig, build_mcp_auth
 from joserfc import jwt
@@ -875,6 +876,25 @@ def test_interactive_oidc_starts_with_hosted_cloud_defaults(
     assert str(proxy.oidc_config.issuer) == issuer
 
 
+@pytest.mark.parametrize(("scheme", "port"), [("https", 443), ("http", 80)])
+@pytest.mark.parametrize("discovered_port", [False, True])
+def test_interactive_oidc_discovery_accepts_explicit_default_port(
+    monkeypatch: MonkeyPatch, scheme: str, port: int, discovered_port: bool
+) -> None:
+    host = "localhost"
+    monkeypatch.setenv("AIRBYTE_CLOUD_CONFIG_API_URL", f"{scheme}://{host}/api/v1")
+    path = "/auth/realms/airbyte"
+    configured_issuer = f"{scheme}://{host}:{port}{path}"
+    issuer = configured_issuer if discovered_port else f"{scheme}://{host}{path}"
+    _patch_default_discovery(monkeypatch, issuer)
+
+    proxy = sso.AirbyteOIDCProxy(
+        **_proxy_kwargs(config_url=f"{configured_issuer}{sso.DISCOVERY_SUFFIX}")
+    )
+
+    assert str(proxy.oidc_config.issuer) == issuer
+
+
 def test_interactive_oidc_refuses_a_different_config_api_port(
     monkeypatch: MonkeyPatch,
 ) -> None:
@@ -1524,8 +1544,31 @@ def test_rs256_browser_token_and_refresh(
         assert posts == [f"{issuer}/protocol/openid-connect/revoke"] * 2
 
 
+def _raise_refresh_transport_failure(failure: str) -> None:
+    if failure == "offline":
+        raise httpx2.ConnectError("offline")
+    if failure == "upstream_5xx":
+        request = httpx2.Request(
+            "POST", f"{DEFAULT_ISSUER}/protocol/openid-connect/token"
+        )
+        httpx2.Response(502, request=request).raise_for_status()
+
+
+def _owner_lookup_unavailable(*_args: object, **_kwargs: object) -> dict[str, str]:
+    raise AirbyteCloudError(message="Unavailable", context={"status_code": 503})
+
+
 @pytest.mark.parametrize(
-    "failure", ["bad_signature", "missing_principal", "different_principal", "offline"]
+    "failure",
+    [
+        "bad_signature",
+        "missing_principal",
+        "different_principal",
+        "offline",
+        "upstream_5xx",
+        "lookup_5xx",
+        "jwks_outage",
+    ],
 )
 def test_sso_rs256_rejected_refresh_preserves_previous_token_and_realm(
     monkeypatch: MonkeyPatch,
@@ -1534,7 +1577,26 @@ def test_sso_rs256_rejected_refresh_preserves_previous_token_and_realm(
     failure: str,
 ) -> None:
     issuer = _issuer("acme")
-    fake = _stub_signed_idp(monkeypatch, idp_key, issuer)
+    jwks_unavailable = False
+    monotonic_offset = 0
+    if failure == "jwks_outage":
+
+        async def get_jwks(_client: httpx2.AsyncClient, url: str) -> httpx2.Response:
+            if jwks_unavailable:
+                raise httpx2.ConnectError("JWKS unavailable")
+            return httpx2.Response(
+                200,
+                request=httpx2.Request("GET", url),
+                json={"keys": [idp_key.as_dict(private=False)]},
+            )
+
+        clock = Mock(wraps=time)
+        clock.monotonic.side_effect = lambda: time.monotonic() + monotonic_offset
+        monkeypatch.setattr(jwt_provider, "time", clock)
+        monkeypatch.setattr(httpx2.AsyncClient, "get", get_jwks)
+    fake = _stub_signed_idp(
+        monkeypatch, idp_key, issuer, stub_jwks=failure != "jwks_outage"
+    )
     proxy = _make_proxy(monkeypatch, signing_config=signing_config)
     with TestClient(
         Starlette(routes=proxy.get_routes("/mcp")), base_url=BASE_URL
@@ -1556,19 +1618,26 @@ def test_sso_rs256_rejected_refresh_preserves_previous_token_and_realm(
             return state
 
         previous = client.portal.call(stored).model_dump()
+        temporary = failure in {"offline", "upstream_5xx", "lookup_5xx", "jwks_outage"}
+        jwks_unavailable = True
+        monotonic_offset += 3601
         if failure == "bad_signature":
-            fake.access_token = _signed_idp_token(
-                signing_config.signing_key, DEFAULT_ISSUER
-            )
+            fake.access_token = _signed_idp_token(signing_config.signing_key, issuer)
         else:
-            subject = None if failure == "missing_principal" else "different-user"
+            subject = {
+                "missing_principal": None,
+                "different_principal": "different-user",
+            }.get(failure, "upstream-user")
             fake.access_token = _signed_idp_token(idp_key, issuer, subject=subject)
+        if failure == "lookup_5xx":
+            monkeypatch.setattr(
+                api_util, "get_user_by_auth_id", _owner_lookup_unavailable
+            )
         attempted_refresh = fake.refresh_token
 
         async def rejected_refresh(**kwargs: Any) -> dict[str, Any]:
             response = await attempted_refresh(**kwargs)
-            if failure == "offline":
-                raise httpx2.ConnectError("offline")
+            _raise_refresh_transport_failure(failure)
             return {
                 **response,
                 "refresh_token": "rejected-rotation",
@@ -1577,8 +1646,12 @@ def test_sso_rs256_rejected_refresh_preserves_previous_token_and_realm(
         monkeypatch.setattr(fake, "refresh_token", rejected_refresh)
         for _ in range(2):
             response = _redeem_refresh(client, refresh)
-            assert response.status_code == 401, response.text
-            assert response.json() == _OAUTH_IDENTITY_ERROR
+            if temporary:
+                assert response.status_code == 503, response.text
+                assert response.headers["cache-control"] == "no-store"
+            else:
+                assert response.status_code == 401, response.text
+                assert response.json() == _OAUTH_IDENTITY_ERROR
             assert client.portal.call(stored).model_dump() == previous
         assert [call["url"] for call in fake.refresh_calls] == [
             f"{issuer}/protocol/openid-connect/token"
@@ -1586,6 +1659,13 @@ def test_sso_rs256_rejected_refresh_preserves_previous_token_and_realm(
         assert [call["refresh_token"] for call in fake.refresh_calls] == [
             "upstream-refresh"
         ] * 2
+        if temporary:
+            jwks_unavailable = False
+            monotonic_offset += 31
+            monkeypatch.setattr(api_util, "get_user_by_auth_id", _fake_user_by_auth_id)
+            monkeypatch.setattr(fake, "refresh_token", attempted_refresh)
+            response = _redeem_refresh(client, refresh)
+            assert response.status_code == 200, response.text
 
 
 @pytest.mark.parametrize("with_sso", [False, True], ids=["oidc", "sso"])
@@ -1599,6 +1679,8 @@ def test_sso_rs256_rejected_refresh_preserves_previous_token_and_realm(
         "different",
         "bad_uuid",
         "offline",
+        "upstream_5xx",
+        "lookup_5xx",
         "locked_mismatch",
         "recovery_unbound",
     ],
@@ -1671,12 +1753,15 @@ def test_rs256_transparent_refresh_requires_same_identity(
         fake.access_token = _signed_idp_token(
             key, issuer, subject=subject, expires_in=3600
         )
+        if identity == "lookup_5xx":
+            monkeypatch.setattr(
+                api_util, "get_user_by_auth_id", _owner_lookup_unavailable
+            )
         refresh = fake.refresh_token
 
         async def rotate(**kwargs: Any) -> dict[str, Any]:
             response = await refresh(**kwargs)
-            if identity == "offline":
-                raise httpx2.ConnectError("offline")
+            _raise_refresh_transport_failure(identity)
             if identity == "recovery_unbound":
                 raise OAuthError(error="invalid_grant")
             if identity == "missing_token":

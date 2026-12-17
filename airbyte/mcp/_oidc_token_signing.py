@@ -13,6 +13,7 @@ import time
 from asyncio import to_thread
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from http import HTTPStatus
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -27,12 +28,14 @@ from fastmcp.server.auth import AccessToken
 from fastmcp.server.auth.jwt_issuer import JWTIssuer
 from fastmcp.server.auth.oauth_proxy.models import ClientCode, UpstreamTokenSet
 from fastmcp.server.auth.oidc_proxy import OIDCProxy
+from fastmcp.server.auth.providers.jwt import JWTVerifier
 from joserfc import jwt
 from joserfc.errors import JoseError
 from joserfc.jwk import RSAKey
 from key_value.aio.adapters.pydantic import PydanticAdapter
 from mcp.server.auth.provider import TokenError
 from pydantic import BaseModel
+from starlette.exceptions import HTTPException
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
@@ -40,6 +43,7 @@ from airbyte import exceptions as exc
 from airbyte._util import api_util
 from airbyte.constants import CLOUD_API_ROOT, CLOUD_API_ROOT_ENV_VAR, CLOUD_CONFIG_API_ROOT_ENV_VAR
 from airbyte.mcp._user_id_hash import hash_user_id, is_user_id_hash
+from airbyte.mcp._user_identity import lookup_airbyte_user_by_subject
 from airbyte.secrets.base import SecretString
 
 
@@ -48,6 +52,7 @@ if TYPE_CHECKING:
     from typing import SupportsFloat
     from urllib.parse import SplitResult
 
+    from fastmcp.server.auth import TokenVerifier
     from fastmcp.server.auth.oauth_proxy.upstream import AsyncOAuth2Client
     from mcp.server.auth.provider import AuthorizationCode, RefreshToken
     from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
@@ -61,6 +66,7 @@ SIGNING_FASTMCP_METHODS = (
     "exchange_authorization_code",
     "exchange_refresh_token",
     "load_access_token",
+    "get_token_verifier",
     "_create_upstream_oauth_client",
     "_extract_upstream_claims",
     "_get_verification_token",
@@ -82,6 +88,7 @@ _HASH_CLAIM = "user_id_hash"
 _JWT_SEGMENT_COUNT = 3
 _IDENTITY_ERROR = "Could not verify the upstream user identity"
 _LINKED_USER_CHECK_TIMEOUT_SECONDS = 10.0
+_VERIFYING_REFRESH_OWNER: ContextVar[bool] = ContextVar("verifying_refresh_owner", default=False)
 
 
 def missing_fastmcp_methods(methods: tuple[str, ...]) -> list[str]:
@@ -97,6 +104,12 @@ def _check_fastmcp_compatibility(*, proxy: OIDCProxy | None = None) -> None:
     )
     if proxy is None and not hasattr(PydanticAdapter, "_validate_model"):
         missing.append("PydanticAdapter._validate_model")
+    if proxy is None:
+        missing.extend(
+            f"JWTVerifier.{name}"
+            for name in ("_fetch_jwks", "_get_jwks_key")
+            if not hasattr(JWTVerifier, name)
+        )
     if missing:
         msg = (
             f"The installed FastMCP lacks OAuth signing members: {', '.join(missing)}. "
@@ -191,16 +204,13 @@ def _lookup_airbyte_user(access_token: str, subject: str, issuer: str) -> UUID |
         return None
     if not _is_deployment_issuer(issuer, config_api_root):
         return None
-    timeout = _LINKED_USER_CHECK_TIMEOUT_SECONDS
     try:
-        user = api_util.get_user_by_auth_id(
+        user = lookup_airbyte_user_by_subject(
             subject,
             api_root=api_root,
             config_api_root=config_api_root,
-            client_id=None,
-            client_secret=None,
             bearer_token=SecretString(access_token),
-            timeout=(timeout, timeout),
+            timeout=_LINKED_USER_CHECK_TIMEOUT_SECONDS,
         )
     except exc.AirbyteMissingResourceError:
         return None
@@ -209,9 +219,8 @@ def _lookup_airbyte_user(access_token: str, subject: str, issuer: str) -> UUID |
             return None
         raise
 
-    user_id = user.get("userId")
     try:
-        return UUID(user_id) if isinstance(user_id, str) else None
+        return UUID(user.user_id) if user is not None else None
     except ValueError:
         return None
 
@@ -332,6 +341,36 @@ class _InvalidUpstreamIdentityError(Exception):
     pass
 
 
+class _UpstreamJwksUnavailableError(Exception):
+    pass
+
+
+class RefreshAwareJWTVerifier(JWTVerifier):
+    """Keep JWKS outages distinguishable during refresh owner verification."""
+
+    _jwks_unavailable = False
+
+    async def _fetch_jwks(self) -> dict[str, Any]:
+        self._jwks_unavailable = False
+        try:
+            return await super()._fetch_jwks()
+        except (httpx.TransportError, httpx2.TransportError):
+            self._jwks_unavailable = True
+            raise
+        except (httpx.HTTPStatusError, httpx2.HTTPStatusError) as error:
+            self._jwks_unavailable = error.response.status_code >= HTTPStatus.INTERNAL_SERVER_ERROR
+            raise
+
+    async def _get_jwks_key(self, kid: str | None) -> str:
+        try:
+            return await super()._get_jwks_key(kid)
+        except ValueError:
+            # FastMCP also reports a missing key during its cooldown after a failed fetch.
+            if self._jwks_unavailable and _VERIFYING_REFRESH_OWNER.get():
+                raise _UpstreamJwksUnavailableError from None
+            raise
+
+
 class _OwnerBinding(BaseModel):
     digest: str
     fingerprint: str
@@ -427,8 +466,15 @@ class SignedOidcProxy(OIDCProxy):
             msg = "Interactive OIDC requires an Airbyte realm discovery URL."
             raise ValueError(msg)
         self._require_deployment_issuer(expected_issuer)
+        expected = urlsplit(expected_issuer)
         super().__init__(config_url=config_url, **oidc_kwargs)
-        if str(self.oidc_config.issuer).rstrip("/") != expected_issuer:
+        discovered_issuer = str(self.oidc_config.issuer)
+        discovered = urlsplit(discovered_issuer)
+        if (
+            not _is_deployment_issuer(discovered_issuer, _owner_lookup_roots()[1])
+            or _deployment_origin(discovered) != _deployment_origin(expected)
+            or discovered.path.rstrip("/") != expected.path
+        ):
             msg = "Interactive OIDC discovery issuer does not match its configured Airbyte realm."
             raise ValueError(msg)
         _check_fastmcp_compatibility(proxy=self)
@@ -474,6 +520,23 @@ class SignedOidcProxy(OIDCProxy):
 
     def _owner_issuer(self) -> str:
         return str(self.oidc_config.issuer)
+
+    def get_token_verifier(
+        self,
+        *,
+        algorithm: str | None = None,
+        audience: str | None = None,
+        required_scopes: list[str] | None = None,
+        timeout_seconds: int | None = None,  # noqa: ARG002
+    ) -> TokenVerifier:
+        """Build the default realm verifier with refresh-time outage reporting."""
+        return RefreshAwareJWTVerifier(
+            jwks_uri=str(self.oidc_config.jwks_uri),
+            issuer=str(self.oidc_config.issuer),
+            algorithm=algorithm,
+            audience=audience,
+            required_scopes=required_scopes,
+        )
 
     @staticmethod
     def _require_deployment_issuer(issuer: str) -> None:
@@ -561,6 +624,7 @@ class SignedOidcProxy(OIDCProxy):
         self, client: OAuthClientInformationFull, authorization_code: AuthorizationCode
     ) -> OAuthToken:
         """Validate identity before FastMCP stores the upstream grant."""
+        # The SDK's code omits the owner binding; load it before FastMCP consumes the record.
         code = await self._code_store.get(key=authorization_code.code)
         if not isinstance(code, _BoundClientCode) or not self._matches_bearer(
             code.owner, code.idp_tokens.get("access_token")
@@ -678,15 +742,31 @@ class SignedOidcProxy(OIDCProxy):
         ) -> dict[str, Any]:
             try:
                 response = await refresh(url=url, refresh_token=refresh_token, **params)
-                binding = await self._resolve_owner(response.get("access_token"))
+                verification = _VERIFYING_REFRESH_OWNER.set(True)
+                try:
+                    binding = await self._resolve_owner(response.get("access_token"))
+                finally:
+                    _VERIFYING_REFRESH_OWNER.reset(verification)
             except (
+                _UpstreamJwksUnavailableError,
                 exc.AirbyteCloudError,
                 requests.RequestException,
                 httpx.TransportError,
                 httpx2.TransportError,
-            ):
+                httpx.HTTPStatusError,
+                httpx2.HTTPStatusError,
+            ) as error:
+                if (
+                    isinstance(error, (httpx.HTTPStatusError, httpx2.HTTPStatusError))
+                    and error.response.status_code < HTTPStatus.INTERNAL_SERVER_ERROR
+                ):
+                    raise
                 active_grant.rejected = True
-                raise _InvalidUpstreamIdentityError from None
+                raise HTTPException(
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    "Upstream refresh is temporarily unavailable. Retry the request.",
+                    headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+                ) from None
             if binding is None or binding.digest != active_grant.expected_digest:
                 active_grant.rejected = True
                 raise _InvalidUpstreamIdentityError

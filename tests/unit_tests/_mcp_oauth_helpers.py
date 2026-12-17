@@ -297,14 +297,15 @@ def fake_user_by_auth_id(subject: str, **_kwargs: object) -> dict[str, str]:
 
 
 def stub_signed_idp(
-    monkeypatch: MonkeyPatch, key: RSAKey, issuer: str
+    monkeypatch: MonkeyPatch, key: RSAKey, issuer: str, *, stub_jwks: bool = True
 ) -> FakeUpstreamOAuthClient:
     fake = FakeUpstreamOAuthClient(signed_idp_token(key, issuer))
 
     async def jwks(_self: JWTVerifier) -> dict[str, Any]:
         return {"keys": [key.as_dict(private=False)]}
 
-    monkeypatch.setattr(JWTVerifier, "_fetch_jwks", jwks)
+    if stub_jwks:
+        monkeypatch.setattr(JWTVerifier, "_fetch_jwks", jwks)
     monkeypatch.setattr(api_util, "get_user_by_auth_id", fake_user_by_auth_id)
     monkeypatch.setattr(
         fastmcp_proxy_module.OAuthProxy,

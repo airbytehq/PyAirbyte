@@ -713,7 +713,8 @@ async def openai_apps_challenge(request: Request) -> PlainTextResponse:  # noqa:
 @functools.cache
 def initialize_http_app() -> FastMCP:
     """Configure authentication before serving the shared app over HTTP or SSE."""
-    app.auth = _create_auth()
+    if app.auth is None:
+        app.auth = _create_auth()
     return app
 
 
