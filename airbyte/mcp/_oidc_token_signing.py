@@ -28,6 +28,7 @@ from fastmcp.server.auth import AccessToken
 from fastmcp.server.auth.jwt_issuer import JWTIssuer
 from fastmcp.server.auth.oauth_proxy.models import ClientCode, UpstreamTokenSet
 from fastmcp.server.auth.oidc_proxy import OIDCProxy
+from fastmcp.server.auth.providers.jwt import JWTVerifier
 from joserfc import jwt
 from joserfc.errors import JoseError
 from joserfc.jwk import RSAKey
@@ -63,6 +64,7 @@ SIGNING_FASTMCP_METHODS = (
     "exchange_authorization_code",
     "exchange_refresh_token",
     "load_access_token",
+    "get_token_verifier",
     "_create_upstream_oauth_client",
     "_extract_upstream_claims",
     "_get_verification_token",
@@ -84,6 +86,7 @@ _HASH_CLAIM = "user_id_hash"
 _JWT_SEGMENT_COUNT = 3
 _IDENTITY_ERROR = "Could not verify the upstream user identity"
 _LINKED_USER_CHECK_TIMEOUT_SECONDS = 10.0
+_VERIFYING_REFRESH_OWNER: ContextVar[bool] = ContextVar("verifying_refresh_owner", default=False)
 
 
 def missing_fastmcp_methods(methods: tuple[str, ...]) -> list[str]:
@@ -99,6 +102,12 @@ def _check_fastmcp_compatibility(*, proxy: OIDCProxy | None = None) -> None:
     )
     if proxy is None and not hasattr(PydanticAdapter, "_validate_model"):
         missing.append("PydanticAdapter._validate_model")
+    if proxy is None:
+        missing.extend(
+            f"JWTVerifier.{name}"
+            for name in ("_fetch_jwks", "_get_jwks_key")
+            if not hasattr(JWTVerifier, name)
+        )
     if missing:
         msg = (
             f"The installed FastMCP lacks OAuth signing members: {', '.join(missing)}. "
@@ -334,6 +343,36 @@ class _InvalidUpstreamIdentityError(Exception):
     pass
 
 
+class _UpstreamJwksUnavailableError(Exception):
+    pass
+
+
+class RefreshAwareJWTVerifier(JWTVerifier):
+    """Keep JWKS outages distinguishable during refresh owner verification."""
+
+    _jwks_unavailable = False
+
+    async def _fetch_jwks(self) -> dict[str, Any]:
+        self._jwks_unavailable = False
+        try:
+            return await super()._fetch_jwks()
+        except (httpx.TransportError, httpx2.TransportError):
+            self._jwks_unavailable = True
+            raise
+        except (httpx.HTTPStatusError, httpx2.HTTPStatusError) as error:
+            self._jwks_unavailable = error.response.status_code >= HTTPStatus.INTERNAL_SERVER_ERROR
+            raise
+
+    async def _get_jwks_key(self, kid: str | None) -> str:
+        try:
+            return await super()._get_jwks_key(kid)
+        except ValueError:
+            # FastMCP also reports a missing key during its cooldown after a failed fetch.
+            if self._jwks_unavailable and _VERIFYING_REFRESH_OWNER.get():
+                raise _UpstreamJwksUnavailableError from None
+            raise
+
+
 class _OwnerBinding(BaseModel):
     digest: str
     fingerprint: str
@@ -470,6 +509,23 @@ class SignedOidcProxy(OIDCProxy):
 
     def _owner_issuer(self) -> str:
         return str(self.oidc_config.issuer)
+
+    def get_token_verifier(
+        self,
+        *,
+        algorithm: str | None = None,
+        audience: str | None = None,
+        required_scopes: list[str] | None = None,
+        timeout_seconds: int | None = None,  # noqa: ARG002
+    ) -> JWTVerifier:
+        """Build the default realm verifier with refresh-time outage reporting."""
+        return RefreshAwareJWTVerifier(
+            jwks_uri=str(self.oidc_config.jwks_uri),
+            issuer=str(self.oidc_config.issuer),
+            algorithm=algorithm,
+            audience=audience,
+            required_scopes=required_scopes,
+        )
 
     @staticmethod
     def _require_deployment_issuer(issuer: str) -> None:
@@ -671,8 +727,13 @@ class SignedOidcProxy(OIDCProxy):
         ) -> dict[str, Any]:
             try:
                 response = await refresh(url=url, refresh_token=refresh_token, **params)
-                binding = await self._resolve_owner(response.get("access_token"))
+                verification = _VERIFYING_REFRESH_OWNER.set(True)
+                try:
+                    binding = await self._resolve_owner(response.get("access_token"))
+                finally:
+                    _VERIFYING_REFRESH_OWNER.reset(verification)
             except (
+                _UpstreamJwksUnavailableError,
                 exc.AirbyteCloudError,
                 requests.RequestException,
                 httpx.TransportError,

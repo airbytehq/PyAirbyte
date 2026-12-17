@@ -66,7 +66,6 @@ from fastmcp.server.auth.oauth_proxy.models import (
 )
 from fastmcp.server.auth.oauth_proxy.ui import create_error_html
 from fastmcp.server.auth.oidc_proxy import OIDCConfiguration, OIDCProxy
-from fastmcp.server.auth.providers.jwt import JWTVerifier
 from fastmcp.server.auth.redirect_validation import build_client_redirect
 from fastmcp.utilities.ui import create_secure_html_response
 from mcp.server.auth.provider import TokenError
@@ -79,6 +78,7 @@ from airbyte import exceptions as exc
 from airbyte.mcp._oidc_token_signing import (
     DISCOVERY_SUFFIX,
     SIGNING_FASTMCP_METHODS,
+    RefreshAwareJWTVerifier,
     SignedOidcProxy,
     _BoundClientCode,
     missing_fastmcp_methods,
@@ -518,7 +518,7 @@ class MultiRealmTokenVerifier(TokenVerifier):
         audience: str | None,
         required_scopes: list[str] | None,
     ) -> TokenVerifier:
-        return JWTVerifier(
+        return RefreshAwareJWTVerifier(
             jwks_uri=endpoints.jwks_uri,
             issuer=endpoints.issuer,
             algorithm=algorithm,

@@ -34,6 +34,7 @@ from fastmcp.server.auth.auth import AccessToken
 from fastmcp.server.auth.oauth_proxy import proxy as fastmcp_proxy_module
 from fastmcp.server.auth.oauth_proxy.models import JTIMapping, UpstreamTokenSet
 from fastmcp.server.auth.oidc_proxy import OIDCConfiguration
+from fastmcp.server.auth.providers import jwt as jwt_provider
 from fastmcp.server.auth.providers.jwt import JWTVerifier
 from fastmcp_extensions import OIDCAuthConfig, build_mcp_auth
 from key_value.aio.adapters.pydantic.base import BasePydanticAdapter
@@ -1576,14 +1577,15 @@ def _fake_user_by_auth_id(subject: str, **_kwargs: object) -> dict[str, str]:
 
 
 def _stub_signed_idp(
-    monkeypatch: MonkeyPatch, key: RSAKey, issuer: str
+    monkeypatch: MonkeyPatch, key: RSAKey, issuer: str, *, stub_jwks: bool = True
 ) -> _FakeUpstreamOAuthClient:
     fake = _FakeUpstreamOAuthClient(_signed_idp_token(key, issuer))
 
     async def jwks(_self: JWTVerifier) -> dict[str, Any]:
         return {"keys": [key.as_dict(private=False)]}
 
-    monkeypatch.setattr(JWTVerifier, "_fetch_jwks", jwks)
+    if stub_jwks:
+        monkeypatch.setattr(JWTVerifier, "_fetch_jwks", jwks)
     monkeypatch.setattr(api_util, "get_user_by_auth_id", _fake_user_by_auth_id)
     monkeypatch.setattr(
         fastmcp_proxy_module.OAuthProxy,
@@ -1774,6 +1776,7 @@ def _owner_lookup_unavailable(*_args: object, **_kwargs: object) -> dict[str, st
         "offline",
         "upstream_5xx",
         "lookup_5xx",
+        "jwks_outage",
     ],
 )
 def test_sso_rs256_rejected_refresh_preserves_previous_token_and_realm(
@@ -1783,7 +1786,26 @@ def test_sso_rs256_rejected_refresh_preserves_previous_token_and_realm(
     failure: str,
 ) -> None:
     issuer = _issuer("acme")
-    fake = _stub_signed_idp(monkeypatch, idp_key, issuer)
+    jwks_unavailable = False
+    monotonic_offset = 0
+    if failure == "jwks_outage":
+
+        async def get_jwks(_client: httpx2.AsyncClient, url: str) -> httpx2.Response:
+            if jwks_unavailable:
+                raise httpx2.ConnectError("JWKS unavailable")
+            return httpx2.Response(
+                200,
+                request=httpx2.Request("GET", url),
+                json={"keys": [idp_key.as_dict(private=False)]},
+            )
+
+        clock = Mock(wraps=time)
+        clock.monotonic.side_effect = lambda: time.monotonic() + monotonic_offset
+        monkeypatch.setattr(jwt_provider, "time", clock)
+        monkeypatch.setattr(httpx2.AsyncClient, "get", get_jwks)
+    fake = _stub_signed_idp(
+        monkeypatch, idp_key, issuer, stub_jwks=failure != "jwks_outage"
+    )
     proxy = _make_proxy(monkeypatch, signing_config=signing_config)
     with TestClient(
         Starlette(routes=proxy.get_routes("/mcp")), base_url=BASE_URL
@@ -1805,7 +1827,9 @@ def test_sso_rs256_rejected_refresh_preserves_previous_token_and_realm(
             return state
 
         previous = client.portal.call(stored).model_dump()
-        temporary = failure in {"offline", "upstream_5xx", "lookup_5xx"}
+        temporary = failure in {"offline", "upstream_5xx", "lookup_5xx", "jwks_outage"}
+        jwks_unavailable = True
+        monotonic_offset += 3601
         if failure == "bad_signature":
             fake.access_token = _signed_idp_token(
                 signing_config.signing_key, DEFAULT_ISSUER
@@ -1847,6 +1871,8 @@ def test_sso_rs256_rejected_refresh_preserves_previous_token_and_realm(
             "upstream-refresh"
         ] * 2
         if temporary:
+            jwks_unavailable = False
+            monotonic_offset += 31
             monkeypatch.setattr(api_util, "get_user_by_auth_id", _fake_user_by_auth_id)
             monkeypatch.setattr(fake, "refresh_token", attempted_refresh)
             response = _redeem_refresh(client, refresh)
