@@ -2198,6 +2198,8 @@ def test_rsa_only_proxy_checks_fastmcp_compatibility(
     monkeypatch: MonkeyPatch, signing_config: OidcAccessTokenSigningConfig, method: str
 ) -> None:
     monkeypatch.delattr(fastmcp_proxy_module.OAuthProxy, method)
+    if method in vars(sso.OIDCProxy):
+        monkeypatch.delattr(sso.OIDCProxy, method)
     with pytest.raises(RuntimeError, match=method):
         SignedOidcProxy(**_proxy_kwargs(signing_config=signing_config))
 
