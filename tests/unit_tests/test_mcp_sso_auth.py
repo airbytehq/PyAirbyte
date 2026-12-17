@@ -965,6 +965,25 @@ def test_interactive_oidc_starts_with_hosted_cloud_defaults(
     assert str(proxy.oidc_config.issuer) == issuer
 
 
+@pytest.mark.parametrize(("scheme", "port"), [("https", 443), ("http", 80)])
+@pytest.mark.parametrize("discovered_port", [False, True])
+def test_interactive_oidc_discovery_accepts_explicit_default_port(
+    monkeypatch: MonkeyPatch, scheme: str, port: int, discovered_port: bool
+) -> None:
+    host = "localhost"
+    monkeypatch.setenv("AIRBYTE_CLOUD_CONFIG_API_URL", f"{scheme}://{host}/api/v1")
+    path = "/auth/realms/airbyte"
+    configured_issuer = f"{scheme}://{host}:{port}{path}"
+    issuer = configured_issuer if discovered_port else f"{scheme}://{host}{path}"
+    _patch_default_discovery(monkeypatch, issuer)
+
+    proxy = sso.AirbyteOIDCProxy(
+        **_proxy_kwargs(config_url=f"{configured_issuer}{sso.DISCOVERY_SUFFIX}")
+    )
+
+    assert str(proxy.oidc_config.issuer) == issuer
+
+
 def test_interactive_oidc_refuses_a_different_config_api_port(
     monkeypatch: MonkeyPatch,
 ) -> None:

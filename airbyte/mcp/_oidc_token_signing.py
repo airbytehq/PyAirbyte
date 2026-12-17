@@ -462,8 +462,15 @@ class SignedOidcProxy(OIDCProxy):
             msg = "Interactive OIDC requires an Airbyte realm discovery URL."
             raise ValueError(msg)
         self._require_deployment_issuer(expected_issuer)
+        expected = urlsplit(expected_issuer)
         super().__init__(config_url=config_url, **oidc_kwargs)
-        if str(self.oidc_config.issuer).rstrip("/") != expected_issuer:
+        discovered_issuer = str(self.oidc_config.issuer)
+        discovered = urlsplit(discovered_issuer)
+        if (
+            not _is_deployment_issuer(discovered_issuer, _owner_lookup_roots()[1])
+            or _deployment_origin(discovered) != _deployment_origin(expected)
+            or discovered.path.rstrip("/") != expected.path
+        ):
             msg = "Interactive OIDC discovery issuer does not match its configured Airbyte realm."
             raise ValueError(msg)
         _check_fastmcp_compatibility(proxy=self)
