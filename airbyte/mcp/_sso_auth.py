@@ -77,6 +77,7 @@ from starlette.routing import Route
 
 from airbyte import exceptions as exc
 from airbyte.mcp._oidc_token_signing import (
+    DISCOVERY_SUFFIX,
     SIGNING_FASTMCP_METHODS,
     SignedOidcProxy,
     _BoundClientCode,
@@ -123,7 +124,6 @@ the identifier inside the one path segment the template reserves. Dotted realm n
 like `example.com` are real Keycloak realms.
 """
 
-DISCOVERY_SUFFIX = "/.well-known/openid-configuration"
 REALM_PLACEHOLDER = "{realm}"
 
 LOGIN_STATE_COOKIE = "MCP_LOGIN_STATE"
@@ -836,6 +836,7 @@ class AirbyteSsoOidcProxy(AirbyteOIDCProxy):
             )
             raise ValueError(msg)
         check_fastmcp_compatibility()
+        self._require_deployment_issuer(sso_config.issuer_for("realm"))
         self._sso = sso_config
         self._registry = SsoRealmRegistry(sso_config, fetch=discovery_fetch)
         self._default_issuer = ""

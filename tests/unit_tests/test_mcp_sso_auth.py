@@ -27,7 +27,7 @@ import httpx
 import pytest
 import requests
 from airbyte._util import api_util
-from airbyte.constants import CLOUD_API_ROOT
+from airbyte.constants import CLOUD_API_ROOT, CLOUD_CONFIG_API_ROOT
 from airbyte.exceptions import AirbyteCloudError, AirbyteMissingResourceError
 from airbyte.mcp import _sso_auth as sso
 from airbyte.mcp import _sso_login_page as login_page
@@ -844,6 +844,76 @@ def test_proxy_wires_multi_realm_verifier(monkeypatch: MonkeyPatch) -> None:
     proxy = _make_proxy(monkeypatch)
     assert isinstance(proxy._token_validator, sso.MultiRealmTokenVerifier)  # noqa: SLF001
     assert proxy.required_scopes == SCOPES
+
+
+@pytest.mark.parametrize("with_sso", [False, True], ids=["oidc", "sso"])
+@pytest.mark.parametrize(
+    "api_port", ["", ":443"], ids=["implicit-port", "explicit-port"]
+)
+def test_interactive_oidc_starts_with_hosted_cloud_defaults(
+    monkeypatch: MonkeyPatch, with_sso: bool, api_port: str
+) -> None:
+    monkeypatch.delenv("AIRBYTE_CLOUD_API_URL", raising=False)
+    monkeypatch.delenv("AIRBYTE_CLOUD_CONFIG_API_URL", raising=False)
+    if api_port:
+        monkeypatch.setenv(
+            "AIRBYTE_CLOUD_CONFIG_API_URL",
+            f"https://cloud.airbyte.com{api_port}/api/v1",
+        )
+    issuer = _issuer("airbyte")
+    _patch_default_discovery(monkeypatch, issuer)
+    kwargs = _proxy_kwargs(config_url=f"{issuer}{sso.DISCOVERY_SUFFIX}")
+
+    proxy = (
+        sso.AirbyteSsoOidcProxy(sso_config=_config(), **kwargs)
+        if with_sso
+        else sso.AirbyteOIDCProxy(**kwargs)
+    )
+
+    assert str(proxy.oidc_config.issuer) == issuer
+
+
+def test_interactive_oidc_refuses_a_different_config_api_port(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(
+        "AIRBYTE_CLOUD_CONFIG_API_URL", "https://cloud.airbyte.com:8443/api/v1"
+    )
+    with pytest.raises(ValueError, match="realm on the Config API deployment"):
+        sso.AirbyteOIDCProxy(**_proxy_kwargs())
+
+
+@pytest.mark.parametrize("with_sso", [False, True], ids=["oidc", "sso"])
+def test_interactive_oidc_refuses_discovery_on_another_deployment(
+    monkeypatch: MonkeyPatch, with_sso: bool
+) -> None:
+    monkeypatch.delenv("AIRBYTE_CLOUD_API_URL", raising=False)
+    monkeypatch.delenv("AIRBYTE_CLOUD_CONFIG_API_URL", raising=False)
+    if with_sso:
+        config = _config(
+            discovery_url_template=TEMPLATE.replace("cloud.airbyte.com", "idp.example")
+        )
+        with pytest.raises(ValueError, match="realm on the Config API deployment"):
+            _make_proxy(monkeypatch, config=config)
+    else:
+        with pytest.raises(ValueError, match="realm on the Config API deployment"):
+            sso.AirbyteOIDCProxy(
+                **_proxy_kwargs(
+                    config_url=DEFAULT_CONFIG_URL.replace(
+                        "cloud.airbyte.com", "idp.example"
+                    )
+                )
+            )
+
+
+def test_interactive_oidc_refuses_unexpected_discovered_issuer(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    _patch_default_discovery(monkeypatch)
+    with pytest.raises(ValueError, match="discovery issuer does not match"):
+        sso.AirbyteOIDCProxy(
+            **_proxy_kwargs(config_url=f"{_issuer('airbyte')}{sso.DISCOVERY_SUFFIX}")
+        )
 
 
 def test_proxy_rejects_custom_token_verifier(monkeypatch: MonkeyPatch) -> None:
@@ -1911,7 +1981,7 @@ def test_sso_callback_allows_linked_airbyte_user(
     assert lookup["auth_user_id"] == "user"
     assert str(lookup["bearer_token"]) == fake.access_token
     assert lookup["api_root"] == CLOUD_API_ROOT
-    assert lookup["config_api_root"] is None
+    assert lookup["config_api_root"] == CLOUD_CONFIG_API_ROOT
     assert lookup["timeout"] == (10.0, 10.0)
 
 
@@ -2122,7 +2192,7 @@ def test_linked_user_lookup_uses_environment_api_roots(
 ) -> None:
     monkeypatch.setenv("AIRBYTE_CLOUD_API_URL", "https://custom-api.example/v1")
     monkeypatch.setenv(
-        "AIRBYTE_CLOUD_CONFIG_API_URL", "https://custom-config.example/api/v1"
+        "AIRBYTE_CLOUD_CONFIG_API_URL", "https://cloud.airbyte.com:443/api/v1/"
     )
     txn_id, _ = _login_sso(harness, "acme")
     _install_fake_upstream(monkeypatch, harness.proxy, _issuer("acme"))
@@ -2135,7 +2205,22 @@ def test_linked_user_lookup_uses_environment_api_roots(
     assert len(harness.user_lookup_calls) == 1
     lookup = harness.user_lookup_calls[0]
     assert lookup["api_root"] == "https://custom-api.example/v1"
-    assert lookup["config_api_root"] == "https://custom-config.example/api/v1"
+    assert lookup["config_api_root"] == "https://cloud.airbyte.com:443/api/v1"
+
+
+def test_linked_user_lookup_rejects_changed_config_api_deployment(
+    harness: _Harness, monkeypatch: MonkeyPatch
+) -> None:
+    txn_id, _ = _login_sso(harness, "acme")
+    _install_fake_upstream(monkeypatch, harness.proxy, _issuer("acme"))
+    monkeypatch.setenv("AIRBYTE_CLOUD_CONFIG_API_URL", "https://other.example/api/v1")
+
+    response = harness.client.get(
+        f"/auth/callback?code=idp-code&state={txn_id}", follow_redirects=False
+    )
+
+    _assert_unlinked_error_redirect(response, harness)
+    assert not harness.user_lookup_calls
 
 
 def test_token_without_user_id_or_sub_is_unlinked(monkeypatch: MonkeyPatch) -> None:

@@ -30,7 +30,7 @@ if TYPE_CHECKING:
 
 
 BASE_URL = "https://mcp.example"
-KEYCLOAK = "https://kc.example/auth/realms"
+KEYCLOAK = "https://cloud.airbyte.com/auth/realms"
 DEFAULT_REALM = "_airbyte-cloud-users"
 DEFAULT_ISSUER = f"{KEYCLOAK}/{DEFAULT_REALM}"
 DEFAULT_CONFIG_URL = f"{DEFAULT_ISSUER}/.well-known/openid-configuration"
@@ -128,11 +128,13 @@ class FakeUpstreamOAuthClient:
         """Match authlib's async-close API used by `_upstream_oauth_client`."""
 
 
-def patch_default_discovery(monkeypatch: MonkeyPatch) -> None:
+def patch_default_discovery(
+    monkeypatch: MonkeyPatch, issuer: str = DEFAULT_ISSUER
+) -> None:
     def fake(
         _cls: type[OIDCConfiguration], _config_url: object, **_kwargs: object
     ) -> OIDCConfiguration:
-        return OIDCConfiguration.model_validate(discovery_doc(DEFAULT_ISSUER))
+        return OIDCConfiguration.model_validate(discovery_doc(issuer))
 
     monkeypatch.setattr(OIDCConfiguration, "get_oidc_configuration", classmethod(fake))
 
