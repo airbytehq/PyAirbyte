@@ -36,7 +36,7 @@ from fastmcp.server.auth.oauth_proxy.models import JTIMapping, UpstreamTokenSet
 from fastmcp.server.auth.oidc_proxy import OIDCConfiguration
 from fastmcp.server.auth.providers.jwt import JWTVerifier
 from fastmcp_extensions import OIDCAuthConfig, build_mcp_auth
-from key_value.aio.adapters.pydantic import PydanticAdapter
+from key_value.aio.adapters.pydantic.base import BasePydanticAdapter
 from key_value.aio.stores.memory import MemoryStore
 from key_value.aio.wrappers.encryption import FernetEncryptionWrapper
 from joserfc import jwt
@@ -2205,7 +2205,7 @@ def test_rsa_only_proxy_checks_fastmcp_compatibility(
 def test_rsa_only_proxy_checks_storage_adapter_compatibility(
     monkeypatch: MonkeyPatch,
 ) -> None:
-    monkeypatch.delattr(PydanticAdapter, "_validate_model")
+    monkeypatch.delattr(BasePydanticAdapter, "_validate_model")
     with pytest.raises(RuntimeError, match=r"PydanticAdapter\._validate_model"):
         SignedOidcProxy(**_proxy_kwargs())
 
