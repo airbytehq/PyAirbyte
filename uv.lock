@@ -251,7 +251,7 @@ requires-dist = [
     { name = "ddtrace", marker = "extra == 'datadog'", specifier = ">=4.15.2,<5.0" },
     { name = "duckdb", specifier = "==1.4.3" },
     { name = "duckdb-engine", specifier = "==0.17.0" },
-    { name = "fastmcp", specifier = ">=4.0.9,<4.1.7" },
+    { name = "fastmcp", specifier = ">=4.1.6,<4.1.7" },
     { name = "fastmcp-extensions", specifier = ">=0.38.2,<1.0.0" },
     { name = "google-auth", specifier = ">=2.27.0,<3.0" },
     { name = "google-cloud-bigquery", specifier = ">=3.12.0,<4.0" },
