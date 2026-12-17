@@ -52,6 +52,7 @@ if TYPE_CHECKING:
     from typing import SupportsFloat
     from urllib.parse import SplitResult
 
+    from fastmcp.server.auth import TokenVerifier
     from fastmcp.server.auth.oauth_proxy.upstream import AsyncOAuth2Client
     from mcp.server.auth.provider import AuthorizationCode, RefreshToken
     from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
@@ -521,7 +522,7 @@ class SignedOidcProxy(OIDCProxy):
         audience: str | None = None,
         required_scopes: list[str] | None = None,
         timeout_seconds: int | None = None,  # noqa: ARG002
-    ) -> JWTVerifier:
+    ) -> TokenVerifier:
         """Build the default realm verifier with refresh-time outage reporting."""
         return RefreshAwareJWTVerifier(
             jwks_uri=str(self.oidc_config.jwks_uri),
