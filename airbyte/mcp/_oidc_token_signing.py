@@ -433,6 +433,12 @@ class _Grant:
     rejected: bool = False
 
 
+class OwnerBoundAccessToken(AccessToken):
+    """The upstream token with the owner hash verified by the proxy."""
+
+    owner_hash: str
+
+
 class SignedOidcProxy(OIDCProxy):
     """OIDC proxy with RSA access-token signing.
 
@@ -687,7 +693,11 @@ class SignedOidcProxy(OIDCProxy):
                 return None
             if self._fingerprint(verified.token) not in active_grant.accepted_fingerprints:
                 return None
-            return verified
+            if active_grant.expected_digest is None:
+                return None
+            return OwnerBoundAccessToken(
+                **verified.model_dump(), owner_hash=active_grant.expected_digest
+            )
         finally:
             self._signing_grant.reset(grant)
 

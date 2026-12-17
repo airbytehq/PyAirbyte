@@ -18,44 +18,15 @@ import hashlib
 import json
 import re
 import time
-from uuid import UUID
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, Mock
 from urllib.parse import parse_qs, urlsplit
+from uuid import UUID
 
 import httpx
 import httpx2
 import pytest
 import requests
-from authlib.integrations.base_client import OAuthError
-from fastmcp import FastMCP
-from fastmcp.server.auth import MultiAuth, TokenVerifier
-from fastmcp.server.auth.auth import AccessToken
-from fastmcp.server.auth.oauth_proxy import proxy as fastmcp_proxy_module
-from fastmcp.server.auth.oauth_proxy.models import JTIMapping, UpstreamTokenSet
-from fastmcp.server.auth.oidc_proxy import OIDCConfiguration
-from fastmcp.server.auth.providers import jwt as jwt_provider
-from fastmcp.server.auth.providers.jwt import JWTVerifier
-from fastmcp_extensions import OIDCAuthConfig, build_mcp_auth
-from key_value.aio.adapters.pydantic.base import BasePydanticAdapter
-from key_value.aio.stores.memory import MemoryStore
-from key_value.aio.wrappers.encryption import FernetEncryptionWrapper
-from joserfc import jwt
-from joserfc.errors import JoseError
-from joserfc.jwk import RSAKey
-from mcp.server.auth.provider import AuthorizationParams, RefreshToken, TokenError
-from mcp.shared.auth import OAuthClientInformationFull
-from pydantic import AnyUrl
-from starlette.applications import Starlette
-from starlette.testclient import TestClient
-from tests.unit_tests._mcp_signing_fixtures import (
-    CODE_VERIFIER as _CODE_VERIFIER,
-    HASH_KEY as _SIGNING_HASH_KEY,
-    make_signing_config as _signing_config,
-    signing_pem,
-)
-
-
 from airbyte._util import api_util
 from airbyte.constants import CLOUD_API_ROOT, CLOUD_CONFIG_API_ROOT
 from airbyte.exceptions import AirbyteCloudError, AirbyteMissingResourceError
@@ -70,7 +41,97 @@ from airbyte.mcp._oidc_token_signing import (
 from airbyte.mcp._transport_security import HostOriginGuardMiddleware
 from airbyte.mcp._user_id_hash import hash_user_id
 from airbyte.mcp.http_main import _advertise_root_mount_resource
-
+from authlib.integrations.base_client import OAuthError
+from fastmcp import FastMCP
+from fastmcp.server.auth import MultiAuth, TokenVerifier
+from fastmcp.server.auth.auth import AccessToken
+from fastmcp.server.auth.oauth_proxy import proxy as fastmcp_proxy_module
+from fastmcp.server.auth.oauth_proxy.models import JTIMapping, UpstreamTokenSet
+from fastmcp.server.auth.providers import jwt as jwt_provider
+from fastmcp.server.auth.providers.jwt import JWTVerifier
+from fastmcp_extensions import OIDCAuthConfig, build_mcp_auth
+from joserfc import jwt
+from joserfc.errors import JoseError
+from joserfc.jwk import RSAKey
+from key_value.aio.adapters.pydantic.base import BasePydanticAdapter
+from key_value.aio.stores.memory import MemoryStore
+from key_value.aio.wrappers.encryption import FernetEncryptionWrapper
+from mcp.server.auth.provider import AuthorizationParams, RefreshToken, TokenError
+from mcp.shared.auth import OAuthClientInformationFull
+from pydantic import AnyUrl
+from starlette.applications import Starlette
+from starlette.testclient import TestClient
+from tests.unit_tests._mcp_oauth_helpers import (
+    BASE_URL,
+    CLIENT_ID,
+    CLIENT_SECRET,
+    DEFAULT_CONFIG_URL,
+    DEFAULT_ISSUER,
+    DEFAULT_REALM,
+    KEYCLOAK,
+    MCP_CLIENT_ID,
+    MCP_REDIRECT_URI,
+    SCOPES,
+    TEMPLATE,
+    make_idp_key,
+)
+from tests.unit_tests._mcp_oauth_helpers import (
+    OWNER_ID as _OWNER_ID,
+)
+from tests.unit_tests._mcp_oauth_helpers import (
+    FakeFetch as _FakeFetch,
+)
+from tests.unit_tests._mcp_oauth_helpers import (
+    FakeUpstreamOAuthClient as _FakeUpstreamOAuthClient,
+)
+from tests.unit_tests._mcp_oauth_helpers import (
+    browser_callback as _browser_callback,
+)
+from tests.unit_tests._mcp_oauth_helpers import (
+    browser_code as _browser_code,
+)
+from tests.unit_tests._mcp_oauth_helpers import (
+    discovery_doc as _discovery_doc,
+)
+from tests.unit_tests._mcp_oauth_helpers import (
+    fake_user_by_auth_id as _fake_user_by_auth_id,
+)
+from tests.unit_tests._mcp_oauth_helpers import (
+    issuer_for_realm as _issuer,
+)
+from tests.unit_tests._mcp_oauth_helpers import (
+    make_proxy as _make_proxy,
+)
+from tests.unit_tests._mcp_oauth_helpers import (
+    patch_default_discovery as _patch_default_discovery,
+)
+from tests.unit_tests._mcp_oauth_helpers import (
+    proxy_kwargs as _proxy_kwargs,
+)
+from tests.unit_tests._mcp_oauth_helpers import (
+    realm_ok as _realm_ok,
+)
+from tests.unit_tests._mcp_oauth_helpers import (
+    redeem_code as _redeem_code,
+)
+from tests.unit_tests._mcp_oauth_helpers import (
+    signed_idp_token as _signed_idp_token,
+)
+from tests.unit_tests._mcp_oauth_helpers import (
+    sso_config as _config,
+)
+from tests.unit_tests._mcp_oauth_helpers import (
+    stub_signed_idp as _stub_signed_idp,
+)
+from tests.unit_tests._mcp_signing_fixtures import (
+    HASH_KEY as _SIGNING_HASH_KEY,
+)
+from tests.unit_tests._mcp_signing_fixtures import (
+    make_signing_config as _signing_config,
+)
+from tests.unit_tests._mcp_signing_fixtures import (
+    signing_pem,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator
@@ -78,78 +139,11 @@ if TYPE_CHECKING:
     from pytest import MonkeyPatch
 
 
-BASE_URL = "https://mcp.example"
-KEYCLOAK = "https://cloud.airbyte.com/auth/realms"
-DEFAULT_REALM = "_airbyte-cloud-users"
-DEFAULT_ISSUER = f"{KEYCLOAK}/{DEFAULT_REALM}"
-DEFAULT_CONFIG_URL = f"{DEFAULT_ISSUER}/.well-known/openid-configuration"
-TEMPLATE = f"{KEYCLOAK}/{{realm}}/.well-known/openid-configuration"
-RESERVED = frozenset({"master"})
-CLIENT_ID = "cloud-mcp"
-CLIENT_SECRET = "s3cret"
-SCOPES = ["openid", "email", "profile"]
-MCP_CLIENT_ID = "client-1"
-MCP_REDIRECT_URI = "http://localhost:1234/cb"
-
-
-def _issuer(realm: str) -> str:
-    return f"{KEYCLOAK}/{realm}"
-
-
-def _discovery_doc(issuer: str, *, revocation: bool = True) -> dict[str, Any]:
-    doc: dict[str, Any] = {
-        "issuer": issuer,
-        "authorization_endpoint": f"{issuer}/protocol/openid-connect/auth",
-        "token_endpoint": f"{issuer}/protocol/openid-connect/token",
-        "jwks_uri": f"{issuer}/protocol/openid-connect/certs",
-        "response_types_supported": ["code"],
-        "subject_types_supported": ["public"],
-        "id_token_signing_alg_values_supported": ["RS256"],
-    }
-    if revocation:
-        doc["revocation_endpoint"] = f"{issuer}/protocol/openid-connect/revoke"
-    return doc
-
-
-def _realm_ok(realm: str) -> httpx.Response:
-    return httpx.Response(200, json=_discovery_doc(_issuer(realm)))
-
-
-def _config(**overrides: Any) -> sso.SsoRealmConfig:
-    kwargs: dict[str, Any] = {
-        "discovery_url_template": TEMPLATE,
-        "idp_hint": "default",
-        "reserved_realms": RESERVED,
-    }
-    kwargs.update(overrides)
-    return sso.SsoRealmConfig(**kwargs)
-
-
 def _unsigned_jwt(claims: dict[str, Any]) -> str:
     def segment(obj: dict[str, Any]) -> str:
         return base64.urlsafe_b64encode(json.dumps(obj).encode()).decode().rstrip("=")
 
     return f"{segment({'alg': 'none'})}.{segment(claims)}.signature"
-
-
-class _FakeFetch:
-    """Discovery fetch stub keyed by realm name; unknown realms 404 like Keycloak."""
-
-    def __init__(
-        self, responses: dict[str, httpx.Response | Exception] | None = None
-    ) -> None:
-        self.responses = responses or {}
-        self.calls: list[str] = []
-
-    async def __call__(self, url: str) -> httpx.Response:
-        self.calls.append(url)
-        realm = url.split("/realms/", 1)[1].split("/", 1)[0]
-        result = self.responses.get(
-            realm, httpx.Response(404, json={"error": "Realm does not exist"})
-        )
-        if isinstance(result, Exception):
-            raise result
-        return result
 
 
 class _RecordingVerifier(TokenVerifier):
@@ -164,37 +158,6 @@ class _RecordingVerifier(TokenVerifier):
         if not self.accept:
             return None
         return AccessToken(token=token, client_id=self.name, scopes=[])
-
-
-def _upstream_tokens(access_token: str) -> dict[str, Any]:
-    return {
-        "access_token": access_token,
-        "refresh_token": "upstream-refresh",
-        "expires_in": 300,
-        "token_type": "Bearer",
-        "scope": " ".join(SCOPES),
-    }
-
-
-class _FakeUpstreamOAuthClient:
-    """Stands in for authlib's `AsyncOAuth2Client`; records the endpoint it was sent to."""
-
-    def __init__(self, access_token: str) -> None:
-        self.client_secret = CLIENT_SECRET
-        self.access_token = access_token
-        self.fetch_calls: list[dict[str, Any]] = []
-        self.refresh_calls: list[dict[str, Any]] = []
-
-    async def fetch_token(self, **kwargs: Any) -> dict[str, Any]:
-        self.fetch_calls.append(kwargs)
-        return _upstream_tokens(self.access_token)
-
-    async def refresh_token(self, **kwargs: Any) -> dict[str, Any]:
-        self.refresh_calls.append(kwargs)
-        return _upstream_tokens(self.access_token)
-
-    async def aclose(self) -> None:
-        """Match authlib's async-close API used by `_upstream_oauth_client`."""
 
 
 # ---------------------------------------------------------------------------
@@ -673,58 +636,6 @@ def test_login_page_omits_error_block_when_there_is_no_error() -> None:
 # ---------------------------------------------------------------------------
 # Proxy harness
 # ---------------------------------------------------------------------------
-
-
-def _patch_default_discovery(
-    monkeypatch: MonkeyPatch, issuer: str = DEFAULT_ISSUER
-) -> None:
-    def fake(
-        _cls: type[OIDCConfiguration], _config_url: object, **_kwargs: object
-    ) -> OIDCConfiguration:
-        return OIDCConfiguration.model_validate(_discovery_doc(issuer))
-
-    monkeypatch.setattr(OIDCConfiguration, "get_oidc_configuration", classmethod(fake))
-
-
-def _proxy_kwargs(**overrides: Any) -> dict[str, Any]:
-    kwargs: dict[str, Any] = {
-        "config_url": DEFAULT_CONFIG_URL,
-        "client_id": CLIENT_ID,
-        "client_secret": CLIENT_SECRET,
-        "base_url": BASE_URL,
-        "required_scopes": SCOPES,
-        "client_storage": MemoryStore(),
-        "require_authorization_consent": "external",
-        "extra_authorize_params": {"prompt": "consent"},
-        "enable_cimd": False,
-        "forward_resource": False,
-        "signing_config": _signing_config(),
-    }
-    kwargs.update(overrides)
-    return kwargs
-
-
-def _make_proxy(
-    monkeypatch: MonkeyPatch,
-    *,
-    fetch: _FakeFetch | None = None,
-    config: sso.SsoRealmConfig | None = None,
-    user_lookup_calls: list[dict[str, Any]] | None = None,
-    **overrides: Any,
-) -> sso.AirbyteSsoOidcProxy:
-    _patch_default_discovery(monkeypatch)
-    recorded_calls = user_lookup_calls if user_lookup_calls is not None else []
-
-    def fake_get_user_by_auth_id(auth_user_id: str, **kwargs: Any) -> dict[str, Any]:
-        recorded_calls.append({"auth_user_id": auth_user_id, **kwargs})
-        return _fake_user_by_auth_id(auth_user_id)
-
-    monkeypatch.setattr(api_util, "get_user_by_auth_id", fake_get_user_by_auth_id)
-    return sso.AirbyteSsoOidcProxy(
-        sso_config=config or _config(),
-        discovery_fetch=fetch or _FakeFetch({"acme": _realm_ok("acme")}),
-        **_proxy_kwargs(**overrides),
-    )
 
 
 class _Harness:
@@ -1471,108 +1382,7 @@ def signing_config() -> OidcAccessTokenSigningConfig:
 
 @pytest.fixture(scope="module")
 def idp_key() -> RSAKey:
-    return RSAKey.generate_key(2048, private=True, parameters={"kid": "synthetic-idp"})
-
-
-def _signed_idp_token(
-    key: RSAKey,
-    issuer: str,
-    *,
-    subject: str | None = "upstream-user",
-    expires_in: int = 300,
-) -> str:
-    return jwt.encode(
-        {"alg": "RS256", "kid": "synthetic-idp"},
-        {
-            "iss": issuer,
-            "sub": subject,
-            "client_id": MCP_CLIENT_ID,
-            "scope": " ".join(SCOPES),
-            "email": "user@example.test",
-            "exp": int(time.time()) + expires_in,
-        },
-        key,
-        algorithms=["RS256"],
-    )
-
-
-def _browser_callback(
-    client: TestClient, portal: Any, proxy: SignedOidcProxy, *, sso_choice: str | None
-) -> httpx.Response:
-    portal.call(
-        proxy.register_client,
-        OAuthClientInformationFull(
-            client_id=MCP_CLIENT_ID,
-            token_endpoint_auth_method="none",
-            redirect_uris=[AnyUrl(MCP_REDIRECT_URI)],
-        ),
-    )
-    challenge = (
-        base64.urlsafe_b64encode(hashlib.sha256(_CODE_VERIFIER.encode()).digest())
-        .decode()
-        .rstrip("=")
-    )
-    response = client.get(
-        "/authorize",
-        params={
-            "response_type": "code",
-            "client_id": MCP_CLIENT_ID,
-            "redirect_uri": MCP_REDIRECT_URI,
-            "code_challenge": challenge,
-            "code_challenge_method": "S256",
-            "scope": " ".join(SCOPES),
-        },
-        follow_redirects=False,
-    )
-    assert response.is_redirect, response.text
-    if sso_choice is not None:
-        login_url = urlsplit(response.headers["location"])
-        txn_id = parse_qs(login_url.query)["txn_id"][0]
-        assert login_url.path.endswith(sso.SSO_LOGIN_PATH)
-        page = client.get(sso.SSO_LOGIN_PATH, params={"txn_id": txn_id})
-        match = re.search(r'name="csrf_token" value="([^"]+)"', page.text)
-        assert match is not None
-        response = client.post(
-            sso.SSO_LOGIN_PATH,
-            data={
-                "txn_id": txn_id,
-                "csrf_token": match.group(1),
-                "choice": sso_choice,
-                "company_identifier": "acme" if sso_choice == "sso" else "",
-            },
-            follow_redirects=False,
-        )
-        assert response.is_redirect, response.text
-    state = parse_qs(urlsplit(response.headers["location"]).query)["state"][0]
-    callback = client.get(
-        "/auth/callback",
-        params={"code": "idp-code", "state": state},
-        follow_redirects=False,
-    )
-    assert callback.is_redirect, callback.text
-    return callback
-
-
-def _browser_code(
-    client: TestClient, portal: Any, proxy: SignedOidcProxy, *, sso_choice: str | None
-) -> str:
-    callback = _browser_callback(client, portal, proxy, sso_choice=sso_choice)
-    query = parse_qs(urlsplit(callback.headers["location"]).query)
-    assert "code" in query, query
-    return query["code"][0]
-
-
-def _redeem_code(client: TestClient, code: str) -> httpx.Response:
-    return client.post(
-        "/token",
-        data={
-            "grant_type": "authorization_code",
-            "client_id": MCP_CLIENT_ID,
-            "code": code,
-            "redirect_uri": MCP_REDIRECT_URI,
-            "code_verifier": _CODE_VERIFIER,
-        },
-    )
+    return make_idp_key()
 
 
 def _redeem_refresh(client: TestClient, refresh_token: str) -> httpx.Response:
@@ -1584,44 +1394,6 @@ def _redeem_refresh(client: TestClient, refresh_token: str) -> httpx.Response:
             "refresh_token": refresh_token,
         },
     )
-
-
-def _fake_user_by_auth_id(subject: str, **_kwargs: object) -> dict[str, str]:
-    owner = {
-        "different-user": "00000000-0000-4000-8000-000000000002",
-        "refreshed-user": "00000000-0000-4000-8000-000000000002",
-        "bad-owner": "not-a-uuid",
-    }.get(subject, _OWNER_ID)
-    return {"userId": owner}
-
-
-def _stub_signed_idp(
-    monkeypatch: MonkeyPatch, key: RSAKey, issuer: str, *, stub_jwks: bool = True
-) -> _FakeUpstreamOAuthClient:
-    fake = _FakeUpstreamOAuthClient(_signed_idp_token(key, issuer))
-
-    async def jwks(_self: JWTVerifier) -> dict[str, Any]:
-        return {"keys": [key.as_dict(private=False)]}
-
-    if stub_jwks:
-        monkeypatch.setattr(JWTVerifier, "_fetch_jwks", jwks)
-    monkeypatch.setattr(api_util, "get_user_by_auth_id", _fake_user_by_auth_id)
-    monkeypatch.setattr(
-        fastmcp_proxy_module.OAuthProxy,
-        "_create_upstream_oauth_client",
-        lambda _self: _fresh_fake_client(fake),
-    )
-    return fake
-
-
-def _fresh_fake_client(fake: _FakeUpstreamOAuthClient) -> _FakeUpstreamOAuthClient:
-    client = _FakeUpstreamOAuthClient(fake.access_token)
-    client.fetch_token = fake.fetch_token  # type: ignore[method-assign]
-    client.refresh_token = fake.refresh_token  # type: ignore[method-assign]
-    return client
-
-
-_OWNER_ID = "00000000-0000-4000-8000-000000000001"
 
 
 @pytest.mark.parametrize(
