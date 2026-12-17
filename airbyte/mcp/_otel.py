@@ -3,8 +3,6 @@
 
 from __future__ import annotations
 
-import base64
-import binascii
 import hashlib
 import json
 import logging
@@ -22,6 +20,7 @@ from opentelemetry.trace import SpanKind, Status
 
 from airbyte.constants import CLOUD_API_ROOT, CLOUD_CONFIG_API_ROOT
 from airbyte.mcp._error_handling import classify_mcp_tool_error, mcp_tool_error_reason
+from airbyte.mcp._user_id_hash import USER_ID_HASH_KEY_ENV, decode_user_id_hash_key
 
 
 if TYPE_CHECKING:
@@ -58,9 +57,6 @@ _SAFE_HTTP_URL = re.compile(
     rf"workspaces/{_UUID_PATTERN}/skills/docs)"
 )
 REDACTED_PLACEHOLDER = "[redacted by airbyte-mcp]"
-_ARG_KEY_ENV = "AIRBYTE_MCP_TELEMETRY_HMAC_KEY"
-_ARG_KEY_PATTERN = re.compile(r"[A-Za-z0-9_-]+")
-_ARG_KEY_LENGTH = 32
 _INSTALLED = False
 _ARG_KEY_WARNING_EMITTED = False
 
@@ -89,27 +85,20 @@ def _tracing_backend(environ: Mapping[str, str] | None) -> str:
 
 def _arg_key() -> bytes | None:
     """Return the configured 32-byte unpadded base64url argument-hash key."""
-    encoded = os.environ.get(_ARG_KEY_ENV)
+    encoded = os.environ.get(USER_ID_HASH_KEY_ENV)
     if encoded is None:
         return None
-    if not _ARG_KEY_PATTERN.fullmatch(encoded):
-        _warn_invalid_arg_key()
-        return None
     try:
-        value = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
-    except (binascii.Error, ValueError):
+        return decode_user_id_hash_key(encoded)
+    except ValueError:
         _warn_invalid_arg_key()
         return None
-    if len(value) != _ARG_KEY_LENGTH:
-        _warn_invalid_arg_key()
-        return None
-    return value
 
 
 def _warn_invalid_arg_key() -> None:
     global _ARG_KEY_WARNING_EMITTED
     if not _ARG_KEY_WARNING_EMITTED:
-        logger.warning("%s is invalid; argument hashing is disabled", _ARG_KEY_ENV)
+        logger.warning("%s is invalid; argument hashing is disabled", USER_ID_HASH_KEY_ENV)
         _ARG_KEY_WARNING_EMITTED = True
 
 

@@ -14,11 +14,20 @@ assembly lives in `fastmcp-extensions` and is tested there.
 from __future__ import annotations
 
 import functools
+import subprocess
+import sys
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import Mock
 
 import pytest
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
+from cryptography.hazmat.primitives.serialization import (
+    BestAvailableEncryption,
+    Encoding,
+    NoEncryption,
+    PrivateFormat,
+)
 from fastmcp.server.auth import MultiAuth
 from fastmcp.server.auth.oidc_proxy import OIDCProxy
 from fastmcp.server.auth.providers.jwt import JWTVerifier
@@ -29,6 +38,7 @@ from airbyte.mcp import _client_credentials as client_credentials
 from airbyte.mcp import _otel
 from airbyte.mcp import http_main
 from airbyte.mcp import server
+from tests.unit_tests._mcp_signing_fixtures import ENCODED_HASH_KEY, signing_pem
 from airbyte.mcp._sso_auth import (
     AirbyteOIDCProxy,
     AirbyteSsoOidcProxy,
@@ -48,6 +58,8 @@ _ALL_AUTH_ENV = (
     server.OIDC_CLIENT_ID_ENV,
     server.OIDC_CLIENT_SECRET_ENV,
     server.OIDC_CONFIG_URL_ENV,
+    server.OIDC_RSA_PRIVATE_KEY_ENV,
+    server.USER_ID_HASH_KEY_ENV,
     server.ALLOWED_CLIENT_REDIRECT_URIS_ENV,
     server.OIDC_CLIENT_STORAGE_FACTORY_ENV,
     server.SSO_OIDC_CONFIG_URL_TEMPLATE_ENV,
@@ -88,6 +100,7 @@ def test_auth_env_names_are_branded() -> None:
     assert server.OIDC_CLIENT_ID_ENV == "AIRBYTE_MCP_OIDC_CLIENT_ID"
     assert server.OIDC_CLIENT_SECRET_ENV == "AIRBYTE_MCP_OIDC_CLIENT_SECRET"
     assert server.OIDC_CONFIG_URL_ENV == "AIRBYTE_MCP_OIDC_CONFIG_URL"
+    assert server.OIDC_RSA_PRIVATE_KEY_ENV == "AIRBYTE_MCP_OIDC_RSA_PRIVATE_KEY"
     assert (
         server.OIDC_CLIENT_STORAGE_FACTORY_ENV
         == "AIRBYTE_MCP_OIDC_CLIENT_STORAGE_FACTORY"
@@ -180,7 +193,9 @@ def test_http_main_refuses_to_serve_without_required_verifier(
     if auth_kind == "user-realm-multi-auth":
         assert isinstance(auth, JWTVerifier)
         auth = MultiAuth(verifiers=[auth])
-    monkeypatch.setattr(http_main, "app", SimpleNamespace(auth=auth))
+    monkeypatch.setattr(
+        http_main, "initialize_http_app", lambda: SimpleNamespace(auth=auth)
+    )
     run_server = Mock()
     monkeypatch.setattr(http_main, "run_mcp_http_server", run_server)
 
@@ -232,7 +247,7 @@ def test_http_main_delegates_http_serving_to_fastmcp_extensions(
         ),
     )
 
-    monkeypatch.setattr(http_main, "app", fake_app)
+    monkeypatch.setattr(http_main, "initialize_http_app", lambda: fake_app)
     monkeypatch.setattr(http_main, "set_hosted_mcp_mode", lambda: None)
     monkeypatch.setattr(_otel, "install", install_calls.append)
     monkeypatch.setattr(
@@ -498,9 +513,7 @@ def test_create_auth_activates_oidc_when_credentials_present(
 ) -> None:
     """OIDC client id + secret + discovery URL activate the interactive path."""
     _clear_all_auth_env(monkeypatch)
-    monkeypatch.setenv(server.OIDC_CLIENT_ID_ENV, "cid")
-    monkeypatch.setenv(server.OIDC_CLIENT_SECRET_ENV, "csecret")
-    monkeypatch.setenv(server.OIDC_CONFIG_URL_ENV, "https://idp.example/.well-known")
+    _set_interactive_oidc_env(monkeypatch)
     captured = _capture_build_mcp_auth(monkeypatch)
     server._create_auth()
 
@@ -528,9 +541,7 @@ def test_create_auth_oidc_defers_consent_to_the_idp(
     an existing browser session and skipping its page too.
     """
     _clear_all_auth_env(monkeypatch)
-    monkeypatch.setenv(server.OIDC_CLIENT_ID_ENV, "cid")
-    monkeypatch.setenv(server.OIDC_CLIENT_SECRET_ENV, "csecret")
-    monkeypatch.setenv(server.OIDC_CONFIG_URL_ENV, "https://idp.example/.well-known")
+    _set_interactive_oidc_env(monkeypatch)
     captured = _capture_build_mcp_auth(monkeypatch)
     server._create_auth()
 
@@ -618,9 +629,7 @@ def test_create_auth_injects_resolved_storage_on_oidc(monkeypatch: MonkeyPatch) 
     """The resolved storage object is passed through to `OIDCAuthConfig.client_storage`."""
     _STORAGE_FACTORY_CALLS.clear()
     _clear_all_auth_env(monkeypatch)
-    monkeypatch.setenv(server.OIDC_CLIENT_ID_ENV, "cid")
-    monkeypatch.setenv(server.OIDC_CLIENT_SECRET_ENV, "csecret")
-    monkeypatch.setenv(server.OIDC_CONFIG_URL_ENV, "https://idp.example/.well-known")
+    _set_interactive_oidc_env(monkeypatch)
     monkeypatch.setenv(
         server.OIDC_CLIENT_STORAGE_FACTORY_ENV,
         f"{__name__}:_fake_store_factory",
@@ -640,13 +649,18 @@ _SSO_TEMPLATE = (
 )
 
 
-def _set_interactive_oidc_env(monkeypatch: MonkeyPatch) -> None:
+def _set_interactive_oidc_env(
+    monkeypatch: MonkeyPatch, *, with_signing: bool = True
+) -> None:
     monkeypatch.setenv(server.OIDC_CLIENT_ID_ENV, "cid")
     monkeypatch.setenv(server.OIDC_CLIENT_SECRET_ENV, "csecret")
     monkeypatch.setenv(server.OIDC_CONFIG_URL_ENV, "https://idp.example/.well-known")
+    if with_signing:
+        monkeypatch.setenv(server.OIDC_RSA_PRIVATE_KEY_ENV, signing_pem())
+        monkeypatch.setenv(server.USER_ID_HASH_KEY_ENV, ENCODED_HASH_KEY)
 
 
-def test_create_auth_without_sso_template_builds_stock_proxy(
+def test_create_auth_without_sso_template_builds_signing_proxy(
     monkeypatch: MonkeyPatch,
 ) -> None:
     """Without a template, the proxy validates redirects without SSO routing."""
@@ -703,6 +717,185 @@ def test_create_auth_blank_sso_template_is_unset(monkeypatch: MonkeyPatch) -> No
     assert factory.keywords["allowed_client_redirect_uris"] == (
         server.DEFAULT_ALLOWED_CLIENT_REDIRECT_URIS
     )
+
+
+@pytest.mark.parametrize("with_sso", [False, True], ids=["oidc", "sso"])
+def test_create_auth_requires_rsa_private_key(
+    monkeypatch: MonkeyPatch, with_sso: bool
+) -> None:
+    _clear_all_auth_env(monkeypatch)
+    _set_interactive_oidc_env(monkeypatch, with_signing=False)
+    monkeypatch.setenv(server.USER_ID_HASH_KEY_ENV, ENCODED_HASH_KEY)
+    if with_sso:
+        monkeypatch.setenv(server.SSO_OIDC_CONFIG_URL_TEMPLATE_ENV, _SSO_TEMPLATE)
+    with pytest.raises(ValueError, match=server.OIDC_RSA_PRIVATE_KEY_ENV):
+        server._create_auth()
+
+
+@pytest.mark.parametrize(
+    ("entrypoint", "http"),
+    [
+        pytest.param("from airbyte.mcp.server import main; main()", False, id="stdio"),
+        pytest.param("from airbyte.mcp.http_main import main; main()", True, id="http"),
+        pytest.param(
+            "from airbyte.mcp.server import app; app.http_app()", True, id="direct-http"
+        ),
+        pytest.param(
+            "from airbyte.mcp.server import app; app.http_app(transport='sse')",
+            True,
+            id="direct-sse",
+        ),
+        pytest.param(
+            "from airbyte.mcp.server import app; app.run(transport='http')",
+            True,
+            id="run-http",
+        ),
+        pytest.param(
+            "from airbyte.mcp.server import app; app.run(transport='sse')",
+            True,
+            id="run-sse",
+        ),
+    ],
+)
+def test_entrypoint_with_oidc_and_no_signing_keys(
+    monkeypatch: MonkeyPatch, entrypoint: str, http: bool
+) -> None:
+    _clear_all_auth_env(monkeypatch)
+    _set_interactive_oidc_env(monkeypatch, with_signing=False)
+    result = subprocess.run(
+        [sys.executable, "-c", entrypoint],
+        input=b"",
+        capture_output=True,
+        check=False,
+        timeout=60,
+    )
+    if http:
+        assert result.returncode == 1
+        assert server.OIDC_RSA_PRIVATE_KEY_ENV.encode() in result.stderr
+    else:
+        assert result.returncode == 0, result.stderr
+        assert b"Airbyte MCP server stopped." in result.stderr
+
+
+@pytest.mark.parametrize("transport", ["http", "sse"])
+def test_http_app_preserves_explicit_auth(
+    monkeypatch: MonkeyPatch, transport: str
+) -> None:
+    _clear_all_auth_env(monkeypatch)
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from fastmcp.server.auth.providers.jwt import StaticTokenVerifier; "
+            "from airbyte.mcp.server import app; "
+            "provider = StaticTokenVerifier(tokens={}); "
+            "app.auth = provider; "
+            f"app.http_app(transport={transport!r}); "
+            "assert app.auth is provider",
+        ],
+        capture_output=True,
+        check=False,
+        timeout=60,
+    )
+
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.fixture(scope="module")
+def rsa_private_key() -> rsa.RSAPrivateKey:
+    return rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+
+@pytest.mark.parametrize(
+    ("sso", "key_format", "proxy_class"),
+    [
+        (False, PrivateFormat.PKCS8, AirbyteOIDCProxy),
+        (True, PrivateFormat.TraditionalOpenSSL, AirbyteSsoOidcProxy),
+    ],
+)
+def test_create_auth_rsa_factory(
+    monkeypatch: MonkeyPatch,
+    rsa_private_key: rsa.RSAPrivateKey,
+    sso: bool,
+    key_format: PrivateFormat,
+    proxy_class: type[AirbyteOIDCProxy],
+) -> None:
+    _clear_all_auth_env(monkeypatch)
+    _set_interactive_oidc_env(monkeypatch, with_signing=False)
+    if sso:
+        monkeypatch.setenv(server.SSO_OIDC_CONFIG_URL_TEMPLATE_ENV, _SSO_TEMPLATE)
+    pem = rsa_private_key.private_bytes(
+        Encoding.PEM, key_format, NoEncryption()
+    ).decode()
+    monkeypatch.setenv(server.OIDC_RSA_PRIVATE_KEY_ENV, pem)
+    monkeypatch.setenv(server.USER_ID_HASH_KEY_ENV, ENCODED_HASH_KEY)
+    monkeypatch.setenv(
+        server.ALLOWED_CLIENT_REDIRECT_URIS_ENV, "https://example.test/cb"
+    )
+    captured = _capture_build_mcp_auth(monkeypatch)
+    server._create_auth()
+    factory = captured["oidc"].proxy_factory
+    assert isinstance(factory, functools.partial)
+    assert factory.func is proxy_class
+    assert factory.keywords["allowed_client_redirect_uris"] == [
+        "https://example.test/cb"
+    ]
+    assert factory.keywords["signing_config"].user_hash_key == bytes(range(32))
+    assert pem not in repr(factory)
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "blank",
+        "not-pem",
+        "escaped",
+        "ec",
+        "small",
+        "encrypted",
+        "no-oidc",
+        "no-hmac",
+        "invalid-hmac",
+    ],
+)
+def test_invalid_rsa_settings_fail_startup(
+    monkeypatch: MonkeyPatch,
+    rsa_private_key: rsa.RSAPrivateKey,
+    failure: str,
+) -> None:
+    _clear_all_auth_env(monkeypatch)
+    if failure != "no-oidc":
+        _set_interactive_oidc_env(monkeypatch, with_signing=False)
+    key: rsa.RSAPrivateKey | ec.EllipticCurvePrivateKey = rsa_private_key
+    if failure == "ec":
+        key = ec.generate_private_key(ec.SECP256R1())
+    elif failure == "small":
+        key = rsa.generate_private_key(public_exponent=65537, key_size=1024)
+    encryption = (
+        BestAvailableEncryption(b"synthetic")
+        if failure == "encrypted"
+        else NoEncryption()
+    )
+    pem = key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, encryption).decode()
+    pem = {
+        "blank": " ",
+        "not-pem": "invalid-test-pem",
+        "escaped": pem.replace("\n", "\\n"),
+    }.get(failure, pem)
+    hmac_key = "invalid-test-hmac!" if failure == "invalid-hmac" else ENCODED_HASH_KEY
+    monkeypatch.setenv(server.OIDC_RSA_PRIVATE_KEY_ENV, pem)
+    if failure != "no-hmac":
+        monkeypatch.setenv(server.USER_ID_HASH_KEY_ENV, hmac_key)
+    env = (
+        server.USER_ID_HASH_KEY_ENV
+        if failure in {"no-hmac", "invalid-hmac"}
+        else server.OIDC_RSA_PRIVATE_KEY_ENV
+    )
+    with pytest.raises(ValueError, match=env) as error:
+        server._create_auth()
+    assert hmac_key not in str(error.value)
+    if pem.strip():
+        assert pem not in str(error.value)
 
 
 def test_create_auth_sso_template_installs_realm_proxy_factory(

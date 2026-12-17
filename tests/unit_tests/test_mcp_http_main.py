@@ -196,15 +196,15 @@ def test_main_sets_hosted_instructions(monkeypatch: pytest.MonkeyPatch) -> None:
     from airbyte.mcp import server
 
     monkeypatch.setattr(http_main, "_require_http_auth", lambda auth: auth)
-    monkeypatch.setattr(http_main.app, "instructions", http_main.app.instructions)
-    monkeypatch.setattr(http_main.app, "middleware", list(http_main.app.middleware))
+    monkeypatch.setattr(server.app, "instructions", server.app.instructions)
+    monkeypatch.setattr(server.app, "middleware", list(server.app.middleware))
     monkeypatch.setattr(http_main, "set_hosted_mcp_mode", lambda: None)
     monkeypatch.setattr("airbyte.mcp._otel.install", lambda app: None)
     monkeypatch.setattr(http_main, "run_mcp_http_server", lambda app, **kwargs: None)
 
     http_main.main()
 
-    instructions = http_main.app.instructions or ""
+    instructions = server.app.instructions or ""
     assert instructions == server.build_mcp_server_instructions(hosted=True)
     for local_only in (
         "AIRBYTE_CLOUD_",

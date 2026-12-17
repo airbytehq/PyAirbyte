@@ -74,6 +74,15 @@ credentials are set:
 - `AIRBYTE_MCP_OIDC_CLIENT_SECRET`: OIDC client secret
 - `AIRBYTE_MCP_OIDC_CONFIG_URL`: OIDC discovery URL (required when the client
   credentials are set)
+- `AIRBYTE_MCP_OIDC_RSA_PRIVATE_KEY`: unencrypted RSA private key
+  (at least 2048 bits), in PKCS#8 or PKCS#1 PEM with literal line breaks.
+  Required with `AIRBYTE_MCP_TELEMETRY_HMAC_KEY` for interactive OIDC;
+  missing or invalid keys fail startup. Access tokens use RS256 with a
+  `user_id_hash` claim, and the public key is served at
+  `/.well-known/jwks.json`. Refresh tokens remain HS256. Clients using an old
+  RSA key may need to sign in again after key rotation.
+  All replicas must use the same `AIRBYTE_MCP_TELEMETRY_HMAC_KEY`. Browser grants
+  without an owner binding or bound under an old HMAC key require sign-in again.
 - `AIRBYTE_MCP_OIDC_CLIENT_STORAGE_FACTORY`: optional `"package.module:callable"`
   naming a durable OAuth-state store factory (defaults to in-memory)
 - `AIRBYTE_MCP_SSO_OIDC_CONFIG_URL_TEMPLATE`: optional; enables SSO realm login.
@@ -122,7 +131,8 @@ Tracing backend selection:
   `OTEL_TRACES_SAMPLER` control standard OpenTelemetry resource and sampling settings.
 - `AIRBYTE_MCP_INTENT_CAPTURE=1` enables optional top-level intent capture; intent
   is free text, so do not include credentials, identifiers or data values.
-- `AIRBYTE_MCP_TELEMETRY_HMAC_KEY` accepts unpadded base64url for a 32-byte key;
+- `AIRBYTE_MCP_TELEMETRY_HMAC_KEY` accepts unpadded base64url for a 32-byte key
+  and is required for RS256 access-token identity hashes;
   argument records under `airbyte.mcp.arg.<name>` are HMAC-hashed only for
   verified (authenticated) callers with a valid key; otherwise, presence-only.
 - Spans include `analytic_source`, `auth_method`, `workspace_id`, `organization_id`
@@ -180,8 +190,8 @@ from airbyte.mcp.server import (
     DEFAULT_MCP_SERVER_URL,
     MCP_SERVER_URL_ENV,
     _env_or_default,
-    app,
     build_mcp_server_instructions,
+    initialize_http_app,
     lifecycle_telemetry_sinks,
 )
 from airbyte.version import get_version
@@ -300,6 +310,7 @@ def main() -> None:
     from airbyte.mcp._otel import SessionIdHeaderDigest, install  # noqa: PLC0415
 
     log_format = resolve_log_format()
+    app = initialize_http_app()
     auth = _require_http_auth(app.auth)
     uvicorn_config = configure_logging(log_format)
     set_hosted_mcp_mode()

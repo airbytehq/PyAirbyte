@@ -18,31 +18,58 @@ import hashlib
 import json
 import re
 import time
+from uuid import UUID
 from typing import TYPE_CHECKING, Any
+from unittest.mock import AsyncMock, Mock
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
+import httpx2
 import pytest
 import requests
-from fastmcp.server.auth import TokenVerifier
+from authlib.integrations.base_client import OAuthError
+from fastmcp import FastMCP
+from fastmcp.server.auth import MultiAuth, TokenVerifier
 from fastmcp.server.auth.auth import AccessToken
 from fastmcp.server.auth.oauth_proxy import proxy as fastmcp_proxy_module
 from fastmcp.server.auth.oauth_proxy.models import JTIMapping, UpstreamTokenSet
 from fastmcp.server.auth.oidc_proxy import OIDCConfiguration
+from fastmcp.server.auth.providers import jwt as jwt_provider
+from fastmcp.server.auth.providers.jwt import JWTVerifier
 from fastmcp_extensions import OIDCAuthConfig, build_mcp_auth
+from key_value.aio.adapters.pydantic.base import BasePydanticAdapter
 from key_value.aio.stores.memory import MemoryStore
+from key_value.aio.wrappers.encryption import FernetEncryptionWrapper
+from joserfc import jwt
+from joserfc.errors import JoseError
+from joserfc.jwk import RSAKey
 from mcp.server.auth.provider import AuthorizationParams, RefreshToken, TokenError
 from mcp.shared.auth import OAuthClientInformationFull
 from pydantic import AnyUrl
 from starlette.applications import Starlette
 from starlette.testclient import TestClient
+from tests.unit_tests._mcp_signing_fixtures import (
+    CODE_VERIFIER as _CODE_VERIFIER,
+    HASH_KEY as _SIGNING_HASH_KEY,
+    make_signing_config as _signing_config,
+    signing_pem,
+)
 
 
+from airbyte._util import api_util
+from airbyte.constants import CLOUD_API_ROOT, CLOUD_CONFIG_API_ROOT
 from airbyte.exceptions import AirbyteCloudError, AirbyteMissingResourceError
 from airbyte.mcp import _sso_auth as sso
 from airbyte.mcp import _sso_login_page as login_page
 from airbyte.mcp import server
+from airbyte.mcp._oidc_token_signing import (
+    OidcAccessTokenSigningConfig,
+    SignedOidcProxy,
+    _BoundUpstreamTokenSet,
+)
 from airbyte.mcp._transport_security import HostOriginGuardMiddleware
+from airbyte.mcp._user_id_hash import hash_user_id
+from airbyte.mcp.http_main import _advertise_root_mount_resource
 
 
 if TYPE_CHECKING:
@@ -52,7 +79,7 @@ if TYPE_CHECKING:
 
 
 BASE_URL = "https://mcp.example"
-KEYCLOAK = "https://kc.example/auth/realms"
+KEYCLOAK = "https://cloud.airbyte.com/auth/realms"
 DEFAULT_REALM = "_airbyte-cloud-users"
 DEFAULT_ISSUER = f"{KEYCLOAK}/{DEFAULT_REALM}"
 DEFAULT_CONFIG_URL = f"{DEFAULT_ISSUER}/.well-known/openid-configuration"
@@ -648,11 +675,13 @@ def test_login_page_omits_error_block_when_there_is_no_error() -> None:
 # ---------------------------------------------------------------------------
 
 
-def _patch_default_discovery(monkeypatch: MonkeyPatch) -> None:
+def _patch_default_discovery(
+    monkeypatch: MonkeyPatch, issuer: str = DEFAULT_ISSUER
+) -> None:
     def fake(
         _cls: type[OIDCConfiguration], _config_url: object, **_kwargs: object
     ) -> OIDCConfiguration:
-        return OIDCConfiguration.model_validate(_discovery_doc(DEFAULT_ISSUER))
+        return OIDCConfiguration.model_validate(_discovery_doc(issuer))
 
     monkeypatch.setattr(OIDCConfiguration, "get_oidc_configuration", classmethod(fake))
 
@@ -669,6 +698,7 @@ def _proxy_kwargs(**overrides: Any) -> dict[str, Any]:
         "extra_authorize_params": {"prompt": "consent"},
         "enable_cimd": False,
         "forward_resource": False,
+        "signing_config": _signing_config(),
     }
     kwargs.update(overrides)
     return kwargs
@@ -687,9 +717,9 @@ def _make_proxy(
 
     def fake_get_user_by_auth_id(auth_user_id: str, **kwargs: Any) -> dict[str, Any]:
         recorded_calls.append({"auth_user_id": auth_user_id, **kwargs})
-        return {"userId": "user-1"}
+        return _fake_user_by_auth_id(auth_user_id)
 
-    monkeypatch.setattr(sso.api_util, "get_user_by_auth_id", fake_get_user_by_auth_id)
+    monkeypatch.setattr(api_util, "get_user_by_auth_id", fake_get_user_by_auth_id)
     return sso.AirbyteSsoOidcProxy(
         sso_config=config or _config(),
         discovery_fetch=fetch or _FakeFetch({"acme": _realm_ok("acme")}),
@@ -793,6 +823,11 @@ def test_redirect_policy_on_auth_routes(
     monkeypatch.setenv(server.OIDC_CLIENT_ID_ENV, CLIENT_ID)
     monkeypatch.setenv(server.OIDC_CLIENT_SECRET_ENV, CLIENT_SECRET)
     monkeypatch.setenv(server.OIDC_CONFIG_URL_ENV, DEFAULT_CONFIG_URL)
+    monkeypatch.setenv(server.OIDC_RSA_PRIVATE_KEY_ENV, signing_pem())
+    monkeypatch.setenv(
+        server.USER_ID_HASH_KEY_ENV,
+        base64.urlsafe_b64encode(_SIGNING_HASH_KEY).decode().rstrip("="),
+    )
     if with_sso:
         monkeypatch.setenv(server.SSO_OIDC_CONFIG_URL_TEMPLATE_ENV, TEMPLATE)
     else:
@@ -903,6 +938,95 @@ def test_proxy_wires_multi_realm_verifier(monkeypatch: MonkeyPatch) -> None:
     assert proxy.required_scopes == SCOPES
 
 
+@pytest.mark.parametrize("with_sso", [False, True], ids=["oidc", "sso"])
+@pytest.mark.parametrize(
+    "api_port", ["", ":443"], ids=["implicit-port", "explicit-port"]
+)
+def test_interactive_oidc_starts_with_hosted_cloud_defaults(
+    monkeypatch: MonkeyPatch, with_sso: bool, api_port: str
+) -> None:
+    monkeypatch.delenv("AIRBYTE_CLOUD_API_URL", raising=False)
+    monkeypatch.delenv("AIRBYTE_CLOUD_CONFIG_API_URL", raising=False)
+    if api_port:
+        monkeypatch.setenv(
+            "AIRBYTE_CLOUD_CONFIG_API_URL",
+            f"https://cloud.airbyte.com{api_port}/api/v1",
+        )
+    issuer = _issuer("airbyte")
+    _patch_default_discovery(monkeypatch, issuer)
+    kwargs = _proxy_kwargs(config_url=f"{issuer}{sso.DISCOVERY_SUFFIX}")
+
+    proxy = (
+        sso.AirbyteSsoOidcProxy(sso_config=_config(), **kwargs)
+        if with_sso
+        else sso.AirbyteOIDCProxy(**kwargs)
+    )
+
+    assert str(proxy.oidc_config.issuer) == issuer
+
+
+@pytest.mark.parametrize(("scheme", "port"), [("https", 443), ("http", 80)])
+@pytest.mark.parametrize("discovered_port", [False, True])
+def test_interactive_oidc_discovery_accepts_explicit_default_port(
+    monkeypatch: MonkeyPatch, scheme: str, port: int, discovered_port: bool
+) -> None:
+    host = "localhost"
+    monkeypatch.setenv("AIRBYTE_CLOUD_CONFIG_API_URL", f"{scheme}://{host}/api/v1")
+    path = "/auth/realms/airbyte"
+    configured_issuer = f"{scheme}://{host}:{port}{path}"
+    issuer = configured_issuer if discovered_port else f"{scheme}://{host}{path}"
+    _patch_default_discovery(monkeypatch, issuer)
+
+    proxy = sso.AirbyteOIDCProxy(
+        **_proxy_kwargs(config_url=f"{configured_issuer}{sso.DISCOVERY_SUFFIX}")
+    )
+
+    assert str(proxy.oidc_config.issuer) == issuer
+
+
+def test_interactive_oidc_refuses_a_different_config_api_port(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(
+        "AIRBYTE_CLOUD_CONFIG_API_URL", "https://cloud.airbyte.com:8443/api/v1"
+    )
+    with pytest.raises(ValueError, match="realm on the Config API deployment"):
+        sso.AirbyteOIDCProxy(**_proxy_kwargs())
+
+
+@pytest.mark.parametrize("with_sso", [False, True], ids=["oidc", "sso"])
+def test_interactive_oidc_refuses_discovery_on_another_deployment(
+    monkeypatch: MonkeyPatch, with_sso: bool
+) -> None:
+    monkeypatch.delenv("AIRBYTE_CLOUD_API_URL", raising=False)
+    monkeypatch.delenv("AIRBYTE_CLOUD_CONFIG_API_URL", raising=False)
+    if with_sso:
+        config = _config(
+            discovery_url_template=TEMPLATE.replace("cloud.airbyte.com", "idp.example")
+        )
+        with pytest.raises(ValueError, match="realm on the Config API deployment"):
+            _make_proxy(monkeypatch, config=config)
+    else:
+        with pytest.raises(ValueError, match="realm on the Config API deployment"):
+            sso.AirbyteOIDCProxy(
+                **_proxy_kwargs(
+                    config_url=DEFAULT_CONFIG_URL.replace(
+                        "cloud.airbyte.com", "idp.example"
+                    )
+                )
+            )
+
+
+def test_interactive_oidc_refuses_unexpected_discovered_issuer(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    _patch_default_discovery(monkeypatch)
+    with pytest.raises(ValueError, match="discovery issuer does not match"):
+        sso.AirbyteOIDCProxy(
+            **_proxy_kwargs(config_url=f"{_issuer('airbyte')}{sso.DISCOVERY_SUFFIX}")
+        )
+
+
 def test_proxy_rejects_custom_token_verifier(monkeypatch: MonkeyPatch) -> None:
     with pytest.raises(ValueError, match="token_verifier"):
         _make_proxy(monkeypatch, token_verifier=_RecordingVerifier("x"))
@@ -910,7 +1034,7 @@ def test_proxy_rejects_custom_token_verifier(monkeypatch: MonkeyPatch) -> None:
 
 def test_proxy_factory_plugs_into_build_mcp_auth(monkeypatch: MonkeyPatch) -> None:
     _patch_default_discovery(monkeypatch)
-    factory = sso.make_sso_proxy_factory(_config())
+    factory = sso.make_sso_proxy_factory(_config(), signing_config=_signing_config())
     assert isinstance(factory, functools.partial)
     assert factory.func is sso.AirbyteSsoOidcProxy
     auth = build_mcp_auth(
@@ -1215,7 +1339,17 @@ def test_login_post_passes_host_origin_guard(monkeypatch: MonkeyPatch) -> None:
 def _install_fake_upstream(
     monkeypatch: MonkeyPatch, proxy: sso.AirbyteSsoOidcProxy, issuer: str
 ) -> _FakeUpstreamOAuthClient:
-    fake = _FakeUpstreamOAuthClient(_unsigned_jwt({"iss": issuer, "sub": "user"}))
+    claims = {"iss": issuer, "sub": "user", "user_id": "not-the-verified-subject"}
+    fake = _FakeUpstreamOAuthClient(_unsigned_jwt(claims))
+
+    async def verify(token: str) -> AccessToken | None:
+        if token != fake.access_token:
+            return None
+        return AccessToken(
+            token=token, client_id=MCP_CLIENT_ID, scopes=SCOPES, claims=claims
+        )
+
+    monkeypatch.setattr(proxy._token_validator, "verify_token", verify)
     monkeypatch.setattr(proxy, "_create_upstream_oauth_client", lambda: fake)
     return fake
 
@@ -1324,6 +1458,861 @@ def test_default_callback_exchanges_code_at_the_default_token_endpoint(
     )
 
 
+_OAUTH_IDENTITY_ERROR = {
+    "error": "invalid_grant",
+    "error_description": "Could not verify the upstream user identity",
+}
+
+
+@pytest.fixture(scope="module")
+def signing_config() -> OidcAccessTokenSigningConfig:
+    return _signing_config()
+
+
+@pytest.fixture(scope="module")
+def idp_key() -> RSAKey:
+    return RSAKey.generate_key(2048, private=True, parameters={"kid": "synthetic-idp"})
+
+
+def _signed_idp_token(
+    key: RSAKey,
+    issuer: str,
+    *,
+    subject: str | None = "upstream-user",
+    expires_in: int = 300,
+) -> str:
+    return jwt.encode(
+        {"alg": "RS256", "kid": "synthetic-idp"},
+        {
+            "iss": issuer,
+            "sub": subject,
+            "client_id": MCP_CLIENT_ID,
+            "scope": " ".join(SCOPES),
+            "email": "user@example.test",
+            "exp": int(time.time()) + expires_in,
+        },
+        key,
+        algorithms=["RS256"],
+    )
+
+
+def _browser_callback(
+    client: TestClient, portal: Any, proxy: SignedOidcProxy, *, sso_choice: str | None
+) -> httpx.Response:
+    portal.call(
+        proxy.register_client,
+        OAuthClientInformationFull(
+            client_id=MCP_CLIENT_ID,
+            token_endpoint_auth_method="none",
+            redirect_uris=[AnyUrl(MCP_REDIRECT_URI)],
+        ),
+    )
+    challenge = (
+        base64.urlsafe_b64encode(hashlib.sha256(_CODE_VERIFIER.encode()).digest())
+        .decode()
+        .rstrip("=")
+    )
+    response = client.get(
+        "/authorize",
+        params={
+            "response_type": "code",
+            "client_id": MCP_CLIENT_ID,
+            "redirect_uri": MCP_REDIRECT_URI,
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+            "scope": " ".join(SCOPES),
+        },
+        follow_redirects=False,
+    )
+    assert response.is_redirect, response.text
+    if sso_choice is not None:
+        login_url = urlsplit(response.headers["location"])
+        txn_id = parse_qs(login_url.query)["txn_id"][0]
+        assert login_url.path.endswith(sso.SSO_LOGIN_PATH)
+        page = client.get(sso.SSO_LOGIN_PATH, params={"txn_id": txn_id})
+        match = re.search(r'name="csrf_token" value="([^"]+)"', page.text)
+        assert match is not None
+        response = client.post(
+            sso.SSO_LOGIN_PATH,
+            data={
+                "txn_id": txn_id,
+                "csrf_token": match.group(1),
+                "choice": sso_choice,
+                "company_identifier": "acme" if sso_choice == "sso" else "",
+            },
+            follow_redirects=False,
+        )
+        assert response.is_redirect, response.text
+    state = parse_qs(urlsplit(response.headers["location"]).query)["state"][0]
+    callback = client.get(
+        "/auth/callback",
+        params={"code": "idp-code", "state": state},
+        follow_redirects=False,
+    )
+    assert callback.is_redirect, callback.text
+    return callback
+
+
+def _browser_code(
+    client: TestClient, portal: Any, proxy: SignedOidcProxy, *, sso_choice: str | None
+) -> str:
+    callback = _browser_callback(client, portal, proxy, sso_choice=sso_choice)
+    query = parse_qs(urlsplit(callback.headers["location"]).query)
+    assert "code" in query, query
+    return query["code"][0]
+
+
+def _redeem_code(client: TestClient, code: str) -> httpx.Response:
+    return client.post(
+        "/token",
+        data={
+            "grant_type": "authorization_code",
+            "client_id": MCP_CLIENT_ID,
+            "code": code,
+            "redirect_uri": MCP_REDIRECT_URI,
+            "code_verifier": _CODE_VERIFIER,
+        },
+    )
+
+
+def _redeem_refresh(client: TestClient, refresh_token: str) -> httpx.Response:
+    return client.post(
+        "/token",
+        data={
+            "grant_type": "refresh_token",
+            "client_id": MCP_CLIENT_ID,
+            "refresh_token": refresh_token,
+        },
+    )
+
+
+def _fake_user_by_auth_id(subject: str, **_kwargs: object) -> dict[str, str]:
+    owner = {
+        "different-user": "00000000-0000-4000-8000-000000000002",
+        "refreshed-user": "00000000-0000-4000-8000-000000000002",
+        "bad-owner": "not-a-uuid",
+    }.get(subject, _OWNER_ID)
+    return {"userId": owner}
+
+
+def _stub_signed_idp(
+    monkeypatch: MonkeyPatch, key: RSAKey, issuer: str, *, stub_jwks: bool = True
+) -> _FakeUpstreamOAuthClient:
+    fake = _FakeUpstreamOAuthClient(_signed_idp_token(key, issuer))
+
+    async def jwks(_self: JWTVerifier) -> dict[str, Any]:
+        return {"keys": [key.as_dict(private=False)]}
+
+    if stub_jwks:
+        monkeypatch.setattr(JWTVerifier, "_fetch_jwks", jwks)
+    monkeypatch.setattr(api_util, "get_user_by_auth_id", _fake_user_by_auth_id)
+    monkeypatch.setattr(
+        fastmcp_proxy_module.OAuthProxy,
+        "_create_upstream_oauth_client",
+        lambda _self: _fresh_fake_client(fake),
+    )
+    return fake
+
+
+def _fresh_fake_client(fake: _FakeUpstreamOAuthClient) -> _FakeUpstreamOAuthClient:
+    client = _FakeUpstreamOAuthClient(fake.access_token)
+    client.fetch_token = fake.fetch_token  # type: ignore[method-assign]
+    client.refresh_token = fake.refresh_token  # type: ignore[method-assign]
+    return client
+
+
+_OWNER_ID = "00000000-0000-4000-8000-000000000001"
+
+
+@pytest.mark.parametrize(
+    ("sso_choice", "subject"),
+    [(None, "upstream-user"), ("default", "upstream-user"), ("sso", "linked-subject")],
+)
+@pytest.mark.parametrize(
+    ("base_url", "path", "expected_issuer", "expected_audience"),
+    [
+        pytest.param(
+            f"{BASE_URL}/cloud-mcp",
+            "/",
+            f"{BASE_URL}/cloud-mcp",
+            f"{BASE_URL}/cloud-mcp",
+            id="root-mount",
+        ),
+        pytest.param(
+            BASE_URL, "/mcp", f"{BASE_URL}/", f"{BASE_URL}/mcp", id="mcp-path"
+        ),
+    ],
+)
+def test_rs256_browser_token_and_refresh(
+    monkeypatch: MonkeyPatch,
+    signing_config: OidcAccessTokenSigningConfig,
+    idp_key: RSAKey,
+    sso_choice: str | None,
+    subject: str,
+    base_url: str,
+    path: str,
+    expected_issuer: str,
+    expected_audience: str,
+) -> None:
+    issuer = _issuer("acme") if sso_choice == "sso" else DEFAULT_ISSUER
+    fake = _stub_signed_idp(monkeypatch, idp_key, issuer)
+    fake.access_token = _signed_idp_token(idp_key, issuer, subject=subject)
+    calls: list[str] = []
+    kwargs = _proxy_kwargs(
+        signing_config=signing_config,
+        base_url=base_url,
+        allowed_client_redirect_uris=server.DEFAULT_ALLOWED_CLIENT_REDIRECT_URIS,
+    )
+    _patch_default_discovery(monkeypatch)
+    proxy = (
+        sso.AirbyteOIDCProxy(**kwargs)
+        if sso_choice is None
+        else _make_proxy(monkeypatch, **kwargs)
+    )
+
+    def lookup(auth_user_id: str, **_kwargs: Any) -> dict[str, str]:
+        calls.append(auth_user_id)
+        return _fake_user_by_auth_id(auth_user_id)
+
+    monkeypatch.setattr(api_util, "get_user_by_auth_id", lookup)
+    auth = MultiAuth(
+        server=proxy, verifiers=[JWTVerifier(jwks_uri="https://headless.example/jwks")]
+    )
+    fastmcp = FastMCP("RS256 test", auth=auth)
+    if path == "/":
+        _advertise_root_mount_resource(auth)
+    with TestClient(
+        fastmcp.http_app(path=path, stateless_http=True), base_url=BASE_URL
+    ) as client:
+        assert client.portal is not None
+        code = _browser_code(client, client.portal, proxy, sso_choice=sso_choice)
+        response = _redeem_code(client, code)
+        assert response.status_code == 200, response.text
+        tokens = response.json()
+        jwks = client.get("/.well-known/jwks.json")
+        assert jwks.status_code == 200
+        assert jwks.headers["content-type"] == "application/json"
+        [jwk] = jwks.json()["keys"]
+        assert set(jwk) == {"kty", "use", "alg", "kid", "n", "e"}
+        public_key = RSAKey.import_key(jwk)
+        assert jwk["kid"] == public_key.thumbprint()
+        decoded = jwt.decode(tokens["access_token"], public_key, algorithms=["RS256"])
+        assert decoded.header == {"alg": "RS256", "typ": "JWT", "kid": jwk["kid"]}
+        claims = decoded.claims
+        assert set(claims) == {
+            "iss",
+            "aud",
+            "client_id",
+            "scope",
+            "exp",
+            "iat",
+            "jti",
+            "user_id_hash",
+        }
+        assert claims["iss"] == str(proxy.issuer_url) == expected_issuer
+        assert claims["aud"] == expected_audience
+        assert claims["client_id"] == MCP_CLIENT_ID
+        assert set(claims["scope"].split()) == set(SCOPES)
+        assert claims["exp"] > claims["iat"]
+        assert claims["jti"]
+        verified = client.portal.call(proxy.load_access_token, tokens["access_token"])
+        assert verified is not None and verified.token == fake.access_token
+        assert claims["user_id_hash"] == hash_user_id(
+            UUID(_OWNER_ID), key=_SIGNING_HASH_KEY
+        )
+        assert calls == [subject]
+
+        original_access = fake.access_token
+        fake.access_token = _signed_idp_token(idp_key, issuer, subject="refreshed-user")
+        rejected = _redeem_refresh(client, tokens["refresh_token"])
+        assert rejected.status_code == 401, rejected.text
+        assert rejected.json() == _OAUTH_IDENTITY_ERROR
+        verified = client.portal.call(proxy.load_access_token, tokens["access_token"])
+        assert verified is not None and verified.token == original_access
+
+        fake.access_token = _signed_idp_token(idp_key, issuer, expires_in=600)
+        refreshed = _redeem_refresh(client, tokens["refresh_token"])
+        assert refreshed.status_code == 200, refreshed.text
+        rotated = refreshed.json()
+        rotated_claims = jwt.decode(
+            rotated["access_token"], public_key, algorithms=["RS256"]
+        ).claims
+        verified = client.portal.call(proxy.load_access_token, rotated["access_token"])
+        assert verified is not None and verified.token == fake.access_token
+        assert calls == [subject, "refreshed-user", "upstream-user"]
+        assert rotated_claims["user_id_hash"] == claims["user_id_hash"]
+        refresh_claims = proxy.jwt_issuer.verify_token(
+            rotated["refresh_token"], expected_token_use="refresh"
+        )
+        assert refresh_claims["token_use"] == "refresh"
+        assert {"user_id_hash", "upstream_claims"}.isdisjoint(refresh_claims)
+        assert (
+            client.portal.call(proxy.load_access_token, rotated["refresh_token"])
+            is None
+        )
+        with pytest.raises(JoseError):
+            proxy.jwt_issuer.verify_token(
+                rotated["access_token"], expected_token_use="refresh"
+            )
+        posts = _capture_upstream_posts(monkeypatch)
+        for token, hint in [
+            (rotated["access_token"], "access_token"),
+            (rotated["refresh_token"], "refresh_token"),
+        ]:
+            revoked = client.post(
+                "/revoke",
+                data={
+                    "client_id": MCP_CLIENT_ID,
+                    "client_secret": "",
+                    "token": token,
+                    "token_type_hint": hint,
+                },
+            )
+            assert revoked.status_code == 200, revoked.text
+        assert posts == [f"{issuer}/protocol/openid-connect/revoke"] * 2
+
+
+def _raise_refresh_transport_failure(failure: str) -> None:
+    if failure == "offline":
+        raise httpx2.ConnectError("offline")
+    if failure == "upstream_5xx":
+        request = httpx2.Request(
+            "POST", f"{DEFAULT_ISSUER}/protocol/openid-connect/token"
+        )
+        httpx2.Response(502, request=request).raise_for_status()
+
+
+def _owner_lookup_unavailable(*_args: object, **_kwargs: object) -> dict[str, str]:
+    raise AirbyteCloudError(message="Unavailable", context={"status_code": 503})
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "bad_signature",
+        "missing_principal",
+        "different_principal",
+        "offline",
+        "upstream_5xx",
+        "lookup_5xx",
+        "jwks_outage",
+    ],
+)
+def test_sso_rs256_rejected_refresh_preserves_previous_token_and_realm(
+    monkeypatch: MonkeyPatch,
+    signing_config: OidcAccessTokenSigningConfig,
+    idp_key: RSAKey,
+    failure: str,
+) -> None:
+    issuer = _issuer("acme")
+    jwks_unavailable = False
+    monotonic_offset = 0
+    if failure == "jwks_outage":
+
+        async def get_jwks(_client: httpx2.AsyncClient, url: str) -> httpx2.Response:
+            if jwks_unavailable:
+                raise httpx2.ConnectError("JWKS unavailable")
+            return httpx2.Response(
+                200,
+                request=httpx2.Request("GET", url),
+                json={"keys": [idp_key.as_dict(private=False)]},
+            )
+
+        clock = Mock(wraps=time)
+        clock.monotonic.side_effect = lambda: time.monotonic() + monotonic_offset
+        monkeypatch.setattr(jwt_provider, "time", clock)
+        monkeypatch.setattr(httpx2.AsyncClient, "get", get_jwks)
+    fake = _stub_signed_idp(
+        monkeypatch, idp_key, issuer, stub_jwks=failure != "jwks_outage"
+    )
+    proxy = _make_proxy(monkeypatch, signing_config=signing_config)
+    with TestClient(
+        Starlette(routes=proxy.get_routes("/mcp")), base_url=BASE_URL
+    ) as client:
+        assert client.portal is not None
+        code = _browser_code(client, client.portal, proxy, sso_choice="sso")
+        login = _redeem_code(client, code)
+        assert login.status_code == 200, login.text
+        refresh = login.json()["refresh_token"]
+        jti = proxy.jwt_issuer.verify_token(refresh, expected_token_use="refresh")[
+            "jti"
+        ]
+
+        async def stored() -> UpstreamTokenSet:
+            mapping = await proxy._jti_mapping_store.get(key=jti)  # noqa: SLF001
+            assert mapping is not None
+            state = await proxy._upstream_token_store.get(key=mapping.upstream_token_id)  # noqa: SLF001
+            assert state is not None
+            return state
+
+        previous = client.portal.call(stored).model_dump()
+        temporary = failure in {"offline", "upstream_5xx", "lookup_5xx", "jwks_outage"}
+        jwks_unavailable = True
+        monotonic_offset += 3601
+        if failure == "bad_signature":
+            fake.access_token = _signed_idp_token(signing_config.signing_key, issuer)
+        else:
+            subject = {
+                "missing_principal": None,
+                "different_principal": "different-user",
+            }.get(failure, "upstream-user")
+            fake.access_token = _signed_idp_token(idp_key, issuer, subject=subject)
+        if failure == "lookup_5xx":
+            monkeypatch.setattr(
+                api_util, "get_user_by_auth_id", _owner_lookup_unavailable
+            )
+        attempted_refresh = fake.refresh_token
+
+        async def rejected_refresh(**kwargs: Any) -> dict[str, Any]:
+            response = await attempted_refresh(**kwargs)
+            _raise_refresh_transport_failure(failure)
+            return {
+                **response,
+                "refresh_token": "rejected-rotation",
+            }
+
+        monkeypatch.setattr(fake, "refresh_token", rejected_refresh)
+        for _ in range(2):
+            response = _redeem_refresh(client, refresh)
+            if temporary:
+                assert response.status_code == 503, response.text
+                assert response.headers["cache-control"] == "no-store"
+            else:
+                assert response.status_code == 401, response.text
+                assert response.json() == _OAUTH_IDENTITY_ERROR
+            assert client.portal.call(stored).model_dump() == previous
+        assert [call["url"] for call in fake.refresh_calls] == [
+            f"{issuer}/protocol/openid-connect/token"
+        ] * 2
+        assert [call["refresh_token"] for call in fake.refresh_calls] == [
+            "upstream-refresh"
+        ] * 2
+        if temporary:
+            jwks_unavailable = False
+            monotonic_offset += 31
+            monkeypatch.setattr(api_util, "get_user_by_auth_id", _fake_user_by_auth_id)
+            monkeypatch.setattr(fake, "refresh_token", attempted_refresh)
+            response = _redeem_refresh(client, refresh)
+            assert response.status_code == 200, response.text
+
+
+@pytest.mark.parametrize("with_sso", [False, True], ids=["oidc", "sso"])
+@pytest.mark.parametrize(
+    "identity",
+    [
+        "same",
+        "missing_token",
+        "missing_principal",
+        "invalid",
+        "different",
+        "bad_uuid",
+        "offline",
+        "upstream_5xx",
+        "lookup_5xx",
+        "locked_mismatch",
+        "recovery_unbound",
+    ],
+)
+def test_rs256_transparent_refresh_requires_same_identity(
+    monkeypatch: MonkeyPatch,
+    signing_config: OidcAccessTokenSigningConfig,
+    idp_key: RSAKey,
+    with_sso: bool,
+    identity: str,
+) -> None:
+    issuer = _issuer("acme") if with_sso else DEFAULT_ISSUER
+    fake = _stub_signed_idp(monkeypatch, idp_key, issuer)
+    _patch_default_discovery(monkeypatch)
+    proxy_kwargs = _proxy_kwargs(
+        signing_config=signing_config, token_expiry_threshold_seconds=600
+    )
+    proxy = (
+        _make_proxy(monkeypatch, **proxy_kwargs)
+        if with_sso
+        else sso.AirbyteOIDCProxy(**proxy_kwargs)
+    )
+    with TestClient(
+        Starlette(routes=proxy.get_routes("/mcp")), base_url=BASE_URL
+    ) as client:
+        assert client.portal is not None
+        sso_choice = "sso" if with_sso else None
+        code = _browser_code(client, client.portal, proxy, sso_choice=sso_choice)
+        login = _redeem_code(client, code)
+        assert login.status_code == 200, login.text
+        access_token = login.json()["access_token"]
+        jti = proxy.jwt_issuer.verify_token(access_token)["jti"]
+
+        async def stored() -> UpstreamTokenSet:
+            mapping = await proxy._jti_mapping_store.get(key=jti)  # noqa: SLF001
+            assert mapping is not None
+            state = await proxy._upstream_token_store.get(key=mapping.upstream_token_id)  # noqa: SLF001
+            assert state is not None
+            return state
+
+        previous = client.portal.call(stored).model_dump()
+        if identity in {"locked_mismatch", "recovery_unbound"}:
+            reads = 0
+            get = proxy._upstream_token_store.get  # noqa: SLF001
+
+            async def read_snapshot(**kwargs: Any) -> UpstreamTokenSet | None:
+                nonlocal reads
+                reads += 1
+                snapshot = await get(**kwargs)
+                assert snapshot is not None
+                if identity == "locked_mismatch" and reads == 2:
+                    return snapshot.model_copy(
+                        update={
+                            "access_token": _signed_idp_token(
+                                idp_key, issuer, subject="different-user"
+                            )
+                        }
+                    )
+                if identity == "recovery_unbound" and reads == 3:
+                    return snapshot.model_copy(update={"owner": None})
+                return snapshot
+
+            monkeypatch.setattr(proxy._upstream_token_store, "get", read_snapshot)  # noqa: SLF001
+        subject = {
+            "different": "different-user",
+            "missing_principal": None,
+            "bad_uuid": "bad-owner",
+        }.get(identity, "upstream-user")
+        key = signing_config.signing_key if identity == "invalid" else idp_key
+        fake.access_token = _signed_idp_token(
+            key, issuer, subject=subject, expires_in=3600
+        )
+        if identity == "lookup_5xx":
+            monkeypatch.setattr(
+                api_util, "get_user_by_auth_id", _owner_lookup_unavailable
+            )
+        refresh = fake.refresh_token
+
+        async def rotate(**kwargs: Any) -> dict[str, Any]:
+            response = await refresh(**kwargs)
+            _raise_refresh_transport_failure(identity)
+            if identity == "recovery_unbound":
+                raise OAuthError(error="invalid_grant")
+            if identity == "missing_token":
+                response.pop("access_token")
+            return {**response, "refresh_token": "rotated", "expires_in": 3600}
+
+        monkeypatch.setattr(fake, "refresh_token", rotate)
+        verify_count = 0
+        verify = proxy.jwt_issuer.verify_token
+
+        def count_verify(
+            token: str, expected_token_use: str = "access"
+        ) -> dict[str, Any]:
+            nonlocal verify_count
+            if token == access_token:
+                verify_count += 1
+            return verify(token, expected_token_use=expected_token_use)
+
+        monkeypatch.setattr(proxy.jwt_issuer, "verify_token", count_verify)
+        verified = client.portal.call(proxy.load_access_token, access_token)
+        assert verify_count == 1
+        assert [call["url"] for call in fake.refresh_calls] == (
+            []
+            if identity == "locked_mismatch"
+            else [f"{issuer}/protocol/openid-connect/token"]
+        )
+        current = client.portal.call(stored)
+        if identity == "same":
+            assert verified is not None and verified.token == fake.access_token
+            assert current.access_token == fake.access_token
+            assert current.refresh_token == "rotated"
+        elif identity == "recovery_unbound":
+            assert verified is not None and verified.token == previous["access_token"]
+            assert current.model_dump() == previous
+        else:
+            assert verified is None
+            assert current.model_dump() == previous
+
+
+@pytest.mark.parametrize("binding", ["same_owner", "unbound", "different_owner"])
+def test_transparent_refresh_recovers_only_same_owner(
+    monkeypatch: MonkeyPatch, idp_key: RSAKey, binding: str
+) -> None:
+    fake = _stub_signed_idp(monkeypatch, idp_key, DEFAULT_ISSUER)
+    _patch_default_discovery(monkeypatch)
+    proxy = sso.AirbyteOIDCProxy(**_proxy_kwargs(token_expiry_threshold_seconds=600))
+    with TestClient(
+        Starlette(routes=proxy.get_routes("/mcp")), base_url=BASE_URL
+    ) as client:
+        assert client.portal is not None
+        code = _browser_code(client, client.portal, proxy, sso_choice=None)
+        login = _redeem_code(client, code)
+        assert login.status_code == 200, login.text
+        access_token = login.json()["access_token"]
+        old_bearer = fake.access_token
+        subject = "different-user" if binding == "different_owner" else "upstream-user"
+        new_bearer = _signed_idp_token(
+            idp_key, DEFAULT_ISSUER, subject=subject, expires_in=3600
+        )
+        owner = client.portal.call(proxy._resolve_owner, new_bearer)  # noqa: SLF001
+        assert owner is not None
+
+        validator = proxy._token_validator  # noqa: SLF001
+        verify_token = validator.verify_token
+
+        async def verify(token: str) -> AccessToken | None:
+            return None if token == old_bearer else await verify_token(token)
+
+        monkeypatch.setattr(validator, "verify_token", verify)
+        jti = proxy.jwt_issuer.verify_token(access_token)["jti"]
+        storage = proxy._client_storage  # noqa: SLF001
+        refresh = fake.refresh_token
+
+        async def refresh_after_other_replica(**kwargs: Any) -> dict[str, Any]:
+            await refresh(**kwargs)
+            mapping = await proxy._jti_mapping_store.get(key=jti)  # noqa: SLF001
+            assert mapping is not None
+            key = mapping.upstream_token_id
+            record = await storage.get(key=key, collection="mcp-upstream-tokens")
+            assert record is not None
+            record.update(
+                access_token=new_bearer,
+                expires_at=time.time() + 3600,
+                refresh_token="rotated-by-other-replica",
+                owner=None if binding == "unbound" else owner.model_dump(),
+            )
+            await storage.put(
+                key=key, value=record, collection="mcp-upstream-tokens", ttl=3600
+            )
+            raise OAuthError(error="invalid_grant")
+
+        monkeypatch.setattr(fake, "refresh_token", refresh_after_other_replica)
+        verified = client.portal.call(proxy.load_access_token, access_token)
+        assert [call["refresh_token"] for call in fake.refresh_calls] == [
+            "upstream-refresh"
+        ]
+        if binding == "same_owner":
+            assert verified is not None and verified.token == new_bearer
+        else:
+            assert verified is None
+
+
+@pytest.mark.parametrize(
+    "binding",
+    ["valid", "legacy_code", "legacy_grant", "mismatched_grant", "explicit_reread"],
+)
+def test_oauth_owner_binding_across_replicas(
+    monkeypatch: MonkeyPatch, idp_key: RSAKey, binding: str
+) -> None:
+    fake = _stub_signed_idp(monkeypatch, idp_key, DEFAULT_ISSUER)
+    _patch_default_discovery(monkeypatch)
+    shared = MemoryStore()
+    first, second = (
+        sso.AirbyteOIDCProxy(
+            **_proxy_kwargs(
+                client_storage=FernetEncryptionWrapper(
+                    key_value=shared,
+                    source_material="synthetic secret",
+                    salt="cloud-mcp-oauth-storage",
+                )
+            )
+        )
+        for _ in range(2)
+    )
+    with (
+        TestClient(
+            Starlette(routes=first.get_routes("/mcp")), base_url=BASE_URL
+        ) as login_replica,
+        TestClient(
+            Starlette(routes=second.get_routes("/mcp")), base_url=BASE_URL
+        ) as token_replica,
+    ):
+        assert login_replica.portal is not None
+        assert token_replica.portal is not None
+        code = _browser_code(
+            login_replica, login_replica.portal, first, sso_choice=None
+        )
+
+        async def edit_code() -> None:
+            stored = await first._code_store.get(key=code)  # noqa: SLF001
+            assert stored is not None
+            await first._code_store.put(
+                key=code, value=stored.model_copy(update={"owner": None})
+            )  # noqa: SLF001
+
+        if binding == "legacy_code":
+            login_replica.portal.call(edit_code)
+        redeemed = _redeem_code(token_replica, code)
+        if binding == "legacy_code":
+            assert redeemed.status_code == 401
+            assert redeemed.json() == _OAUTH_IDENTITY_ERROR
+            return
+        assert redeemed.status_code == 200, redeemed.text
+        tokens = redeemed.json()
+
+        async def edit_grant() -> None:
+            jti = first.jwt_issuer.verify_token(tokens["access_token"])["jti"]
+            mapping = await first._jti_mapping_store.get(key=jti)  # noqa: SLF001
+            assert mapping is not None
+            store = first._upstream_token_store  # noqa: SLF001
+            stored = await store.get(key=mapping.upstream_token_id)
+            assert stored is not None
+            update = (
+                {"owner": None}
+                if binding == "legacy_grant"
+                else {
+                    "access_token": _signed_idp_token(
+                        idp_key, DEFAULT_ISSUER, subject="different-user"
+                    )
+                }
+            )
+            await store.put(
+                key=mapping.upstream_token_id, value=stored.model_copy(update=update)
+            )
+
+        if binding == "explicit_reread":
+            storage = first._client_storage  # noqa: SLF001
+            get = storage.get
+            reads = 0
+
+            async def get_with_unbound_reread(
+                key: str, *, collection: str | None = None
+            ) -> dict[str, Any] | None:
+                nonlocal reads
+                record = await get(key=key, collection=collection)
+                if collection == "mcp-upstream-tokens":
+                    reads += 1
+                    if reads == 2 and record is not None:
+                        return {k: v for k, v in record.items() if k != "owner"}
+                return record
+
+            monkeypatch.setattr(storage, "get", get_with_unbound_reread)
+            rejected = _redeem_refresh(login_replica, tokens["refresh_token"])
+            assert reads == 2
+            assert rejected.status_code == 401
+            assert rejected.json() == _OAUTH_IDENTITY_ERROR
+            assert not fake.refresh_calls
+            return
+        if binding != "valid":
+            login_replica.portal.call(edit_grant)
+        verified = login_replica.portal.call(
+            first.load_access_token, tokens["access_token"]
+        )
+        if binding == "valid":
+            assert verified is not None
+            assert (
+                _redeem_refresh(login_replica, tokens["refresh_token"]).status_code
+                == 200
+            )
+        else:
+            assert verified is None
+            rejected = _redeem_refresh(login_replica, tokens["refresh_token"])
+            assert rejected.status_code == 401
+            assert rejected.json() == _OAUTH_IDENTITY_ERROR
+
+
+@pytest.mark.parametrize(
+    "failure", ["missing_access", "bad_signature", "missing_principal"]
+)
+def test_plain_rs256_rejected_authorization_code(
+    monkeypatch: MonkeyPatch,
+    signing_config: OidcAccessTokenSigningConfig,
+    idp_key: RSAKey,
+    failure: str,
+) -> None:
+    fake = _stub_signed_idp(monkeypatch, idp_key, DEFAULT_ISSUER)
+    _patch_default_discovery(monkeypatch)
+    proxy = sso.AirbyteOIDCProxy(**_proxy_kwargs(signing_config=signing_config))
+    if failure == "missing_access":
+
+        async def no_token(**_kwargs: Any) -> dict[str, Any]:
+            return {"expires_in": 300}
+
+        monkeypatch.setattr(fake, "fetch_token", no_token)
+    else:
+        fake.access_token = (
+            _signed_idp_token(signing_config.signing_key, DEFAULT_ISSUER)
+            if failure == "bad_signature"
+            else _signed_idp_token(idp_key, DEFAULT_ISSUER, subject=None)
+        )
+    with TestClient(
+        Starlette(routes=proxy.get_routes("/mcp")), base_url=BASE_URL
+    ) as client:
+        assert client.portal is not None
+        response = _browser_callback(client, client.portal, proxy, sso_choice=None)
+        query = parse_qs(urlsplit(response.headers["location"]).query)
+        assert query["error"] == [
+            "server_error" if failure == "missing_access" else "access_denied"
+        ]
+        assert "code" not in query
+
+
+def test_plain_rs256_refresh_requires_an_access_token(
+    monkeypatch: MonkeyPatch,
+    signing_config: OidcAccessTokenSigningConfig,
+    idp_key: RSAKey,
+) -> None:
+    fake = _stub_signed_idp(monkeypatch, idp_key, DEFAULT_ISSUER)
+    _patch_default_discovery(monkeypatch)
+    proxy = sso.AirbyteOIDCProxy(**_proxy_kwargs(signing_config=signing_config))
+
+    async def no_token(**_kwargs: Any) -> dict[str, Any]:
+        return {"expires_in": 300, "refresh_token": "rejected-rotation"}
+
+    with TestClient(
+        Starlette(routes=proxy.get_routes("/mcp")), base_url=BASE_URL
+    ) as client:
+        assert client.portal is not None
+        code = _browser_code(client, client.portal, proxy, sso_choice=None)
+        login = _redeem_code(client, code)
+        assert login.status_code == 200, login.text
+        monkeypatch.setattr(fake, "refresh_token", no_token)
+        rejected = _redeem_refresh(client, login.json()["refresh_token"])
+        assert rejected.status_code == 401, rejected.text
+        assert rejected.json() == _OAUTH_IDENTITY_ERROR
+        verified = client.portal.call(
+            proxy.load_access_token, login.json()["access_token"]
+        )
+        assert verified is not None and verified.token == fake.access_token
+
+
+@pytest.mark.parametrize(
+    "method",
+    [
+        "_extract_upstream_claims",
+        "_get_verification_token",
+        "_uses_alternate_verification",
+        "_try_transparent_refresh",
+    ],
+)
+def test_rsa_only_proxy_checks_fastmcp_compatibility(
+    monkeypatch: MonkeyPatch, signing_config: OidcAccessTokenSigningConfig, method: str
+) -> None:
+    monkeypatch.delattr(fastmcp_proxy_module.OAuthProxy, method)
+    if method in vars(sso.OIDCProxy):
+        monkeypatch.delattr(sso.OIDCProxy, method)
+    with pytest.raises(RuntimeError, match=method):
+        SignedOidcProxy(**_proxy_kwargs(signing_config=signing_config))
+
+
+def test_rsa_only_proxy_checks_storage_adapter_compatibility(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    monkeypatch.delattr(BasePydanticAdapter, "_validate_model")
+    with pytest.raises(RuntimeError, match=r"PydanticAdapter\._validate_model"):
+        SignedOidcProxy(**_proxy_kwargs())
+
+
+def test_rsa_only_proxy_checks_client_storage(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    _patch_default_discovery(monkeypatch)
+    init = sso.OIDCProxy.__init__
+
+    def init_without_storage(proxy: sso.OIDCProxy, **kwargs: Any) -> None:
+        init(proxy, **kwargs)
+        delattr(proxy, "_client_storage")
+
+    monkeypatch.setattr(sso.OIDCProxy, "__init__", init_without_storage)
+    with pytest.raises(RuntimeError, match="_client_storage"):
+        SignedOidcProxy(**_proxy_kwargs())
+
+
 def test_sso_callback_allows_linked_airbyte_user(
     harness: _Harness, monkeypatch: MonkeyPatch
 ) -> None:
@@ -1343,9 +2332,27 @@ def test_sso_callback_allows_linked_airbyte_user(
     lookup = harness.user_lookup_calls[0]
     assert lookup["auth_user_id"] == "user"
     assert str(lookup["bearer_token"]) == fake.access_token
-    assert lookup["api_root"] == sso.CLOUD_API_ROOT
-    assert lookup["config_api_root"] is None
+    assert lookup["api_root"] == CLOUD_API_ROOT
+    assert lookup["config_api_root"] == CLOUD_CONFIG_API_ROOT
     assert lookup["timeout"] == (10.0, 10.0)
+
+
+def test_sso_callback_rejects_valid_bearer_from_wrong_realm(
+    monkeypatch: MonkeyPatch, idp_key: RSAKey
+) -> None:
+    _stub_signed_idp(monkeypatch, idp_key, DEFAULT_ISSUER)
+    lookups: list[dict[str, Any]] = []
+    proxy = _make_proxy(monkeypatch, user_lookup_calls=lookups)
+
+    with TestClient(
+        Starlette(routes=proxy.get_routes("/mcp")), base_url=BASE_URL
+    ) as client:
+        assert client.portal is not None
+        response = _browser_callback(client, client.portal, proxy, sso_choice="sso")
+        query = parse_qs(urlsplit(response.headers["location"]).query)
+        assert query["error"] == ["access_denied"]
+        assert "code" not in query
+        assert not lookups
 
 
 @pytest.mark.parametrize(
@@ -1367,7 +2374,7 @@ def test_sso_callback_rejects_unlinked_airbyte_user(
     def reject_lookup(_auth_user_id: str, **_kwargs: Any) -> dict[str, Any]:
         raise lookup_error
 
-    monkeypatch.setattr(sso.api_util, "get_user_by_auth_id", reject_lookup)
+    monkeypatch.setattr(api_util, "get_user_by_auth_id", reject_lookup)
     response = harness.client.get(
         f"/auth/callback?code=idp-code&state={txn_id}", follow_redirects=False
     )
@@ -1382,9 +2389,7 @@ def test_sso_callback_rejects_lookup_result_without_user_id(
 ) -> None:
     txn_id, _ = _login_sso(harness, "acme")
     _install_fake_upstream(monkeypatch, harness.proxy, _issuer("acme"))
-    monkeypatch.setattr(
-        sso.api_util, "get_user_by_auth_id", lambda *_args, **_kwargs: {}
-    )
+    monkeypatch.setattr(api_util, "get_user_by_auth_id", lambda *_args, **_kwargs: {})
 
     response = harness.client.get(
         f"/auth/callback?code=idp-code&state={txn_id}", follow_redirects=False
@@ -1407,7 +2412,7 @@ def test_callback_checks_generated_code_after_registered_code_query(
         lookup_calls.append(auth_user_id)
         raise AirbyteCloudError(context={"status_code": 404})
 
-    monkeypatch.setattr(sso.api_util, "get_user_by_auth_id", reject_lookup)
+    monkeypatch.setattr(api_util, "get_user_by_auth_id", reject_lookup)
     response = harness.client.get(
         f"/auth/callback?code=idp-code&state={txn_id}", follow_redirects=False
     )
@@ -1455,7 +2460,7 @@ def test_default_callback_rejects_unlinked_airbyte_user(
     def reject_lookup(_auth_user_id: str, **_kwargs: Any) -> dict[str, Any]:
         raise AirbyteCloudError(context={"status_code": 404})
 
-    monkeypatch.setattr(sso.api_util, "get_user_by_auth_id", reject_lookup)
+    monkeypatch.setattr(api_util, "get_user_by_auth_id", reject_lookup)
     response = harness.client.get(
         f"/auth/callback?code=idp-code&state={txn_id}", follow_redirects=False
     )
@@ -1481,7 +2486,7 @@ def test_callback_fails_closed_when_linked_user_lookup_is_unavailable(
     def fail_lookup(_auth_user_id: str, **_kwargs: Any) -> dict[str, Any]:
         raise lookup_error
 
-    monkeypatch.setattr(sso.api_util, "get_user_by_auth_id", fail_lookup)
+    monkeypatch.setattr(api_util, "get_user_by_auth_id", fail_lookup)
     response = harness.client.get(
         f"/auth/callback?code=idp-code&state={txn_id}", follow_redirects=False
     )
@@ -1504,12 +2509,42 @@ def test_callback_fails_closed_when_linked_user_lookup_is_unavailable(
     )
 
 
+def test_callback_reports_server_error_when_code_expires_during_owner_lookup(
+    harness: _Harness, monkeypatch: MonkeyPatch
+) -> None:
+    txn_id, _ = _login_sso(harness, "acme")
+    _install_fake_upstream(monkeypatch, harness.proxy, _issuer("acme"))
+    code_keys = _capture_code_store_put(harness, monkeypatch)
+    clock = Mock(wraps=time)
+    monkeypatch.setattr(sso, "time", clock)
+
+    def expire_code(auth_user_id: str, **_kwargs: Any) -> dict[str, str]:
+        clock.time.return_value = (
+            time.time() + fastmcp_proxy_module.DEFAULT_AUTH_CODE_EXPIRY_SECONDS + 1
+        )
+        return _fake_user_by_auth_id(auth_user_id)
+
+    monkeypatch.setattr(api_util, "get_user_by_auth_id", expire_code)
+    response = harness.client.get(
+        f"/auth/callback?code=idp-code&state={txn_id}", follow_redirects=False
+    )
+
+    assert response.status_code == 302
+    query = parse_qs(urlsplit(response.headers["location"]).query)
+    assert query["error"] == ["server_error"]
+    assert query["error_description"] == [sso.LOGIN_COMPLETION_ERROR_DESCRIPTION]
+    assert query["state"] == ["client-state"]
+    assert "code" not in query
+    assert len(code_keys) == 1
+    assert harness.run(harness.proxy._code_store.get, key=code_keys[0]) is None
+
+
 def test_linked_user_lookup_uses_environment_api_roots(
     harness: _Harness, monkeypatch: MonkeyPatch
 ) -> None:
     monkeypatch.setenv("AIRBYTE_CLOUD_API_URL", "https://custom-api.example/v1")
     monkeypatch.setenv(
-        "AIRBYTE_CLOUD_CONFIG_API_URL", "https://custom-config.example/api/v1"
+        "AIRBYTE_CLOUD_CONFIG_API_URL", "https://cloud.airbyte.com:443/api/v1/"
     )
     txn_id, _ = _login_sso(harness, "acme")
     _install_fake_upstream(monkeypatch, harness.proxy, _issuer("acme"))
@@ -1522,16 +2557,34 @@ def test_linked_user_lookup_uses_environment_api_roots(
     assert len(harness.user_lookup_calls) == 1
     lookup = harness.user_lookup_calls[0]
     assert lookup["api_root"] == "https://custom-api.example/v1"
-    assert lookup["config_api_root"] == "https://custom-config.example/api/v1"
+    assert lookup["config_api_root"] == "https://cloud.airbyte.com:443/api/v1"
+
+
+def test_linked_user_lookup_rejects_changed_config_api_deployment(
+    harness: _Harness, monkeypatch: MonkeyPatch
+) -> None:
+    txn_id, _ = _login_sso(harness, "acme")
+    _install_fake_upstream(monkeypatch, harness.proxy, _issuer("acme"))
+    monkeypatch.setenv("AIRBYTE_CLOUD_CONFIG_API_URL", "https://other.example/api/v1")
+
+    response = harness.client.get(
+        f"/auth/callback?code=idp-code&state={txn_id}", follow_redirects=False
+    )
+
+    _assert_unlinked_error_redirect(response, harness)
+    assert not harness.user_lookup_calls
 
 
 def test_token_without_user_id_or_sub_is_unlinked(monkeypatch: MonkeyPatch) -> None:
     def unexpected_lookup(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
         pytest.fail("user lookup should not run for a token without a subject")
 
-    monkeypatch.setattr(sso.api_util, "get_user_by_auth_id", unexpected_lookup)
-
-    assert sso._token_has_airbyte_user(_unsigned_jwt({"iss": DEFAULT_ISSUER})) is False
+    proxy = _make_proxy(monkeypatch)
+    monkeypatch.setattr(api_util, "get_user_by_auth_id", unexpected_lookup)
+    assert (
+        asyncio.run(proxy._resolve_owner(_unsigned_jwt({"iss": DEFAULT_ISSUER})))
+        is None
+    )  # noqa: SLF001
 
 
 def test_sso_callback_returns_503_when_realm_discovery_is_down(
@@ -1603,10 +2656,11 @@ def test_transparent_refresh_uses_the_issuing_realm(
 
 def test_refresh_token_exchange_uses_the_issuing_realm(
     monkeypatch: MonkeyPatch,
+    idp_key: RSAKey,
 ) -> None:
     proxy = _make_proxy(monkeypatch)
     proxy.get_routes("/mcp")  # initializes the JWT issuer
-    fake = _install_fake_upstream(monkeypatch, proxy, _issuer("acme"))
+    fake = _stub_signed_idp(monkeypatch, idp_key, _issuer("acme"))
 
     async def scenario() -> list[dict[str, Any]]:
         await proxy.register_client(
@@ -1616,8 +2670,16 @@ def test_refresh_token_exchange_uses_the_issuing_realm(
         )
         client = await proxy.get_client(MCP_CLIENT_ID)
         assert client is not None
+        upstream = _upstream_token_set(_issuer("acme"))
+        upstream.access_token = _signed_idp_token(idp_key, _issuer("acme"))
+        endpoints = await proxy._endpoints_for_upstream_token(upstream)  # noqa: SLF001
+        with sso.realm_context(endpoints):
+            owner = await proxy._resolve_owner(upstream.access_token)  # noqa: SLF001
+        assert owner is not None
         await proxy._upstream_token_store.put(  # noqa: SLF001
-            key="upstream-1", value=_upstream_token_set(_issuer("acme")), ttl=3600
+            key="upstream-1",
+            value=_BoundUpstreamTokenSet(**upstream.model_dump(), owner=owner),
+            ttl=3600,
         )
         await proxy._jti_mapping_store.put(  # noqa: SLF001
             key="refresh-jti",
@@ -1631,6 +2693,14 @@ def test_refresh_token_exchange_uses_the_issuing_realm(
         proxy_refresh = proxy.jwt_issuer.issue_refresh_token(
             client_id=MCP_CLIENT_ID, scopes=SCOPES, jti="refresh-jti", expires_in=3600
         )
+        verify = Mock(wraps=proxy.jwt_issuer.verify_token)
+        mapping_store = proxy._jti_mapping_store  # noqa: SLF001
+        upstream_store = proxy._upstream_token_store  # noqa: SLF001
+        get_mapping = AsyncMock(wraps=mapping_store.get)
+        get_upstream = AsyncMock(wraps=upstream_store.get)
+        monkeypatch.setattr(proxy.jwt_issuer, "verify_token", verify)
+        monkeypatch.setattr(mapping_store, "get", get_mapping)
+        monkeypatch.setattr(upstream_store, "get", get_upstream)
         result = await proxy.exchange_refresh_token(
             client,
             RefreshToken(
@@ -1642,6 +2712,9 @@ def test_refresh_token_exchange_uses_the_issuing_realm(
             SCOPES,
         )
         assert result.access_token
+        assert verify.call_count == 2
+        assert get_mapping.await_count == 2
+        assert get_upstream.await_count == 2
         return fake.refresh_calls
 
     calls = asyncio.run(scenario())
