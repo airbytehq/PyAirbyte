@@ -557,6 +557,7 @@ class SignedOidcProxy(OIDCProxy):
         self, client: OAuthClientInformationFull, authorization_code: AuthorizationCode
     ) -> OAuthToken:
         """Validate identity before FastMCP stores the upstream grant."""
+        # The SDK's code omits the owner binding; load it before FastMCP consumes the record.
         code = await self._code_store.get(key=authorization_code.code)
         if not isinstance(code, _BoundClientCode) or not self._matches_bearer(
             code.owner, code.idp_tokens.get("access_token")
