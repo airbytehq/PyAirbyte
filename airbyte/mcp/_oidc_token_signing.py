@@ -18,6 +18,7 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 import httpx
+import httpx2
 import requests
 from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey
@@ -62,8 +63,12 @@ SIGNING_FASTMCP_METHODS = (
     "load_access_token",
     "_create_upstream_oauth_client",
     "_extract_upstream_claims",
+    "_get_verification_token",
+    "_uses_alternate_verification",
+    "_try_transparent_refresh",
 )
 _REQUIRED_FASTMCP_ATTRIBUTES = (
+    "_client_storage",
     "_code_store",
     "_jwt_signing_key",
     "_token_validator",
@@ -90,6 +95,8 @@ def _check_fastmcp_compatibility(*, proxy: OIDCProxy | None = None) -> None:
         if proxy is None
         else [name for name in _REQUIRED_FASTMCP_ATTRIBUTES if not hasattr(proxy, name)]
     )
+    if proxy is None and not hasattr(PydanticAdapter, "_validate_model"):
+        missing.append("PydanticAdapter._validate_model")
     if missing:
         msg = (
             f"The installed FastMCP lacks OAuth signing members: {', '.join(missing)}. "
@@ -672,7 +679,12 @@ class SignedOidcProxy(OIDCProxy):
             try:
                 response = await refresh(url=url, refresh_token=refresh_token, **params)
                 binding = await self._resolve_owner(response.get("access_token"))
-            except (exc.AirbyteCloudError, requests.RequestException, httpx.TransportError):
+            except (
+                exc.AirbyteCloudError,
+                requests.RequestException,
+                httpx.TransportError,
+                httpx2.TransportError,
+            ):
                 active_grant.rejected = True
                 raise _InvalidUpstreamIdentityError from None
             if binding is None or binding.digest != active_grant.expected_digest:

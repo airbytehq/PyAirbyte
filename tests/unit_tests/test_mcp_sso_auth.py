@@ -24,6 +24,7 @@ from urllib.parse import parse_qs, urlsplit
 from uuid import UUID
 
 import httpx
+import httpx2
 import pytest
 import requests
 from airbyte._util import api_util
@@ -51,6 +52,7 @@ from fastmcp_extensions import OIDCAuthConfig, build_mcp_auth
 from joserfc import jwt
 from joserfc.errors import JoseError
 from joserfc.jwk import RSAKey
+from key_value.aio.adapters.pydantic.base import BasePydanticAdapter
 from key_value.aio.stores.memory import MemoryStore
 from key_value.aio.wrappers.encryption import FernetEncryptionWrapper
 from mcp.server.auth.provider import AuthorizationParams, RefreshToken, TokenError
@@ -1523,7 +1525,7 @@ def test_rs256_browser_token_and_refresh(
 
 
 @pytest.mark.parametrize(
-    "failure", ["bad_signature", "missing_principal", "different_principal"]
+    "failure", ["bad_signature", "missing_principal", "different_principal", "offline"]
 )
 def test_sso_rs256_rejected_refresh_preserves_previous_token_and_realm(
     monkeypatch: MonkeyPatch,
@@ -1564,8 +1566,11 @@ def test_sso_rs256_rejected_refresh_preserves_previous_token_and_realm(
         attempted_refresh = fake.refresh_token
 
         async def rejected_refresh(**kwargs: Any) -> dict[str, Any]:
+            response = await attempted_refresh(**kwargs)
+            if failure == "offline":
+                raise httpx2.ConnectError("offline")
             return {
-                **(await attempted_refresh(**kwargs)),
+                **response,
                 "refresh_token": "rejected-rotation",
             }
 
@@ -1671,7 +1676,7 @@ def test_rs256_transparent_refresh_requires_same_identity(
         async def rotate(**kwargs: Any) -> dict[str, Any]:
             response = await refresh(**kwargs)
             if identity == "offline":
-                raise httpx.ConnectError("offline")
+                raise httpx2.ConnectError("offline")
             if identity == "recovery_unbound":
                 raise OAuthError(error="invalid_grant")
             if identity == "missing_token":
@@ -1953,12 +1958,46 @@ def test_plain_rs256_refresh_requires_an_access_token(
         assert verified is not None and verified.token == fake.access_token
 
 
+@pytest.mark.parametrize(
+    "method",
+    [
+        "_extract_upstream_claims",
+        "_get_verification_token",
+        "_uses_alternate_verification",
+        "_try_transparent_refresh",
+    ],
+)
 def test_rsa_only_proxy_checks_fastmcp_compatibility(
-    monkeypatch: MonkeyPatch, signing_config: OidcAccessTokenSigningConfig
+    monkeypatch: MonkeyPatch, signing_config: OidcAccessTokenSigningConfig, method: str
 ) -> None:
-    monkeypatch.delattr(fastmcp_proxy_module.OAuthProxy, "_extract_upstream_claims")
-    with pytest.raises(RuntimeError, match="_extract_upstream_claims"):
+    monkeypatch.delattr(fastmcp_proxy_module.OAuthProxy, method)
+    if method in vars(sso.OIDCProxy):
+        monkeypatch.delattr(sso.OIDCProxy, method)
+    with pytest.raises(RuntimeError, match=method):
         SignedOidcProxy(**_proxy_kwargs(signing_config=signing_config))
+
+
+def test_rsa_only_proxy_checks_storage_adapter_compatibility(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    monkeypatch.delattr(BasePydanticAdapter, "_validate_model")
+    with pytest.raises(RuntimeError, match=r"PydanticAdapter\._validate_model"):
+        SignedOidcProxy(**_proxy_kwargs())
+
+
+def test_rsa_only_proxy_checks_client_storage(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    _patch_default_discovery(monkeypatch)
+    init = sso.OIDCProxy.__init__
+
+    def init_without_storage(proxy: sso.OIDCProxy, **kwargs: Any) -> None:
+        init(proxy, **kwargs)
+        delattr(proxy, "_client_storage")
+
+    monkeypatch.setattr(sso.OIDCProxy, "__init__", init_without_storage)
+    with pytest.raises(RuntimeError, match="_client_storage"):
+        SignedOidcProxy(**_proxy_kwargs())
 
 
 def test_sso_callback_allows_linked_airbyte_user(
