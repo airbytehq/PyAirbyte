@@ -155,21 +155,23 @@ def airbyte_user_properties() -> dict[str, Any]:
     return {"airbyte_user_id": current_airbyte_user_id()}
 
 
-def _lookup_airbyte_user(
-    auth_user_id: str,
+def lookup_airbyte_user_by_subject(
+    subject: str,
     *,
     bearer_token: SecretString,
     api_root: str,
     config_api_root: str | None,
+    timeout: float,
 ) -> AirbyteUser | None:
+    """Resolve an authenticated subject through the Config API without caching."""
     user = api_util.get_user_by_auth_id(
-        auth_user_id,
+        subject,
         api_root=api_root,
         config_api_root=config_api_root,
         client_id=None,
         client_secret=None,
         bearer_token=bearer_token,
-        timeout=(USER_ID_LOOKUP_TIMEOUT_SECONDS, USER_ID_LOOKUP_TIMEOUT_SECONDS),
+        timeout=(timeout, timeout),
     )
     user_id = user.get("userId")
     if not isinstance(user_id, str) or not user_id:
@@ -205,11 +207,12 @@ async def resolve_airbyte_user_for_token(
     try:
         user = await asyncio.wait_for(
             asyncio.to_thread(
-                _lookup_airbyte_user,
+                lookup_airbyte_user_by_subject,
                 auth_user_id,
                 bearer_token=bearer_token,
                 api_root=api_root,
                 config_api_root=config_api_root,
+                timeout=USER_ID_LOOKUP_TIMEOUT_SECONDS,
             ),
             timeout=USER_ID_LOOKUP_TIMEOUT_SECONDS,
         )

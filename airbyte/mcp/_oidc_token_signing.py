@@ -43,6 +43,7 @@ from airbyte import exceptions as exc
 from airbyte._util import api_util
 from airbyte.constants import CLOUD_API_ROOT, CLOUD_API_ROOT_ENV_VAR, CLOUD_CONFIG_API_ROOT_ENV_VAR
 from airbyte.mcp._user_id_hash import hash_user_id, is_user_id_hash
+from airbyte.mcp._user_identity import lookup_airbyte_user_by_subject
 from airbyte.secrets.base import SecretString
 
 
@@ -202,16 +203,13 @@ def _lookup_airbyte_user(access_token: str, subject: str, issuer: str) -> UUID |
         return None
     if not _is_deployment_issuer(issuer, config_api_root):
         return None
-    timeout = _LINKED_USER_CHECK_TIMEOUT_SECONDS
     try:
-        user = api_util.get_user_by_auth_id(
+        user = lookup_airbyte_user_by_subject(
             subject,
             api_root=api_root,
             config_api_root=config_api_root,
-            client_id=None,
-            client_secret=None,
             bearer_token=SecretString(access_token),
-            timeout=(timeout, timeout),
+            timeout=_LINKED_USER_CHECK_TIMEOUT_SECONDS,
         )
     except exc.AirbyteMissingResourceError:
         return None
@@ -220,9 +218,8 @@ def _lookup_airbyte_user(access_token: str, subject: str, issuer: str) -> UUID |
             return None
         raise
 
-    user_id = user.get("userId")
     try:
-        return UUID(user_id) if isinstance(user_id, str) else None
+        return UUID(user.user_id) if user is not None else None
     except ValueError:
         return None
 
