@@ -18,6 +18,7 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 import httpx
+import httpx2
 import requests
 from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey
@@ -662,7 +663,12 @@ class SignedOidcProxy(OIDCProxy):
             try:
                 response = await refresh(url=url, refresh_token=refresh_token, **params)
                 binding = await self._resolve_owner(response.get("access_token"))
-            except (exc.AirbyteCloudError, requests.RequestException, httpx.TransportError):
+            except (
+                exc.AirbyteCloudError,
+                requests.RequestException,
+                httpx.TransportError,
+                httpx2.TransportError,
+            ):
                 active_grant.rejected = True
                 raise _InvalidUpstreamIdentityError from None
             if binding is None or binding.digest != active_grant.expected_digest:

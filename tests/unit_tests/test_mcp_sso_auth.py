@@ -24,6 +24,7 @@ from unittest.mock import AsyncMock, Mock
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
+import httpx2
 import pytest
 import requests
 from authlib.integrations.base_client import OAuthError
@@ -1750,7 +1751,7 @@ def test_rs256_browser_token_and_refresh(
 
 
 @pytest.mark.parametrize(
-    "failure", ["bad_signature", "missing_principal", "different_principal"]
+    "failure", ["bad_signature", "missing_principal", "different_principal", "offline"]
 )
 def test_sso_rs256_rejected_refresh_preserves_previous_token_and_realm(
     monkeypatch: MonkeyPatch,
@@ -1791,8 +1792,11 @@ def test_sso_rs256_rejected_refresh_preserves_previous_token_and_realm(
         attempted_refresh = fake.refresh_token
 
         async def rejected_refresh(**kwargs: Any) -> dict[str, Any]:
+            response = await attempted_refresh(**kwargs)
+            if failure == "offline":
+                raise httpx2.ConnectError("offline")
             return {
-                **(await attempted_refresh(**kwargs)),
+                **response,
                 "refresh_token": "rejected-rotation",
             }
 
@@ -1898,7 +1902,7 @@ def test_rs256_transparent_refresh_requires_same_identity(
         async def rotate(**kwargs: Any) -> dict[str, Any]:
             response = await refresh(**kwargs)
             if identity == "offline":
-                raise httpx.ConnectError("offline")
+                raise httpx2.ConnectError("offline")
             if identity == "recovery_unbound":
                 raise OAuthError(error="invalid_grant")
             if identity == "missing_token":

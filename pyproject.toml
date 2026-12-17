@@ -50,6 +50,7 @@ dependencies = [
     "fastmcp-extensions>=0.38.2,<1.0.0",
     "starlette",  # Transitive dependency of fastmcp, imported directly
     "httpx",  # Transitive dependency of fastmcp, imported directly
+    "httpx2",
     "mcp",  # Transitive dependency of fastmcp, imported directly
     "joserfc",  # Transitive dependency of fastmcp, imported directly
     "py-key-value-aio>=0.4.6,<0.5",
