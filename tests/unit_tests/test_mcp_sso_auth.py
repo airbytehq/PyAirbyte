@@ -516,6 +516,52 @@ def test_registry_serializes_only_same_realm_lookups() -> None:
     assert order == ["fast", "slow"]
 
 
+def test_registry_rejects_zero_discovery_capacity() -> None:
+    with pytest.raises(ValueError, match="max_concurrent_discovery_fetches"):
+        _config(max_concurrent_discovery_fetches=0)
+
+
+def test_registry_bounds_discovery_across_realms() -> None:
+    async def scenario() -> None:
+        at_capacity = asyncio.Event()
+        release = asyncio.Event()
+        pending: set[str] = set()
+
+        async def fetch(url: str) -> httpx.Response:
+            realm = urlsplit(url).path.split("/")[-3]
+            if realm != "cached":
+                pending.add(realm)
+                if len(pending) == 2:
+                    at_capacity.set()
+                try:
+                    await release.wait()
+                finally:
+                    pending.remove(realm)
+            return _realm_ok(realm)
+
+        registry = sso.SsoRealmRegistry(
+            _config(max_concurrent_discovery_fetches=2), fetch=fetch
+        )
+        assert await registry.get_endpoints("cached") is not None
+
+        first = asyncio.create_task(registry.get_endpoints("acme"))
+        second = asyncio.create_task(registry.get_endpoints("globex"))
+        try:
+            await asyncio.wait_for(at_capacity.wait(), timeout=1)
+            assert await registry.get_endpoints("cached") is not None
+            with pytest.raises(sso.RealmDiscoveryUnavailableError, match="at capacity"):
+                await asyncio.wait_for(registry.get_endpoints("initech"), timeout=1)
+            assert pending == {"acme", "globex"}
+        finally:
+            release.set()
+            results = await asyncio.gather(first, second)
+
+        assert all(result is not None for result in results)
+        assert await registry.get_endpoints("initech") is not None
+
+    asyncio.run(scenario())
+
+
 def test_registry_is_lru_bounded() -> None:
     fetch = _FakeFetch({r: _realm_ok(r) for r in ("acme", "globex", "initech")})
     registry = sso.SsoRealmRegistry(_config(max_cached_realms=2), fetch=fetch)
@@ -725,6 +771,60 @@ def _make_proxy(
         discovery_fetch=fetch or _FakeFetch({"acme": _realm_ok("acme")}),
         **_proxy_kwargs(**overrides),
     )
+
+
+@pytest.mark.parametrize("use_multi_auth", [False, True], ids=["oidc", "multi-auth"])
+def test_discovery_client_is_shared_and_closed_on_server_shutdown(
+    monkeypatch: MonkeyPatch, *, use_multi_auth: bool
+) -> None:
+    _patch_default_discovery(monkeypatch)
+    proxy = sso.AirbyteSsoOidcProxy(
+        sso_config=_config(
+            discovery_timeout_seconds=4.0, max_concurrent_discovery_fetches=2
+        ),
+        **_proxy_kwargs(),
+    )
+    monkeypatch.setattr(
+        server.app, "auth", MultiAuth(server=proxy) if use_multi_auth else proxy
+    )
+    monkeypatch.setattr(server, "set_mcp_mode", lambda: None)
+    monkeypatch.setattr(server, "disable_secret_source", lambda _: None)
+    async_client = httpx.AsyncClient
+    clients: list[httpx.AsyncClient] = []
+    requests_made: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests_made.append(request)
+        realm = request.url.path.split("/")[-3]
+        return httpx.Response(
+            200,
+            json=_discovery_doc(_issuer(realm)),
+            headers={"set-cookie": "test=1; Path=/"},
+        )
+
+    def make_client(**kwargs: Any) -> httpx.AsyncClient:
+        assert kwargs["timeout"] == 4.0
+        limits = kwargs["limits"]
+        assert (limits.max_connections, limits.max_keepalive_connections) == (2, 2)
+        client = async_client(transport=httpx.MockTransport(respond), **kwargs)
+        clients.append(client)
+        return client
+
+    monkeypatch.setattr(sso.httpx, "AsyncClient", make_client)
+
+    async def scenario() -> None:
+        app = server.app.http_app()
+        async with app.router.lifespan_context(app):
+            assert not clients
+            for realm in ("acme", "globex"):
+                assert (await proxy._resolve_sso_choice(realm))[0] == realm  # noqa: SLF001
+            assert len(clients) == 1
+            assert not clients[0].is_closed
+        assert clients[0].is_closed
+
+    asyncio.run(scenario())
+    assert len(requests_made) == 2
+    assert all("cookie" not in request.headers for request in requests_made)
 
 
 class _Harness:

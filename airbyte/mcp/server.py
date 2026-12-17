@@ -58,6 +58,7 @@ import sys
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, ParamSpec, Protocol
 
+from fastmcp.server.auth import MultiAuth
 from fastmcp_extensions import (
     JWTAuthConfig,
     OIDCAuthConfig,
@@ -95,6 +96,7 @@ from airbyte.mcp._policy_middleware import PolicyGuardMiddleware
 from airbyte.mcp._scope import CallScopeMiddleware, call_scope_properties
 from airbyte.mcp._sso_auth import (
     AirbyteOIDCProxy,
+    AirbyteSsoOidcProxy,
     SsoRealmConfig,
     make_sso_proxy_factory,
 )
@@ -607,15 +609,20 @@ lifecycle_telemetry_sinks = TelemetrySinks(
 
 
 @asynccontextmanager
-async def _mcp_mode_lifespan(  # noqa: RUF029
-    server: FastMCP,  # noqa: ARG001
-) -> AsyncIterator[dict[str, object]]:
+async def _mcp_mode_lifespan(server: FastMCP) -> AsyncIterator[dict[str, object]]:
     """Mark the process as running in MCP mode for the lifetime of the server."""
     set_mcp_mode()
     # Secrets were loaded at import, before MCP mode was known; prompts would read
     # from stdin, which belongs to the transport now.
     disable_secret_source(SecretSourceEnum.PROMPT)
-    yield {}
+    auth = server.auth
+    if isinstance(auth, MultiAuth):
+        auth = auth.server
+    try:
+        yield {}
+    finally:
+        if isinstance(auth, AirbyteSsoOidcProxy):
+            await auth.close_discovery_client()
 
 
 app = mcp_server(
