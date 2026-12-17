@@ -13,6 +13,7 @@ import time
 from asyncio import to_thread
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from http import HTTPStatus
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -33,6 +34,7 @@ from joserfc.jwk import RSAKey
 from key_value.aio.adapters.pydantic import PydanticAdapter
 from mcp.server.auth.provider import TokenError
 from pydantic import BaseModel
+from starlette.exceptions import HTTPException
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
@@ -674,9 +676,20 @@ class SignedOidcProxy(OIDCProxy):
                 requests.RequestException,
                 httpx.TransportError,
                 httpx2.TransportError,
-            ):
+                httpx.HTTPStatusError,
+                httpx2.HTTPStatusError,
+            ) as error:
+                if (
+                    isinstance(error, (httpx.HTTPStatusError, httpx2.HTTPStatusError))
+                    and error.response.status_code < HTTPStatus.INTERNAL_SERVER_ERROR
+                ):
+                    raise
                 active_grant.rejected = True
-                raise _InvalidUpstreamIdentityError from None
+                raise HTTPException(
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    "Upstream refresh is temporarily unavailable. Retry the request.",
+                    headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+                ) from None
             if binding is None or binding.digest != active_grant.expected_digest:
                 active_grant.rejected = True
                 raise _InvalidUpstreamIdentityError
