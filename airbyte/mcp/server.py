@@ -3,8 +3,8 @@
 
 Supports two transport modes:
 
-- **stdio** (default): For local MCP clients (Claude Desktop, etc.). Auth is not
-  enforced; the provider assembled below is ignored by the stdio transport.
+- **stdio** (default): For local MCP clients (Claude Desktop, etc.). HTTP auth
+  is not initialized for this transport.
 - **HTTP**: For hosted deployment. Start via `airbyte-mcp-http` entry point or
   `poe mcp-serve-http`. This server maps its own branded `AIRBYTE_MCP_*` env vars
   into the typed configs that `fastmcp_extensions.build_mcp_auth` consumes, which
@@ -56,7 +56,7 @@ import os
 import pkgutil
 import sys
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, ParamSpec, Protocol
 
 from fastmcp.server.auth import MultiAuth
 from fastmcp_extensions import (
@@ -72,11 +72,12 @@ from starlette.responses import JSONResponse, PlainTextResponse
 
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Callable
 
     from fastmcp import FastMCP
     from fastmcp.server.auth import AuthProvider
     from fastmcp.server.auth.oidc_proxy import OIDCProxy
+    from fastmcp.server.http import StarletteWithLifespan
     from key_value.aio.protocols.key_value import AsyncKeyValue
     from starlette.requests import Request
 
@@ -90,6 +91,7 @@ from airbyte.mcp._error_handling import (
     AgentErrorTextMiddleware,
     format_user_facing_error,
 )
+from airbyte.mcp._oidc_token_signing import OidcAccessTokenSigningConfig
 from airbyte.mcp._policy_middleware import PolicyGuardMiddleware
 from airbyte.mcp._scope import CallScopeMiddleware, call_scope_properties
 from airbyte.mcp._sso_auth import (
@@ -123,6 +125,7 @@ from airbyte.mcp._tool_utils import (
     airbyte_readonly_mode_filter,
     validate_airbyte_domains,
 )
+from airbyte.mcp._user_id_hash import USER_ID_HASH_KEY_ENV, decode_user_id_hash_key
 from airbyte.mcp._user_identity import (
     AirbyteUserMiddleware,
     airbyte_user_properties,
@@ -237,6 +240,7 @@ MCP_SERVER_URL_ENV = "MCP_SERVER_URL"
 OIDC_CLIENT_ID_ENV = "AIRBYTE_MCP_OIDC_CLIENT_ID"
 OIDC_CLIENT_SECRET_ENV = "AIRBYTE_MCP_OIDC_CLIENT_SECRET"
 OIDC_CONFIG_URL_ENV = "AIRBYTE_MCP_OIDC_CONFIG_URL"
+OIDC_RSA_PRIVATE_KEY_ENV = "AIRBYTE_MCP_OIDC_RSA_PRIVATE_KEY"
 ALLOWED_CLIENT_REDIRECT_URIS_ENV = "AIRBYTE_MCP_ALLOWED_CLIENT_REDIRECT_URIS"
 
 DEFAULT_ALLOWED_CLIENT_REDIRECT_URIS = [
@@ -315,7 +319,7 @@ OPENAI_APPS_CHALLENGE_PATH = "/.well-known/openai-apps-challenge"
 # Keycloak's own admin realm needs listing. `airbyte` is a regular customer realm.
 AIRBYTE_CLOUD_RESERVED_SSO_REALMS: frozenset[str] = frozenset({"master"})
 
-DEFAULT_HTTP_HOST = "0.0.0.0"
+DEFAULT_HTTP_HOST = "127.0.0.1"
 DEFAULT_HTTP_PORT = 8080
 DEFAULT_MCP_SERVER_URL = f"http://localhost:{DEFAULT_HTTP_PORT}"
 
@@ -354,13 +358,17 @@ def _resolve_allowed_client_redirect_uris() -> list[str]:
 
 
 def _make_oidc_proxy_factory(
-    *, sso_config: SsoRealmConfig | None, allowed_client_redirect_uris: list[str]
+    *,
+    sso_config: SsoRealmConfig | None,
+    allowed_client_redirect_uris: list[str],
+    signing_config: OidcAccessTokenSigningConfig,
 ) -> functools.partial[OIDCProxy]:
-    factory = make_sso_proxy_factory(sso_config) if sso_config is not None else AirbyteOIDCProxy
-    return functools.partial(
-        factory,
-        allowed_client_redirect_uris=allowed_client_redirect_uris,
+    factory = (
+        make_sso_proxy_factory(sso_config, signing_config=signing_config)
+        if sso_config is not None
+        else functools.partial(AirbyteOIDCProxy, signing_config=signing_config)
     )
+    return functools.partial(factory, allowed_client_redirect_uris=allowed_client_redirect_uris)
 
 
 def _resolve_client_storage(*, encryption_source_material: str) -> AsyncKeyValue | None:
@@ -429,7 +437,20 @@ def _resolve_sso_config(*, interactive_oidc_configured: bool) -> SsoRealmConfig 
         raise ValueError(msg) from exc
 
 
-def _create_auth() -> AuthProvider | None:
+def _resolve_oidc_signing_config(pem: str | None) -> OidcAccessTokenSigningConfig:
+    if pem is None:
+        msg = (
+            f"Set {OIDC_RSA_PRIVATE_KEY_ENV} to an unencrypted RSA private key "
+            "for interactive OIDC."
+        )
+        raise ValueError(msg)
+    key = decode_user_id_hash_key(os.getenv(USER_ID_HASH_KEY_ENV, ""))
+    return OidcAccessTokenSigningConfig.from_pem(
+        pem, user_hash_key=key, env_name=OIDC_RSA_PRIVATE_KEY_ENV
+    )
+
+
+def _create_auth() -> AuthProvider | None:  # noqa: PLR0914
     """Assemble the transport auth provider from this server's env configuration.
 
     Reads this server's branded `AIRBYTE_MCP_*` env vars and maps them into the
@@ -441,7 +462,8 @@ def _create_auth() -> AuthProvider | None:
     configured; setting `AIRBYTE_MCP_AUTH_USER_JWKS_URI` adds a second,
     `azp`-allowlisted headless verifier for user-realm tokens forwarded by a
     trusted first-party app; the interactive path activates once the OIDC
-    client credentials are supplied, and gains the SSO identifier-entry page
+    client credentials are supplied and requires an RSA signing key and HMAC key.
+    It gains the SSO identifier-entry page
     (an `OIDCProxy` subclass supplied through `OIDCAuthConfig.proxy_factory`)
     once `AIRBYTE_MCP_SSO_OIDC_CONFIG_URL_TEMPLATE` is set too. Returns `None` when
     neither path is configured, so the server falls back to unauthenticated
@@ -503,6 +525,14 @@ def _create_auth() -> AuthProvider | None:
     oidc: OIDCAuthConfig | None = None
     oidc_client_id = os.getenv(OIDC_CLIENT_ID_ENV, "").strip()
     oidc_client_secret = os.getenv(OIDC_CLIENT_SECRET_ENV, "").strip()
+    config_url = os.getenv(OIDC_CONFIG_URL_ENV, "").strip()
+    rsa_private_key = os.getenv(OIDC_RSA_PRIVATE_KEY_ENV)
+    if rsa_private_key is not None and not (oidc_client_id and oidc_client_secret and config_url):
+        msg = (
+            f"{OIDC_RSA_PRIVATE_KEY_ENV} requires interactive OIDC. Set {OIDC_CLIENT_ID_ENV}, "
+            f"{OIDC_CLIENT_SECRET_ENV}, and {OIDC_CONFIG_URL_ENV}."
+        )
+        raise ValueError(msg)
     if bool(oidc_client_id) != bool(oidc_client_secret):
         present, missing = (
             (OIDC_CLIENT_ID_ENV, OIDC_CLIENT_SECRET_ENV)
@@ -518,7 +548,6 @@ def _create_auth() -> AuthProvider | None:
         interactive_oidc_configured=bool(oidc_client_id and oidc_client_secret)
     )
     if oidc_client_id and oidc_client_secret:
-        config_url = os.getenv(OIDC_CONFIG_URL_ENV, "").strip()
         if not config_url:
             msg = (
                 f"{OIDC_CLIENT_ID_ENV} and {OIDC_CLIENT_SECRET_ENV} are set but "
@@ -526,6 +555,7 @@ def _create_auth() -> AuthProvider | None:
                 "an OpenID Connect discovery URL."
             )
             raise ValueError(msg)
+        signing_config = _resolve_oidc_signing_config(rsa_private_key)
         oidc = OIDCAuthConfig(
             config_url=config_url,
             client_id=oidc_client_id,
@@ -542,6 +572,7 @@ def _create_auth() -> AuthProvider | None:
             proxy_factory=_make_oidc_proxy_factory(
                 sso_config=sso_config,
                 allowed_client_redirect_uris=_resolve_allowed_client_redirect_uris(),
+                signing_config=signing_config,
             ),
         )
 
@@ -629,7 +660,6 @@ app = mcp_server(
         airbyte_module_filter,
         airbyte_insiders_tools_filter,
     ],
-    auth=_create_auth(),
     lifespan=_mcp_mode_lifespan,
     telemetry=TelemetryConfig(
         package_name="airbyte",
@@ -644,8 +674,6 @@ app = mcp_server(
     user_facing_errors=MCP_TOOL_USER_FACING_ERRORS,
     user_facing_error_formatter=format_user_facing_error,
 )
-"""The Airbyte MCP Server application instance."""
-
 # Rewrites and masks agent-facing error text; must run outside (before) the
 # user-facing and telemetry middleware so they still see the original error.
 app.middleware.insert(
@@ -687,6 +715,33 @@ async def openai_apps_challenge(request: Request) -> PlainTextResponse:  # noqa:
         return PlainTextResponse("Not Found", status_code=404)
 
     return PlainTextResponse(token)
+
+
+@functools.cache
+def initialize_http_app() -> FastMCP:
+    """Configure authentication before serving the shared app over HTTP or SSE."""
+    if app.auth is None:
+        app.auth = _create_auth()
+    return app
+
+
+_HttpAppParams = ParamSpec("_HttpAppParams")
+
+
+def _with_http_auth(
+    http_app: Callable[_HttpAppParams, StarletteWithLifespan],
+) -> Callable[_HttpAppParams, StarletteWithLifespan]:
+    @functools.wraps(http_app)
+    def create_app(
+        *args: _HttpAppParams.args, **kwargs: _HttpAppParams.kwargs
+    ) -> StarletteWithLifespan:
+        initialize_http_app()
+        return http_app(*args, **kwargs)
+
+    return create_app
+
+
+app.http_app = _with_http_auth(app.http_app)  # type: ignore[method-assign]
 
 
 def main() -> None:

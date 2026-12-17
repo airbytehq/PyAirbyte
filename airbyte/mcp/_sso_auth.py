@@ -43,18 +43,13 @@ same client id, secret, and callback URL, in every SSO realm.
 from __future__ import annotations
 
 import asyncio
-import base64
-import binascii
 import functools
 import inspect
-import json
 import logging
-import os
 import re
 import secrets
 import time
 from collections import OrderedDict
-from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from http import HTTPStatus
@@ -72,7 +67,6 @@ from fastmcp.server.auth.oauth_proxy.models import (
 )
 from fastmcp.server.auth.oauth_proxy.ui import create_error_html
 from fastmcp.server.auth.oidc_proxy import OIDCConfiguration, OIDCProxy
-from fastmcp.server.auth.providers.jwt import JWTVerifier
 from fastmcp.server.auth.redirect_validation import build_client_redirect
 from fastmcp.utilities.ui import create_secure_html_response
 from mcp.server.auth.provider import TokenError
@@ -82,18 +76,21 @@ from starlette.responses import RedirectResponse
 from starlette.routing import Route
 
 from airbyte import exceptions as exc
-from airbyte._util import api_util
-from airbyte.constants import (
-    CLOUD_API_ROOT,
-    CLOUD_API_ROOT_ENV_VAR,
-    CLOUD_CONFIG_API_ROOT_ENV_VAR,
+from airbyte.mcp._oidc_token_signing import (
+    DISCOVERY_SUFFIX,
+    SIGNING_FASTMCP_METHODS,
+    RefreshAwareJWTVerifier,
+    SignedOidcProxy,
+    _BoundClientCode,
+    missing_fastmcp_methods,
+    peek_jwt_claims,
 )
 from airbyte.mcp._sso_login_page import CHOICE_DEFAULT, CHOICE_SSO, render_login_page
-from airbyte.secrets.base import SecretString
 
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterator
+    from collections.abc import Awaitable, Callable
+    from types import TracebackType
 
     from fastmcp.server.auth import AccessToken
     from fastmcp.server.auth.oauth_proxy.models import UpstreamTokenSet
@@ -104,6 +101,8 @@ if TYPE_CHECKING:
     from pydantic import AnyUrl
     from starlette.requests import Request
     from starlette.responses import HTMLResponse, Response
+
+    from airbyte.mcp._oidc_token_signing import OidcAccessTokenSigningConfig
 
     DiscoveryFetch = Callable[[str], Awaitable[httpx.Response]]
     """Fetches a discovery URL. Injectable so tests never touch the network."""
@@ -126,7 +125,6 @@ the identifier inside the one path segment the template reserves. Dotted realm n
 like `example.com` are real Keycloak realms.
 """
 
-DISCOVERY_SUFFIX = "/.well-known/openid-configuration"
 REALM_PLACEHOLDER = "{realm}"
 
 LOGIN_STATE_COOKIE = "MCP_LOGIN_STATE"
@@ -141,48 +139,13 @@ SSO_CHOICE_COLLECTION = "airbyte-mcp-sso-realm-choices"
 LOGIN_TTL_SECONDS = 15 * 60
 LAST_REALM_COOKIE_MAX_AGE_SECONDS = 365 * 24 * 3600
 _EMPTY_LIST_COOKIE_MAX_AGE_SECONDS = 60
-_JWT_SEGMENT_COUNT = 3
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
-LINKED_USER_CHECK_TIMEOUT_SECONDS = 10.0
-"""Timeout for each side of the linked-user API request."""
 
 UNLINKED_LOGIN_ERROR_DESCRIPTION = (
     "Login was successful but could not be verified with Airbyte Cloud. Please try again "
     "using SSO or another authentication provider if you believe this was a mistake."
 )
 LOGIN_COMPLETION_ERROR_DESCRIPTION = "Login could not be completed. Please try again."
-
-
-def _token_has_airbyte_user(access_token: str) -> bool:
-    """Return whether `access_token` belongs to a linked user; raise if unverifiable."""
-    api_root = os.getenv(CLOUD_API_ROOT_ENV_VAR, "").strip() or CLOUD_API_ROOT
-    config_api_root = os.getenv(CLOUD_CONFIG_API_ROOT_ENV_VAR, "").strip() or None
-    bearer = SecretString(access_token)
-
-    try:
-        auth_user_id = api_util.get_user_id_from_bearer_token(bearer)
-    except exc.AirbyteLibInputError:
-        return False
-
-    try:
-        user = api_util.get_user_by_auth_id(
-            auth_user_id,
-            api_root=api_root,
-            config_api_root=config_api_root,
-            client_id=None,
-            client_secret=None,
-            bearer_token=bearer,
-            timeout=(LINKED_USER_CHECK_TIMEOUT_SECONDS, LINKED_USER_CHECK_TIMEOUT_SECONDS),
-        )
-    except exc.AirbyteMissingResourceError:
-        return False
-    except exc.AirbyteCloudError as error:
-        if error.context is not None and error.context.get("status_code") in {401, 404}:
-            return False
-        raise
-
-    user_id = user.get("userId")
-    return isinstance(user_id, str) and bool(user_id)
 
 
 class InvalidRealmIdentifierError(ValueError):
@@ -339,22 +302,6 @@ def validate_realm_identifier(raw: str, *, config: SsoRealmConfig, default_issue
     if config.is_reserved(realm) or _same_issuer(config.issuer_for(realm), default_issuer):
         raise InvalidRealmIdentifierError("That identifier is not an SSO company identifier.")
     return realm
-
-
-def peek_jwt_claims(token: str) -> dict[str, Any] | None:
-    """Decode a JWT payload without verifying it.
-
-    For routing only (which realm's keys to verify against); never trust the result.
-    """
-    parts = token.split(".")
-    if len(parts) != _JWT_SEGMENT_COUNT:
-        return None
-    payload = parts[1] + "=" * (-len(parts[1]) % 4)
-    try:
-        decoded = json.loads(base64.urlsafe_b64decode(payload))
-    except (ValueError, binascii.Error):
-        return None
-    return decoded if isinstance(decoded, dict) else None
 
 
 def _peek_issuer(token: str) -> str | None:
@@ -595,7 +542,7 @@ class MultiRealmTokenVerifier(TokenVerifier):
         audience: str | None,
         required_scopes: list[str] | None,
     ) -> TokenVerifier:
-        return JWTVerifier(
+        return RefreshAwareJWTVerifier(
             jwks_uri=endpoints.jwks_uri,
             issuer=endpoints.issuer,
             algorithm=algorithm,
@@ -671,18 +618,26 @@ _active_realm: ContextVar[RealmEndpoints | None] = ContextVar(
 )
 
 
-@contextmanager
-def realm_context(endpoints: RealmEndpoints | None) -> Iterator[None]:
+class realm_context:  # noqa: N801
     """Make `endpoints` the active realm for the duration of the block.
 
     `None` selects the default realm. The proxy's upstream-endpoint properties read
     this, so stock `OIDCProxy` code run inside the block talks to the chosen realm.
     """
-    token = _active_realm.set(endpoints)
-    try:
-        yield
-    finally:
-        _active_realm.reset(token)
+
+    def __init__(self, endpoints: RealmEndpoints | None) -> None:
+        self._endpoints = endpoints
+
+    def __enter__(self) -> None:
+        self._token = _active_realm.set(self._endpoints)
+
+    def __exit__(
+        self,
+        _exc_type: type[BaseException] | None,
+        _exc: BaseException | None,
+        _traceback: TracebackType | None,
+    ) -> None:
+        _active_realm.reset(self._token)
 
 
 def active_realm() -> RealmEndpoints | None:
@@ -708,12 +663,10 @@ class _LoginFlowError(Exception):
 
 _OVERRIDDEN_FASTMCP_METHODS = (
     "authorize",
-    "get_routes",
     "get_client",
     "get_token_verifier",
     "_handle_idp_callback",
     "_try_transparent_refresh",
-    "exchange_refresh_token",
     "revoke_token",
     "_build_upstream_authorize_url",
     "_set_consent_binding_cookie",
@@ -721,6 +674,7 @@ _OVERRIDDEN_FASTMCP_METHODS = (
     "_decode_list_cookie",
     "_encode_list_cookie",
     "_set_list_cookie",
+    *SIGNING_FASTMCP_METHODS,
 )
 _REQUIRED_TRANSACTION_FIELDS = (
     "txn_id",
@@ -749,7 +703,7 @@ def check_fastmcp_compatibility() -> None:
     Everything overridden here is FastMCP-internal. A FastMCP upgrade that renames
     one would otherwise change behavior silently; this turns it into a clear error.
     """
-    missing = [name for name in _OVERRIDDEN_FASTMCP_METHODS if not hasattr(OIDCProxy, name)]
+    missing = missing_fastmcp_methods(_OVERRIDDEN_FASTMCP_METHODS)
     missing.extend(
         f"OAuthTransaction.{field}"
         for field in _REQUIRED_TRANSACTION_FIELDS
@@ -791,8 +745,84 @@ class AirbyteProxyDCRClient(ProxyDCRClient):
         return validated
 
 
-class AirbyteOIDCProxy(OIDCProxy):
+class AirbyteOIDCProxy(SignedOidcProxy):
     """`OIDCProxy` with per-client and deployment-wide redirect validation."""
+
+    async def _handle_idp_callback(self, request: Request) -> HTMLResponse | RedirectResponse:
+        txn_id = request.query_params.get("state")
+        if txn_id and request.query_params.get("code") and not request.query_params.get("error"):
+            txn = await self._transaction_store.get(key=txn_id)
+            if txn is not None:
+                return await self._complete_owner_callback(request, txn)
+        return await super()._handle_idp_callback(request)
+
+    async def _complete_owner_callback(
+        self, request: Request, txn: OAuthTransaction
+    ) -> HTMLResponse | RedirectResponse:
+        response = await super()._handle_idp_callback(request)
+        if not isinstance(response, RedirectResponse) or not response.headers.get("location"):
+            return response
+
+        response_location = response.headers["location"]
+        query = parse_qs(urlsplit(response_location).query, keep_blank_values=True)
+        codes = query.get("code", [])
+        if not codes:
+            return response
+
+        code = codes[-1]
+        code_model = await self._code_store.get(key=code)
+        access_token = code_model.idp_tokens.get("access_token") if code_model is not None else None
+        if (
+            not isinstance(code_model, _BoundClientCode)
+            or code_model.redirect_uri != txn.client_redirect_uri
+            or not isinstance(access_token, str)
+            or not access_token
+        ):
+            if code_model is not None:
+                await self._code_store.delete(key=code)
+            return self._reject_login(
+                response, txn, "server_error", LOGIN_COMPLETION_ERROR_DESCRIPTION
+            )
+
+        try:
+            owner = await self._resolve_owner(access_token)
+        except (exc.AirbyteCloudError, requests.RequestException, httpx.TransportError):
+            await self._code_store.delete(key=code)
+            logger.warning("Unable to verify linked Airbyte user; rejecting interactive login")
+            return self._reject_login(
+                response, txn, "server_error", LOGIN_COMPLETION_ERROR_DESCRIPTION
+            )
+
+        ttl = code_model.expires_at - time.time()
+        if owner is not None and ttl > 0:
+            code_model.owner = owner
+            await self._code_store.put(key=code, value=code_model, ttl=ttl)
+            return response
+
+        await self._code_store.delete(key=code)
+        if owner is None:
+            logger.info("Rejected interactive login: upstream token has no linked Airbyte user")
+            error, description = "access_denied", UNLINKED_LOGIN_ERROR_DESCRIPTION
+        else:
+            error, description = "server_error", LOGIN_COMPLETION_ERROR_DESCRIPTION
+        return self._reject_login(response, txn, error, description)
+
+    def _reject_login(
+        self,
+        response: RedirectResponse,
+        txn: OAuthTransaction,
+        error: str,
+        description: str,
+    ) -> RedirectResponse:
+        error_params = {"error": error, "error_description": description}
+        if txn.client_state is not None:
+            error_params["state"] = txn.client_state
+        response.headers["location"] = build_client_redirect(
+            txn.client_redirect_uri,
+            error_params,
+            iss=str(self.issuer_url),
+        )
+        return response
 
     async def get_client(self, client_id: str) -> OAuthClientInformationFull | None:
         """Use intersection-aware validation for stored DCR clients."""
@@ -830,6 +860,7 @@ class AirbyteSsoOidcProxy(AirbyteOIDCProxy):
             )
             raise ValueError(msg)
         check_fastmcp_compatibility()
+        self._require_deployment_issuer(sso_config.issuer_for("realm"))
         self._sso = sso_config
         self._registry = SsoRealmRegistry(sso_config, fetch=discovery_fetch)
         self._default_issuer = ""
@@ -1213,70 +1244,14 @@ class AirbyteSsoOidcProxy(AirbyteOIDCProxy):
         except _LoginFlowError as err:
             return err.response()
         with realm_context(endpoints):
-            response = await super()._handle_idp_callback(request)
+            response = await self._complete_owner_callback(request, txn)
         if choice is not None:
             await self._sso_choice_store.delete(key=txn_id)
-        return await self._require_linked_airbyte_user(response, txn)
-
-    async def _require_linked_airbyte_user(
-        self, response: HTMLResponse | RedirectResponse, txn: OAuthTransaction
-    ) -> HTMLResponse | RedirectResponse:
-        if not isinstance(response, RedirectResponse) or not response.headers.get("location"):
-            return response
-
-        response_location = response.headers["location"]
-        query = parse_qs(urlsplit(response_location).query, keep_blank_values=True)
-        codes = query.get("code", [])
-        if not codes:
-            return response
-
-        code = codes[-1]
-        code_model = await self._code_store.get(key=code)
-        access_token = code_model.idp_tokens.get("access_token") if code_model is not None else None
-        if (
-            code_model is None
-            or code_model.redirect_uri != txn.client_redirect_uri
-            or not isinstance(access_token, str)
-            or not access_token
-        ):
-            if code_model is not None:
-                await self._code_store.delete(key=code)
-            return self._reject_login(
-                response, txn, "server_error", LOGIN_COMPLETION_ERROR_DESCRIPTION
-            )
-
-        try:
-            linked = await asyncio.to_thread(_token_has_airbyte_user, access_token)
-        except (exc.AirbyteCloudError, requests.RequestException):
-            await self._code_store.delete(key=code)
-            logger.warning("Unable to verify linked Airbyte user; rejecting interactive login")
-            return self._reject_login(
-                response, txn, "server_error", LOGIN_COMPLETION_ERROR_DESCRIPTION
-            )
-
-        if linked:
-            return response
-
-        await self._code_store.delete(key=code)
-        logger.info("Rejected interactive login: upstream token has no linked Airbyte user")
-        return self._reject_login(response, txn, "access_denied", UNLINKED_LOGIN_ERROR_DESCRIPTION)
-
-    def _reject_login(
-        self,
-        response: RedirectResponse,
-        txn: OAuthTransaction,
-        error: str,
-        description: str,
-    ) -> RedirectResponse:
-        error_params = {"error": error, "error_description": description}
-        if txn.client_state is not None:
-            error_params["state"] = txn.client_state
-        response.headers["location"] = build_client_redirect(
-            txn.client_redirect_uri,
-            error_params,
-            iss=str(self.issuer_url),
-        )
         return response
+
+    def _owner_issuer(self) -> str:
+        endpoints = _active_realm.get()
+        return endpoints.issuer if endpoints is not None else super()._owner_issuer()
 
     async def _endpoints_for_issuer(self, issuer: str | None) -> RealmEndpoints | None:
         """Endpoints for the realm named by `issuer`, or `None` for the default realm.
@@ -1301,20 +1276,12 @@ class AirbyteSsoOidcProxy(AirbyteOIDCProxy):
     ) -> RealmEndpoints | None:
         return await self._endpoints_for_issuer(_peek_issuer(upstream_token_set.access_token))
 
-    async def _endpoints_for_proxy_token(
-        self, token: str, *, token_use: str
-    ) -> RealmEndpoints | None:
+    async def _endpoints_for_proxy_refresh_token(self, token: str) -> RealmEndpoints | None:
         """Resolve the realm behind a FastMCP-issued token via its JTI mapping."""
         try:
-            jti = self.jwt_issuer.verify_token(token, expected_token_use=token_use)["jti"]
-            mapping = await self._jti_mapping_store.get(key=jti)
-            upstream = (
-                await self._upstream_token_store.get(key=mapping.upstream_token_id)
-                if mapping
-                else None
-            )
+            upstream = await self._load_refresh_upstream_token(token)
         except Exception as exc:
-            logger.debug("Could not resolve the SSO realm for a %s token: %s", token_use, exc)
+            logger.debug("Could not resolve the SSO realm for a refresh token: %s", exc)
             return None
         if upstream is None:
             return None
@@ -1329,11 +1296,12 @@ class AirbyteSsoOidcProxy(AirbyteOIDCProxy):
         with realm_context(endpoints):
             return await super()._try_transparent_refresh(upstream_token_set)
 
-    async def exchange_refresh_token(
+    async def _exchange_refresh_token(
         self,
         client: OAuthClientInformationFull,
         refresh_token: RefreshToken,
         scopes: list[str],
+        upstream: UpstreamTokenSet,
     ) -> OAuthToken:
         """Refresh against the realm that issued the upstream token.
 
@@ -1342,14 +1310,12 @@ class AirbyteSsoOidcProxy(AirbyteOIDCProxy):
         attempted against the default realm.
         """
         try:
-            endpoints = await self._endpoints_for_proxy_token(
-                refresh_token.token, token_use="refresh"
-            )
+            endpoints = await self._endpoints_for_upstream_token(upstream)
         except RealmDiscoveryUnavailableError as exc:
             logger.warning("Refusing token refresh: %s", exc)
             raise TokenError("invalid_grant", f"Upstream refresh failed: {exc}") from exc
         with realm_context(endpoints):
-            return await super().exchange_refresh_token(client, refresh_token, scopes)
+            return await super()._exchange_refresh_token(client, refresh_token, scopes, upstream)
 
     async def revoke_token(self, token: SdkAccessToken | RefreshToken) -> None:
         """Revoke against the realm that issued the upstream token.
@@ -1361,7 +1327,7 @@ class AirbyteSsoOidcProxy(AirbyteOIDCProxy):
         try:
             endpoints = await self._endpoints_for_issuer(_peek_issuer(token.token))
             if endpoints is None:
-                endpoints = await self._endpoints_for_proxy_token(token.token, token_use="refresh")
+                endpoints = await self._endpoints_for_proxy_refresh_token(token.token)
         except RealmDiscoveryUnavailableError as exc:
             # Keep FastMCP's local cleanup, skip the upstream call, and never aim
             # it at the default realm.
@@ -1371,10 +1337,12 @@ class AirbyteSsoOidcProxy(AirbyteOIDCProxy):
             await super().revoke_token(token)
 
 
-def make_sso_proxy_factory(config: SsoRealmConfig) -> Callable[..., OIDCProxy]:
+def make_sso_proxy_factory(
+    config: SsoRealmConfig, *, signing_config: OidcAccessTokenSigningConfig
+) -> Callable[..., OIDCProxy]:
     """Return the `OIDCAuthConfig.proxy_factory` that builds an `AirbyteSsoOidcProxy`.
 
     `build_mcp_auth` calls the factory with the standard `OIDCProxy` keyword
-    arguments; the partial binds `sso_config`.
+    arguments; the partial binds the SSO and signing configurations.
     """
-    return functools.partial(AirbyteSsoOidcProxy, sso_config=config)
+    return functools.partial(AirbyteSsoOidcProxy, sso_config=config, signing_config=signing_config)

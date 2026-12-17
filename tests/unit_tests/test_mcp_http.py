@@ -7,6 +7,7 @@ import asyncio
 import os
 import subprocess
 import sys
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -17,6 +18,10 @@ from unittest.mock import Mock
 import httpx
 import mcp_types as types
 import pytest
+from fastmcp.server.auth.jwt_issuer import JWTIssuer
+from joserfc import jwt
+from joserfc.errors import JoseError
+from joserfc.jwk import RSAKey
 from mcp import MCPError
 from mcp.client.session import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
@@ -24,12 +29,20 @@ from mcp.client.streamable_http import streamable_http_client
 from starlette.middleware import Middleware
 
 from airbyte.constants import (
+    MCP_ALLOW_DESTRUCTIVE_TOOLS_ENV_VAR,
+    MCP_ALLOW_EXTERNAL_ACCESS_ENV_VAR,
+    MCP_ALLOW_PIPELINE_CHANGES_ENV_VAR,
     MCP_DISABLE_DELETE_GUARD_ENV_VAR,
+    MCP_DOMAINS_ENV_VAR,
     MCP_EXTENSIONS_HEADER,
     MCP_INSIDERS_ENV_VAR,
     MCP_READONLY_MODE_ENV_VAR,
 )
-from airbyte.mcp import cloud, guidance
+from airbyte.mcp import cloud, connector_builder, guidance
+from airbyte.mcp._oidc_token_signing import (
+    OidcAccessTokenSigningConfig,
+    Rs256AccessTokenIssuer,
+)
 from airbyte.mcp.server import (
     OPENAI_APPS_CHALLENGE_PATH,
     OPENAI_APPS_CHALLENGE_TOKEN_ENV,
@@ -244,6 +257,70 @@ def test_openai_apps_challenge_serves_configured_token(
     assert response.text == "challenge-token-123"
 
 
+def test_jwks_is_not_served_without_interactive_oidc() -> None:
+    assert asyncio.run(_get("/.well-known/jwks.json")).status_code == 404
+
+
+@pytest.fixture(scope="module")
+def rsa_issuer() -> tuple[Rs256AccessTokenIssuer, OidcAccessTokenSigningConfig]:
+    key = RSAKey.generate_key(2048, private=True)
+    public = RSAKey.import_key(key.as_dict())
+    config = OidcAccessTokenSigningConfig(
+        key, public, {"kid": public.thumbprint()}, bytes(32)
+    )
+    return Rs256AccessTokenIssuer(
+        "https://issuer.example", "https://mcp.example", bytes(32), config
+    ), config
+
+
+@pytest.mark.parametrize(
+    ("claim", "value"),
+    [
+        ("kid", "other-key"),
+        ("iss", "https://other.example"),
+        ("aud", "https://mcp.example/"),
+        ("exp", 1),
+        ("jti", ""),
+        ("user_id_hash", "not-a-digest"),
+        ("token_use", "refresh"),
+    ],
+)
+def test_rs256_verifier_rejects_invalid_claims(
+    rsa_issuer: tuple[Rs256AccessTokenIssuer, OidcAccessTokenSigningConfig],
+    claim: str,
+    value: object,
+) -> None:
+    issuer, config = rsa_issuer
+    header: dict[str, Any] = {"alg": "RS256", "kid": config.public_jwk["kid"]}
+    claims: dict[str, Any] = {
+        "iss": issuer.issuer,
+        "aud": issuer.audience,
+        "jti": "valid",
+        "exp": int(time.time()) + 60,
+        "user_id_hash": "v1:" + "a" * 64,
+    }
+    if claim == "kid":
+        header[claim] = value
+    else:
+        claims[claim] = value
+    with pytest.raises(JoseError):
+        issuer.verify_token(
+            jwt.encode(header, claims, config.signing_key, algorithms=["RS256"])
+        )
+
+
+def test_rs256_verifier_does_not_accept_hs256_access(
+    rsa_issuer: tuple[Rs256AccessTokenIssuer, OidcAccessTokenSigningConfig],
+) -> None:
+    issuer, _ = rsa_issuer
+    stock = JWTIssuer(issuer.issuer, issuer.audience, bytes(32))
+    token = stock.issue_access_token(
+        "client", [], "jti", extra_claims={"user_id_hash": "v1:" + "a" * 64}
+    )
+    with pytest.raises(JoseError):
+        issuer.verify_token(token)
+
+
 def test_openai_apps_challenge_is_not_found_when_unset(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -324,6 +401,30 @@ def test_http_read_only_url_param_cannot_disable_server_read_only_mode(
             id="module-inclusions-intersect",
         ),
         pytest.param(
+            MCP_DOMAINS_ENV_VAR,
+            "registry",
+            {"X-MCP-Include-Modules": "guidance"},
+            ("get_api_docs_urls", "list_connector_definitions"),
+            None,
+            id="legacy-module-inclusions-disjoint",
+        ),
+        pytest.param(
+            MCP_DOMAINS_ENV_VAR,
+            "registry",
+            {"X-MCP-Include-Modules": "registry,guidance"},
+            ("get_api_docs_urls", "list_workspaces"),
+            "list_connector_definitions",
+            id="legacy-module-inclusions-intersect",
+        ),
+        pytest.param(
+            MCP_DOMAINS_ENV_VAR,
+            "cloud,registry",
+            {"X-MCP-Include-Modules": "registry"},
+            ("get_api_docs_urls", "list_workspaces"),
+            "list_connector_definitions",
+            id="caller-narrows-legacy-module-inclusions",
+        ),
+        pytest.param(
             ENV_NO_DESTRUCTIVE_TOOLS,
             "1",
             {"X-MCP-No-Destructive-Tools": "0"},
@@ -340,7 +441,7 @@ def test_http_tool_filters_preserve_operator_and_caller_restrictions(
     operator_value: str,
     headers: dict[str, str],
     hidden_tools: tuple[str, ...],
-    visible_tool: str,
+    visible_tool: str | None,
 ) -> None:
     """Hosted tool list and dispatch apply both layers of tool restrictions."""
     monkeypatch.setenv(operator_env, operator_value)
@@ -359,12 +460,88 @@ def test_http_tool_filters_preserve_operator_and_caller_restrictions(
         ) as session:
             await session.initialize()
             names = {tool.name for tool in (await session.list_tools()).tools}
-            assert visible_tool in names
+            if visible_tool is None:
+                assert not names
+            else:
+                assert visible_tool in names
             assert names.isdisjoint(hidden_tools)
 
             for tool in hidden_tools:
                 with pytest.raises(MCPError, match=f"Tool '{tool}' is not available"):
                     await session.call_tool(tool, tool_args.get(tool, {}))
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize(
+    ("policy_env", "policy_value"),
+    [
+        pytest.param(None, None, id="unrestricted"),
+        pytest.param(ENV_NO_DESTRUCTIVE_TOOLS, "1", id="standard-destructive-denial"),
+        pytest.param(
+            MCP_ALLOW_DESTRUCTIVE_TOOLS_ENV_VAR, "0", id="cloud-destructive-denial"
+        ),
+    ],
+)
+def test_http_builder_full_sync_follows_destructive_tool_policy(
+    monkeypatch: pytest.MonkeyPatch,
+    configure_client_capabilities: Any,
+    policy_env: str | None,
+    policy_value: str | None,
+) -> None:
+    monkeypatch.setenv(MCP_INSIDERS_ENV_VAR, "1")
+    for env in (
+        ENV_NO_DESTRUCTIVE_TOOLS,
+        ENV_READONLY_MODE,
+        MCP_ALLOW_DESTRUCTIVE_TOOLS_ENV_VAR,
+        MCP_ALLOW_EXTERNAL_ACCESS_ENV_VAR,
+        MCP_ALLOW_PIPELINE_CHANGES_ENV_VAR,
+        MCP_READONLY_MODE_ENV_VAR,
+    ):
+        monkeypatch.delenv(env, raising=False)
+    if policy_env is not None and policy_value is not None:
+        monkeypatch.setenv(policy_env, policy_value)
+    get_workspace = Mock()
+    monkeypatch.setattr(connector_builder, "_get_cloud_workspace", get_workspace)
+    full_sync_name = "run_connector_builder_full_sync"
+
+    async def check() -> None:
+        async with _http_session(
+            headers=None,
+            configure_client_capabilities=configure_client_capabilities,
+        ) as session:
+            await session.initialize()
+            tools = {tool.name: tool for tool in (await session.list_tools()).tools}
+            readiness = tools["run_connector_builder_readiness_checks"]
+            if policy_env is not None:
+                assert full_sync_name not in tools
+                with pytest.raises(
+                    MCPError, match=f"Tool '{full_sync_name}' is not available"
+                ):
+                    await session.call_tool(
+                        full_sync_name, {"builder_project_id": "bp"}
+                    )
+                get_workspace.assert_not_called()
+                return
+
+            full_sync = tools[full_sync_name]
+            assert (
+                full_sync.annotations is not None
+                and full_sync.annotations.destructive_hint
+            )
+            assert (
+                readiness.annotations is not None
+                and readiness.annotations.read_only_hint
+            )
+            assert readiness.input_schema["properties"].keys() - {"workspace_id"} == {
+                "builder_project_id",
+                "definition_id",
+                "stream_names",
+                "timeout_seconds",
+            }
+            assert "stream_names" in readiness.input_schema["required"]
+            assert readiness.output_schema is not None
+            assert "full_sync" not in readiness.output_schema["properties"]
 
     asyncio.run(check())
 

@@ -1209,47 +1209,22 @@ def run_connection_sync(
         ),
         TraceArg.OMIT,
     ] = None,
-    wait: Annotated[
-        bool,
-        Field(
-            description=(
-                "Whether to wait for the sync to complete. Since a sync can take between several "
-                "minutes and several hours, this option is not recommended for most "
-                "scenarios."
-            ),
-            default=False,
-        ),
-    ],
-    wait_timeout: Annotated[
-        int,
-        Field(
-            description="Maximum time to wait for sync completion (seconds).",
-            default=300,
-        ),
-    ],
 ) -> str:
-    """Run a sync job on Airbyte Cloud.
+    """Start a sync job on Airbyte Cloud and return its job ID and connection history URL.
 
-    A disabled connection returns 409; re-enable it with `update_connection`
-    (`enabled=True`) first. If a sync is already running, the error includes its job ID:
-    monitor it with `get_connection_sync_status` instead of retrying, or call
-    `cancel_connection_sync`
-    first if a restart is really wanted. After a `wait=True` timeout, the sync keeps running;
-    check `get_connection_sync_status` rather than starting another sync.
+    Returns immediately once the sync job is submitted; poll `get_connection_sync_status`
+    with the returned job ID to track progress. A disabled connection returns 409; re-enable
+    it with `update_connection` (`enabled=True`) first. If a sync is already running, the
+    error includes its job ID: monitor it with `get_connection_sync_status` instead of
+    retrying, or call `cancel_connection_sync` first if a restart is really wanted.
     """
+    check_guid_created_in_session(connection_id)
     workspace: CloudWorkspace = _get_cloud_workspace_for_resource(
         ctx, workspace_id, connection_id=connection_id
     )
     connection = workspace.get_connection(connection_id=connection_id)
-    sync_result = connection.run_sync(wait=wait, wait_timeout=wait_timeout)
+    sync_result = connection.run_sync(wait=False)
 
-    if wait:
-        status = sync_result.get_job_status()
-        return (
-            f"Sync completed with status: {status}. "
-            f"Job ID is '{sync_result.job_id}' and "
-            f"job URL is: {sync_result.job_url}"
-        )
     return f"Sync started. Job ID is '{sync_result.job_id}' and job URL is: {sync_result.job_url}"
 
 
@@ -2650,6 +2625,7 @@ def request_search_index_backfill(
     but is empty completes with 0 records. A run fails when, for example, the destination
     is unsupported, its table does not exist, or its credentials cannot read it.
     """
+    check_guid_created_in_session(connection_id)
     try:
         start_time = (
             None if backfill_start_time is None else datetime.fromisoformat(backfill_start_time)
@@ -4222,6 +4198,11 @@ def permanently_delete_connection(
             },
         )
 
+    if cascade_delete_source:
+        check_guid_created_in_session(connection.source_id)
+    if cascade_delete_destination:
+        check_guid_created_in_session(connection.destination_id)
+
     # Delete guard is on unless the opt-in AIRBYTE_CLOUD_MCP_DISABLE_DELETE_GUARD setting
     # disables it.
     workspace.permanently_delete_connection(
@@ -4266,6 +4247,7 @@ def rename_connector(
     ],
 ) -> str:
     """Rename a deployed source or destination connector on Airbyte Cloud."""
+    check_guid_created_in_session(connector_id)
     workspace: CloudWorkspace = _get_cloud_workspace_for_resource(
         ctx, workspace_id, connector_id=connector_id, connector_type=connector_type
     )
@@ -4368,6 +4350,7 @@ def rename_connection(
     ],
 ) -> str:
     """Rename a connection on Airbyte Cloud."""
+    check_guid_created_in_session(connection_id)
     workspace: CloudWorkspace = _get_cloud_workspace_for_resource(
         ctx, workspace_id, connection_id=connection_id
     )

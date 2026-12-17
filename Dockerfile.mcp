@@ -17,6 +17,7 @@ RUN useradd -m -u 10001 appuser \
     && chown -R appuser:appuser /app
 
 ENV PATH="/app/.venv/bin:$PATH"
+ENV AIRBYTE_MCP_HTTP_HOST=0.0.0.0
 
 EXPOSE 8080
 

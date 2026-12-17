@@ -297,12 +297,19 @@ def test_server_tools_register_expected_policies() -> None:
         "execute_external_search_query",
         "get_search_index_status",
         "get_external_access_skill_docs",
+        "run_connector_builder_readiness_checks",
+        "run_connector_builder_full_sync",
     )
     for tool_name in external_tools:
         assert _TOOL_POLICIES[tool_name].external_access
 
     for tool_name in ("run_connection_sync", "cancel_connection_sync"):
         assert _TOOL_POLICIES[tool_name].pipeline_change is False
+    assert (
+        _TOOL_POLICIES["run_connector_builder_readiness_checks"].pipeline_change
+        is False
+    )
+    assert _TOOL_POLICIES["run_connector_builder_full_sync"].pipeline_change is True
 
     insiders_tools = {
         name for name, policy in _TOOL_POLICIES.items() if policy.insiders_only
@@ -314,6 +321,7 @@ def test_server_tools_register_expected_policies() -> None:
         "run_connector_builder_stream_test_read",
         "get_connector_builder_resolved_manifest",
         "run_connector_builder_readiness_checks",
+        "run_connector_builder_full_sync",
         "list_connector_builder_published_versions",
         "get_connector_builder_published_manifest",
         "revert_connector_builder_published_version",

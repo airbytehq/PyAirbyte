@@ -7,12 +7,13 @@ import json
 import logging
 import sys
 from collections.abc import Iterator
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import ddtrace  # noqa: F401
 import pytest
 
-from airbyte.mcp import _logging, http_main
+from airbyte import logs
+from airbyte.mcp import _logging, http_main, server
 from airbyte.mcp._logging import (
     LOG_FORMAT_ENV,
     _build_json_formatter,
@@ -20,6 +21,10 @@ from airbyte.mcp._logging import (
     configure_logging,
     resolve_log_format,
 )
+
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 @pytest.fixture
@@ -155,6 +160,23 @@ def test_configure_json_logging_routes_everything_to_root(
 
 
 @pytest.mark.usefixtures("restore_logging")
+def test_hosted_connector_logger_preserves_json_stdout_propagation(
+    capsys: pytest.CaptureFixture[str],
+    hosted_log_root: Path,
+) -> None:
+    configure_logging("json")
+    connector_logger = logs.new_passthrough_file_logger("source-faker")
+    logging.getLogger("airbyte.mcp._sso_auth").warning("SSO warning")
+    connector_logger.info("Connector info")
+
+    messages = [
+        json.loads(line)["message"] for line in capsys.readouterr().out.splitlines()
+    ]
+    assert messages == ["SSO warning", "Connector info"]
+    assert not hosted_log_root.exists()
+
+
+@pytest.mark.usefixtures("restore_logging")
 def test_configure_json_logging_clears_ddtrace_handler() -> None:
     ddtrace_logger = logging.getLogger("ddtrace")
     ddtrace_logger.addHandler(logging.StreamHandler())
@@ -239,8 +261,8 @@ def test_main_passes_uvicorn_config(monkeypatch: pytest.MonkeyPatch) -> None:
     captured: dict[str, Any] = {}
     sentinel = {"log_config": None}
     monkeypatch.setattr(http_main, "_require_http_auth", lambda auth: auth)
-    monkeypatch.setattr(http_main.app, "instructions", http_main.app.instructions)
-    monkeypatch.setattr(http_main.app, "middleware", list(http_main.app.middleware))
+    monkeypatch.setattr(server.app, "instructions", server.app.instructions)
+    monkeypatch.setattr(server.app, "middleware", list(server.app.middleware))
     monkeypatch.setattr(http_main, "set_hosted_mcp_mode", lambda: None)
     monkeypatch.setattr("airbyte.mcp._otel.install", lambda app: None)
     monkeypatch.setattr(http_main, "configure_logging", lambda log_format: sentinel)
@@ -261,8 +283,8 @@ def test_main_reapplies_json_logger_overrides_after_install(
     ddtrace_logger = logging.getLogger("ddtrace")
     monkeypatch.setattr(http_main, "_require_http_auth", lambda auth: auth)
     monkeypatch.setenv(LOG_FORMAT_ENV, "json")
-    monkeypatch.setattr(http_main.app, "instructions", http_main.app.instructions)
-    monkeypatch.setattr(http_main.app, "middleware", list(http_main.app.middleware))
+    monkeypatch.setattr(server.app, "instructions", server.app.instructions)
+    monkeypatch.setattr(server.app, "middleware", list(server.app.middleware))
     monkeypatch.setattr(http_main, "set_hosted_mcp_mode", lambda: None)
 
     def install_with_ddtrace_handler(app: Any) -> None:

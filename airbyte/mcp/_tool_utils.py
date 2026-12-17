@@ -33,7 +33,6 @@ from fastmcp_extensions.decorators import (
 from fastmcp_extensions.tool_filters import (
     ANNOTATION_DESTRUCTIVE_HINT,
     ANNOTATION_READ_ONLY_HINT,
-    CONFIG_INCLUDE_MODULES,
     CONFIG_TRUSTED_EXECUTION,
     get_annotation,
 )
@@ -679,15 +678,12 @@ def airbyte_module_filter(tool: Tool, app: FastMCP) -> bool:
     When AIRBYTE_MCP_DOMAINS_DISABLED is set, hide tools from those modules.
     When AIRBYTE_MCP_DOMAINS is set, only show tools from those modules.
 
-    Modules in `MCP_INSIDERS_MODULES` are hidden unless insiders mode is on or the include
-    list names them. `AIRBYTE_MCP_INSIDERS=0` hides them outright, including from an
-    include list.
+    Modules in `MCP_INSIDERS_MODULES` are hidden unless insiders mode is on or
+    `AIRBYTE_MCP_DOMAINS` names them. An explicit insiders opt-out hides them even
+    when the legacy allowlist names them.
     """
     exclude_modules = _parse_csv_config(get_mcp_config(app, MCP_CONFIG_EXCLUDE_MODULES) or "")
-    include_modules = [
-        *_parse_csv_config(get_mcp_config(app, MCP_CONFIG_INCLUDE_MODULES) or ""),
-        *_parse_csv_config(get_mcp_config(app, CONFIG_INCLUDE_MODULES) or ""),
-    ]
+    include_modules = _parse_csv_config(get_mcp_config(app, MCP_CONFIG_INCLUDE_MODULES) or "")
 
     # Get the tool's mcp_module from the internal traits registry (never on the wire)
     tool_module = get_tool_traits(app, tool.name).mcp_module
