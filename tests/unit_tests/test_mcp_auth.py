@@ -778,7 +778,9 @@ def test_entrypoint_with_oidc_and_no_signing_keys(
 
 
 @pytest.mark.parametrize("transport", ["http", "sse"])
-def test_http_app_preserves_explicit_auth(monkeypatch: MonkeyPatch, transport: str) -> None:
+def test_http_app_preserves_explicit_auth(
+    monkeypatch: MonkeyPatch, transport: str
+) -> None:
     _clear_all_auth_env(monkeypatch)
     result = subprocess.run(
         [
