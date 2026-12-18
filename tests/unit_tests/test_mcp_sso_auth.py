@@ -1480,6 +1480,7 @@ def test_rs256_browser_token_and_refresh(
             "iat",
             "jti",
             "user_id_hash",
+            "auth_user_id",
         }
         assert claims["iss"] == str(proxy.issuer_url) == expected_issuer
         assert claims["aud"] == expected_audience
@@ -1492,6 +1493,7 @@ def test_rs256_browser_token_and_refresh(
         assert claims["user_id_hash"] == hash_user_id(
             UUID(_OWNER_ID), key=_SIGNING_HASH_KEY
         )
+        assert claims["auth_user_id"] == subject
         assert calls == [subject]
 
         original_access = fake.access_token
@@ -1513,11 +1515,13 @@ def test_rs256_browser_token_and_refresh(
         assert verified is not None and verified.token == fake.access_token
         assert calls == [subject, "refreshed-user", "upstream-user"]
         assert rotated_claims["user_id_hash"] == claims["user_id_hash"]
+        assert rotated_claims["auth_user_id"] == "upstream-user"
         refresh_claims = proxy.jwt_issuer.verify_token(
             rotated["refresh_token"], expected_token_use="refresh"
         )
         assert refresh_claims["token_use"] == "refresh"
         assert {"user_id_hash", "upstream_claims"}.isdisjoint(refresh_claims)
+        assert "auth_user_id" not in refresh_claims
         assert (
             client.portal.call(proxy.load_access_token, rotated["refresh_token"])
             is None
