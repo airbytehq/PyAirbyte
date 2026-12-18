@@ -85,6 +85,7 @@ _REQUIRED_FASTMCP_ATTRIBUTES = (
 _ALGORITHM = "RS256"
 _MIN_RSA_BITS = 2048
 _HASH_CLAIM = "user_id_hash"
+_LOGIN_CLAIM = "auth_user_id"
 _JWT_SEGMENT_COUNT = 3
 _IDENTITY_ERROR = "Could not verify the upstream user identity"
 _LINKED_USER_CHECK_TIMEOUT_SECONDS = 10.0
@@ -274,8 +275,10 @@ class Rs256AccessTokenIssuer(JWTIssuer):
         subject: str | None = None,
         extra_claims: dict[str, Any] | None = None,
     ) -> str:
-        """Issue an RSA-signed reference JWT carrying only a hashed identity."""
-        digest = (upstream_claims or {}).get(_HASH_CLAIM)
+        """Issue an RSA-signed reference JWT with verified identity claims."""
+        identity = upstream_claims or {}
+        digest = identity.get(_HASH_CLAIM)
+        login = identity.get(_LOGIN_CLAIM)
         if not is_user_id_hash(digest) or subject is not None or extra_claims:
             msg = "RS256 access tokens require a verified OAuth principal."
             raise JoseError(msg)
@@ -291,6 +294,7 @@ class Rs256AccessTokenIssuer(JWTIssuer):
                 "iat": now,
                 "jti": jti,
                 _HASH_CLAIM: digest,
+                **({_LOGIN_CLAIM: login} if isinstance(login, str) and login else {}),
             },
             self._config.signing_key,
             algorithms=[_ALGORITHM],
@@ -317,23 +321,27 @@ class Rs256AccessTokenIssuer(JWTIssuer):
         decoded = jwt.decode(token, self._config.verification_key, algorithms=[_ALGORITHM])
         claims = decoded.claims
         jti, expiry = claims.get("jti"), claims.get("exp")
+        login = claims.get(_LOGIN_CLAIM)
         wrong_context = (
             decoded.header.get("kid") != self._kid
             or claims.get("iss") != self.issuer
             or claims.get("aud") != self.audience
             or claims.get("token_use", "access") != "access"
         )
+        invalid_login = _LOGIN_CLAIM in claims and (not isinstance(login, str) or not login.strip())
+        invalid_jti = not isinstance(jti, str) or not jti.strip()
         if (
             wrong_context
-            or not isinstance(jti, str)
-            or not jti.strip()
+            or invalid_jti
             or not _valid_expiry(expiry)
             or not is_user_id_hash(claims.get(_HASH_CLAIM))
+            or invalid_login
         ):
             msg = "Invalid RS256 access token claims"
             raise JoseError(msg)
         if self._signing_grant is not None and (grant := self._signing_grant.get()) is not None:
             grant.expected_digest = claims[_HASH_CLAIM]
+            grant.expected_login = login
         return claims
 
 
@@ -374,6 +382,7 @@ class RefreshAwareJWTVerifier(JWTVerifier):
 class _OwnerBinding(BaseModel):
     digest: str
     fingerprint: str
+    login: str | None = None
 
 
 class _BoundClientCode(ClientCode):
@@ -429,6 +438,7 @@ class _Grant:
     upstream_id: str | None = None
     binding: _OwnerBinding | None = None
     expected_digest: str | None = None
+    expected_login: str | None = None
     accepted_fingerprints: set[str] = field(default_factory=set)
     rejected: bool = False
 
@@ -592,6 +602,7 @@ class SignedOidcProxy(OIDCProxy):
         return _OwnerBinding(
             digest=hash_user_id(user_id, key=self._signing_config.user_hash_key),
             fingerprint=self._fingerprint(token),
+            login=subject,
         )
 
     def _check_explicit_refresh_snapshot(self, upstream: _BoundUpstreamTokenSet) -> None:
@@ -603,7 +614,7 @@ class SignedOidcProxy(OIDCProxy):
         if (
             upstream.upstream_token_id != grant.upstream_id
             or binding is None
-            or binding.digest != grant.expected_digest
+            or (binding.digest, binding.login) != (grant.expected_digest, grant.expected_login)
             or not self._matches_bearer(binding, upstream.access_token)
             or not self._matches_owner_issuer(issuer)
         ):
@@ -673,6 +684,7 @@ class SignedOidcProxy(OIDCProxy):
                 explicit_refresh=True,
                 upstream_id=upstream.upstream_token_id,
                 expected_digest=binding.digest,
+                expected_login=binding.login,
             )
         )
         try:
@@ -714,6 +726,7 @@ class SignedOidcProxy(OIDCProxy):
         if (
             binding is None
             or binding.digest != grant.expected_digest
+            or (grant.expected_login is not None and binding.login != grant.expected_login)
             or not self._matches_bearer(binding, token)
         ):
             return None
@@ -767,7 +780,15 @@ class SignedOidcProxy(OIDCProxy):
                     "Upstream refresh is temporarily unavailable. Retry the request.",
                     headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
                 ) from None
-            if binding is None or binding.digest != active_grant.expected_digest:
+            if (
+                binding is None
+                or binding.digest != active_grant.expected_digest
+                or (
+                    not active_grant.explicit_refresh
+                    and active_grant.expected_login is not None
+                    and binding.login != active_grant.expected_login
+                )
+            ):
                 active_grant.rejected = True
                 raise _InvalidUpstreamIdentityError
             active_grant.binding = binding
@@ -781,4 +802,6 @@ class SignedOidcProxy(OIDCProxy):
         idp_tokens: dict[str, Any],  # noqa: ARG002
     ) -> dict[str, Any] | None:
         grant = self._signing_grant.get()
-        return {_HASH_CLAIM: grant.binding.digest} if grant and grant.binding else None
+        if grant is None or grant.binding is None:
+            return None
+        return {_HASH_CLAIM: grant.binding.digest, _LOGIN_CLAIM: grant.binding.login}
