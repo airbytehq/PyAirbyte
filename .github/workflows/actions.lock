@@ -57,7 +57,7 @@ workflows:
     '.github/workflows/pypi_publish.yml':
         - 'actions/checkout@v6.0.1'
         - 'astral-sh/setup-uv@v7.2.0'
-        - 'pypa/gh-action-pypi-publish@v1.14.2'
+        - 'pypa/gh-action-pypi-publish@v1.14.3'
         - 'robinraju/release-downloader@v1.12'
     '.github/workflows/python_lint.yml':
         - 'actions/checkout@v6.0.1'
@@ -355,9 +355,9 @@ dependencies:
         commit: 'sha1-9bdcd7914ec1b75590b790b844aa3b8eee7c683a'
         owner_id: 18365890
         repo_id: 223691006
-    'pypa/gh-action-pypi-publish@v1.14.2':
-        ref: 'v1.14.2'
-        commit: 'sha1-dc37677b2e1c63e2034f94d8a5b11f265b73ba33'
+    'pypa/gh-action-pypi-publish@v1.14.3':
+        ref: 'v1.14.3'
+        commit: 'sha1-7245906fb61fa33a13554f9d5fb856fe61758086'
         owner_id: 647025
         repo_id: 178055147
         uses:
