@@ -105,6 +105,10 @@ if TYPE_CHECKING:
 
 _MAX_ORGANIZATION_CANDIDATES = 10
 _MAX_WORKSPACES_TO_VALIDATE = 25
+_DEFAULT_WORKSPACE_SETTING_HINT = (
+    "Use set_default_workspace(user_email=<your email>, workspace_id=<id>) "
+    "to set or change the default in your Airbyte user profile."
+)
 
 
 def _organization_has_feature(
@@ -584,7 +588,7 @@ class CloudClient:
                 return self._get_workspace_parent_organization_id(self.default_workspace_id)
             except (exc.AirbyteCloudError, exc.AirbyteLibInputError):
                 pass
-        user_default_workspace_id = self._get_user_default_workspace_id()
+        user_default_workspace_id = self.get_user_default_workspace_id()
         if user_default_workspace_id:
             try:
                 return self._get_workspace_parent_organization_id(user_default_workspace_id)
@@ -735,8 +739,8 @@ class CloudClient:
         self._authenticated_user_id = user_id
         return self._authenticated_user_id
 
-    def _get_user_default_workspace_id(self) -> str | None:
-        """Get the authenticated user's default workspace ID, when available."""
+    def get_user_default_workspace_id(self) -> str | None:
+        """Get the default workspace ID saved in the authenticated user's profile."""
         try:
             default_workspace_id = self._get_authenticated_user_info().get("defaultWorkspaceId")
         except (exc.AirbyteCloudError, exc.AirbyteLibInputError):
@@ -752,7 +756,7 @@ class CloudClient:
         configured_workspace_id = self.default_workspace_id
         if configured_workspace_id:
             return configured_workspace_id
-        user_default_workspace_id = self._get_user_default_workspace_id()
+        user_default_workspace_id = self.get_user_default_workspace_id()
         if user_default_workspace_id:
             return user_default_workspace_id
         try:
@@ -980,6 +984,8 @@ class CloudClient:
             )
         if user is not None and not isinstance(user.get("defaultWorkspaceId"), str):
             discovery_hints.append(self._missing_default_workspace_hint())
+        else:
+            discovery_hints.append(_DEFAULT_WORKSPACE_SETTING_HINT)
         return CloudDefaultContextInfo(
             user_id=user_id,
             user_name=user_name,

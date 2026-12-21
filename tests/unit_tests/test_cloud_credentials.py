@@ -3175,17 +3175,27 @@ def test_cloud_workspace_enabled_features(
         ),
     ],
 )
+@pytest.mark.parametrize(
+    "stored_default_id", [None, "workspace-id", "filtered-workspace"]
+)
 def test_mcp_list_cloud_workspaces_discovery(
     monkeypatch: pytest.MonkeyPatch,
     workspaces_or_error: list[CloudWorkspaceInfo] | AirbyteCloudError,
     expect_message: bool,
     organization_name: str | None,
+    stored_default_id: str | None,
 ) -> None:
     captured_organization_id: str | None = "unset"
 
     class DiscoveryClient:
         organization_id: str | None = None
         public_api_root: str = api_util.CLOUD_API_ROOT
+
+        def resolve_default_workspace_id(self) -> str:
+            return "workspace-id"
+
+        def get_user_default_workspace_id(self) -> str | None:
+            return stored_default_id
 
         def list_workspaces(
             self, *, organization_id: str | None = None, **_: object
@@ -3214,6 +3224,16 @@ def test_mcp_list_cloud_workspaces_discovery(
     )
 
     assert captured_organization_id is None
+    assert any(
+        "set_default_workspace" in hint and "change" in hint
+        for hint in result.discovery_hints
+    )
+    expected_default = (
+        "workspace-id"
+        if not expect_message and stored_default_id == "workspace-id"
+        else None
+    )
+    assert result.default_workspace_id == expected_default
     if expect_message:
         assert result.workspaces == []
         assert "permission" in (result.message or "")
