@@ -67,7 +67,7 @@ from fastmcp.server.auth.oauth_proxy.ui import create_error_html
 from fastmcp.server.auth.oidc_proxy import OIDCConfiguration, OIDCProxy
 from fastmcp.server.auth.redirect_validation import build_client_redirect, validate_redirect_uri
 from fastmcp.utilities.ui import create_secure_html_response
-from mcp.server.auth.provider import TokenError
+from mcp.server.auth.provider import RegistrationError, TokenError
 from mcp.shared.auth import InvalidRedirectUriError
 from pydantic import BaseModel
 from starlette.responses import RedirectResponse
@@ -640,8 +640,10 @@ _OVERRIDDEN_FASTMCP_METHODS = (
     "authorize",
     "get_routes",
     "get_client",
+    "register_client",
     "get_token_verifier",
     "_handle_idp_callback",
+    "_validate_client_redirect_uri",
     "_try_transparent_refresh",
     "revoke_token",
     "_build_upstream_authorize_url",
@@ -700,12 +702,28 @@ def check_fastmcp_compatibility() -> None:
         raise RuntimeError(msg)
 
 
+def _redirect_uri_error(redirect_uri: str | AnyUrl) -> str | None:
+    uri = str(redirect_uri)
+    if "#" in uri:
+        return "OAuth redirect URIs must not contain a fragment."
+    try:
+        parts = urlsplit(uri)
+    except ValueError:
+        return "OAuth redirect URI is not a valid URL."
+    if parts.scheme in {"https", "http"} and "@" in parts.netloc:
+        return "HTTP(S) redirect URIs must not contain user info."
+    return None
+
+
 class AirbyteProxyDCRClient(ProxyDCRClient):
-    """Require a registered redirect URI, even when FastMCP has a proxy allowlist."""
+    """Apply Cloud MCP redirect rules to FastMCP clients."""
 
     def validate_redirect_uri(self, redirect_uri: AnyUrl | None) -> AnyUrl:
         """Validate against this client's registrations and proxy allowlist."""
-        if redirect_uri is not None and redirect_uri.path == "/":
+        is_dcr_client = self.cimd_document is None and not self.allow_unregistered_redirect_uris
+        if redirect_uri is not None and (error := _redirect_uri_error(redirect_uri)):
+            raise InvalidRedirectUriError(error)
+        if is_dcr_client and redirect_uri is not None and redirect_uri.path == "/":
             # The authorization request parser adds a slash to pathless URLs.
             for registered in self.redirect_uris or []:
                 if not registered.path and (
@@ -717,7 +735,13 @@ class AirbyteProxyDCRClient(ProxyDCRClient):
                     return redirect_uri
 
         validated = super().validate_redirect_uri(redirect_uri)
-        if not _matches_registered_redirect_uri(validated, self.redirect_uris):
+        if redirect_uri is None and (error := _redirect_uri_error(validated)):
+            raise InvalidRedirectUriError(error)
+        if (
+            is_dcr_client
+            and self.allowed_redirect_uri_patterns is not None
+            and not _matches_registered_redirect_uri(validated, self.redirect_uris)
+        ):
             msg = "Redirect URI is not registered for this client."
             raise InvalidRedirectUriError(msg)
         return validated
@@ -1051,16 +1075,31 @@ class AirbyteOIDCProxy(SignedOidcProxy):
         return response
 
     async def get_client(self, client_id: str) -> OAuthClientInformationFull | None:
-        """Use intersection-aware validation for stored DCR clients."""
+        """Apply Cloud MCP redirect validation to stored and synthesized clients."""
         client = await super().get_client(client_id)
         if not isinstance(client, ProxyDCRClient):
             return client
         # FastMCP only overwrites the patterns stored by older deployments when
         # the current proxy also has an allowlist.
-        client.allowed_redirect_uri_patterns = self._allowed_client_redirect_uris
-        if client.cimd_document is not None or client.allow_unregistered_redirect_uris:
-            return client
-        return AirbyteProxyDCRClient.model_validate(client.model_dump())
+        return AirbyteProxyDCRClient.model_validate(
+            {
+                **client.model_dump(),
+                "allowed_redirect_uri_patterns": self._allowed_client_redirect_uris,
+                "allow_unregistered_redirect_uris": client.allow_unregistered_redirect_uris,
+            }
+        )
+
+    async def register_client(self, client_info: OAuthClientInformationFull) -> None:
+        """Reject invalid callback URLs before storing the client."""
+        for redirect_uri in client_info.redirect_uris or []:
+            if error := _redirect_uri_error(redirect_uri):
+                raise RegistrationError("invalid_redirect_uri", error)
+        await super().register_client(client_info)
+
+    def _validate_client_redirect_uri(self, redirect_uri: str) -> bool:
+        return _redirect_uri_error(redirect_uri) is None and super()._validate_client_redirect_uri(
+            redirect_uri
+        )
 
 
 class AirbyteSsoOidcProxy(AirbyteOIDCProxy):

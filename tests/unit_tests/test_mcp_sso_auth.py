@@ -46,7 +46,11 @@ from fastmcp import FastMCP
 from fastmcp.server.auth import MultiAuth, TokenVerifier
 from fastmcp.server.auth.auth import AccessToken
 from fastmcp.server.auth.oauth_proxy import proxy as fastmcp_proxy_module
-from fastmcp.server.auth.oauth_proxy.models import JTIMapping, UpstreamTokenSet
+from fastmcp.server.auth.oauth_proxy.models import (
+    JTIMapping,
+    ProxyDCRClient,
+    UpstreamTokenSet,
+)
 from fastmcp.server.auth.providers import jwt as jwt_provider
 from fastmcp.server.auth.providers.jwt import JWTVerifier
 from fastmcp_extensions import OIDCAuthConfig, build_mcp_auth
@@ -732,11 +736,55 @@ def _route_authorize_params(client_id: str, redirect_uri: str) -> dict[str, str]
     }
 
 
-@pytest.mark.parametrize("with_sso", [False, True], ids=["oidc", "sso"])
-@pytest.mark.parametrize("authorize_method", ["GET", "POST"])
-def test_redirect_policy_on_auth_routes(
-    monkeypatch: MonkeyPatch, with_sso: bool, authorize_method: str
-) -> None:
+_TRUSTED_CALLBACK = "https://allowed.example/cb"
+_OTHER_TRUSTED_CALLBACK = "https://other.example/cb"
+_PATHLESS_CALLBACK = "https://pathless.example"
+_UNLISTED_CALLBACK = "https://unlisted.example/cb"
+_UNSAFE_CALLBACK = "javascript:alert(1)"
+_INVALID_CALLBACKS = [
+    pytest.param("https://account@client.example/cb", id="userinfo"),
+    pytest.param("http://account:password@localhost/cb", id="userinfo-http"),
+    pytest.param(f"{_TRUSTED_CALLBACK}#section", id="fragment"),
+    pytest.param(f"{_TRUSTED_CALLBACK}#", id="empty-fragment"),
+]
+
+
+class _AuthRoutes:
+    def __init__(
+        self, proxy: sso.AirbyteOIDCProxy, client: TestClient, *, with_sso: bool
+    ) -> None:
+        self.proxy = proxy
+        self.client = client
+        self.with_sso = with_sso
+
+    def register(self, *redirect_uris: str) -> str:
+        response = self.client.post("/register", json={"redirect_uris": redirect_uris})
+        assert response.status_code == 201
+        return response.json()["client_id"]
+
+    def authorize(
+        self,
+        client_id: str,
+        callback: str,
+        *,
+        method: str = "GET",
+        scope: str = "openid",
+        omit_redirect_uri: bool = False,
+    ) -> httpx.Response:
+        params = _route_authorize_params(client_id, callback)
+        params["scope"] = scope
+        if omit_redirect_uri:
+            del params["redirect_uri"]
+        if method == "POST":
+            return self.client.post("/authorize", data=params)
+        return self.client.get("/authorize", params=params)
+
+
+@pytest.fixture(params=[False, True], ids=["oidc", "sso"])
+def auth_routes(
+    monkeypatch: MonkeyPatch, request: pytest.FixtureRequest
+) -> Iterator[_AuthRoutes]:
+    with_sso = bool(request.param)
     _patch_default_discovery(monkeypatch)
     monkeypatch.setenv(server.MCP_SERVER_URL_ENV, BASE_URL)
     monkeypatch.setenv(server.OIDC_CLIENT_ID_ENV, CLIENT_ID)
@@ -754,124 +802,204 @@ def test_redirect_policy_on_auth_routes(
     store = MemoryStore()
     monkeypatch.setattr(server, "_resolve_client_storage", lambda **_: store)
 
-    allowed = "https://allowed.example/cb"
-    other = "https://other.example/cb"
-    pathless = "https://pathless.example"
-    unlisted = "https://unlisted.example/cb"
-    old_auth = sso.AirbyteOIDCProxy(
-        **_proxy_kwargs(client_storage=store, allowed_client_redirect_uris=[unlisted])
-    )
-    with TestClient(
-        Starlette(routes=old_auth.get_routes("/mcp")), base_url=BASE_URL
-    ) as client:
-        registration = client.post("/register", json={"redirect_uris": [unlisted]})
-        assert registration.status_code == 201
-        old_id = registration.json()["client_id"]
-
     monkeypatch.setenv(
         server.ALLOWED_CLIENT_REDIRECT_URIS_ENV,
-        f"{allowed},{other},{pathless},http://localhost",
+        f"{_TRUSTED_CALLBACK},{_OTHER_TRUSTED_CALLBACK},{_PATHLESS_CALLBACK},http://localhost",
     )
     auth = server._create_auth()
-    assert auth is not None
+    assert isinstance(auth, sso.AirbyteOIDCProxy)
     assert isinstance(auth, sso.AirbyteSsoOidcProxy) == with_sso
-    login_url = f"{BASE_URL}{sso.SSO_LOGIN_PATH}"
     with TestClient(
         Starlette(routes=auth.get_routes("/mcp")),
         base_url=BASE_URL,
         follow_redirects=False,
     ) as client:
+        yield _AuthRoutes(auth, client, with_sso=with_sso)
 
-        def authorize(params: dict[str, str]) -> httpx.Response:
-            if authorize_method == "POST":
-                return client.post("/authorize", data=params)
-            return client.get("/authorize", params=params)
 
-        registration = client.post("/register", json={"redirect_uris": [unlisted]})
-        assert registration.status_code == 201
-        unlisted_id = registration.json()["client_id"]
+@pytest.mark.parametrize("callback", [_UNSAFE_CALLBACK, *_INVALID_CALLBACKS])
+def test_registration_rejects_invalid_callback(
+    auth_routes: _AuthRoutes, callback: str
+) -> None:
+    registration = auth_routes.client.post(
+        "/register", json={"redirect_uris": [callback]}
+    )
+    assert registration.status_code == 400
+    assert registration.json()["error"] == "invalid_redirect_uri"
+    assert "location" not in registration.headers
 
-        unsafe = "javascript:alert(1)"
-        unsafe_registration = client.post("/register", json={"redirect_uris": [unsafe]})
-        assert unsafe_registration.status_code == 400
-        assert unsafe_registration.json()["error"] == "invalid_redirect_uri"
-        assert "location" not in unsafe_registration.headers
 
-        registration = client.post(
-            "/register", json={"redirect_uris": [allowed, pathless, MCP_REDIRECT_URI]}
+@pytest.mark.parametrize("callback", _INVALID_CALLBACKS)
+def test_authorize_rejects_invalid_callback_for_legacy_client(
+    auth_routes: _AuthRoutes, callback: str
+) -> None:
+    portal = auth_routes.client.portal
+    assert portal is not None
+    portal.call(
+        sso.OIDCProxy.register_client,
+        auth_routes.proxy,
+        OAuthClientInformationFull(
+            client_id=MCP_CLIENT_ID, redirect_uris=[AnyUrl(callback)]
+        ),
+    )
+    for omit_redirect_uri in (False, True):
+        response = auth_routes.authorize(
+            MCP_CLIENT_ID, callback, omit_redirect_uri=omit_redirect_uri
         )
-        assert registration.status_code == 201
-        client_id = registration.json()["client_id"]
+        assert response.status_code == 400
+        assert "location" not in response.headers
+        assert response.json()["error"] == "invalid_request"
 
-        for registered_id, callback in [
-            (client_id, other),
-            (client_id, unlisted),
-            (CLIENT_ID, unsafe),
-            (client_id, "http://localhost:5678/different"),
-        ]:
-            response = authorize(_route_authorize_params(registered_id, callback))
-            assert response.status_code == 400
-            assert "location" not in response.headers
 
-        for registered_id, callback, trusted in [
-            (client_id, allowed, True),
-            (client_id, pathless, True),
-            (client_id, "http://localhost:5678/cb", True),
-            (CLIENT_ID, allowed, True),
-            (unlisted_id, unlisted, False),
-            (old_id, unlisted, False),
-            (CLIENT_ID, unlisted, False),
-        ]:
-            response = authorize(_route_authorize_params(registered_id, callback))
-            assert response.status_code == 302
-            assert response.headers["location"].startswith(login_url)
-            invalid_params = {
-                **_route_authorize_params(registered_id, callback),
-                "scope": "unsupported",
-            }
-            invalid = authorize(invalid_params)
-            if trusted:
-                assert invalid.status_code == 302
-                assert parse_qs(urlsplit(invalid.headers["location"]).query)[
-                    "error"
-                ] == ["invalid_scope"]
-            else:
-                assert invalid.status_code == 400
-                assert "location" not in invalid.headers
-            txn_id = parse_qs(urlsplit(response.headers["location"]).query)["txn_id"][0]
-            assert client.get("/consent", params={"txn_id": txn_id}).status_code == 404
-            assert client.post("/consent", data={"txn_id": txn_id}).status_code == 404
-            for callback_params in ({"code": "idp-code"}, {"error": "access_denied"}):
-                premature = client.get(
-                    "/auth/callback", params={"state": txn_id, **callback_params}
-                )
-                assert premature.status_code == 403
-                assert "location" not in premature.headers
+@pytest.mark.parametrize("callback", [_UNSAFE_CALLBACK, *_INVALID_CALLBACKS])
+def test_authorize_rejects_invalid_callback_for_synthesized_client(
+    auth_routes: _AuthRoutes, callback: str
+) -> None:
+    response = auth_routes.authorize(CLIENT_ID, callback)
+    assert response.status_code == 400
+    assert "location" not in response.headers
+    assert response.json()["error"] == "invalid_request"
 
-            page = client.get(response.headers["location"])
-            assert page.status_code == 200
-            assert callback in page.text
-            assert ("Sign in with SSO" in page.text) == with_sso
-            assert ('class="divider"' in page.text) == with_sso
-            assert ("Make sure you trust this URL" in page.text) == trusted
-            assert (
-                'class="client client-warning" role="alert"' in page.text
-            ) != trusted
-            match = re.search(r'name="csrf_token" value="([^"]+)"', page.text)
-            assert match is not None
-            form = {"txn_id": txn_id, "csrf_token": match.group(1), "choice": "default"}
-            bad_csrf = client.post(login_url, data={**form, "csrf_token": ""})
-            assert bad_csrf.status_code == 400
-            if not with_sso:
-                sso_disabled = client.post(login_url, data={**form, "choice": "sso"})
-                assert sso_disabled.status_code == 400
-                assert "Invalid sign-in choice" in sso_disabled.text
-            upstream = client.post(login_url, data=form)
-            assert upstream.status_code == 302
-            assert upstream.headers["location"].startswith(
-                f"{DEFAULT_ISSUER}/protocol/openid-connect/auth?"
-            )
-            assert "__Host-MCP_CONSENT_BINDING" in upstream.cookies
+
+@pytest.mark.parametrize(
+    "callback",
+    [_OTHER_TRUSTED_CALLBACK, _UNLISTED_CALLBACK, "http://localhost:5678/different"],
+)
+def test_authorize_rejects_unregistered_callback(
+    auth_routes: _AuthRoutes, callback: str
+) -> None:
+    client_id = auth_routes.register(
+        _TRUSTED_CALLBACK, _PATHLESS_CALLBACK, MCP_REDIRECT_URI
+    )
+    response = auth_routes.authorize(client_id, callback)
+    assert response.status_code == 400
+    assert "location" not in response.headers
+
+
+@pytest.mark.parametrize(
+    ("callback", "trusted"),
+    [
+        (_TRUSTED_CALLBACK, True),
+        (_PATHLESS_CALLBACK, True),
+        ("http://localhost:5678/cb", True),
+        (_UNLISTED_CALLBACK, False),
+    ],
+)
+@pytest.mark.parametrize("authorize_method", ["GET", "POST"])
+def test_registered_client_sees_callback_warning_before_default_login(
+    auth_routes: _AuthRoutes, callback: str, trusted: bool, authorize_method: str
+) -> None:
+    registered = (
+        MCP_REDIRECT_URI if callback == "http://localhost:5678/cb" else callback
+    )
+    client_id = auth_routes.register(registered)
+    response = auth_routes.authorize(client_id, callback, method=authorize_method)
+    assert response.status_code == 302
+    login_url = f"{BASE_URL}{sso.SSO_LOGIN_PATH}"
+    assert response.headers["location"].startswith(login_url)
+    txn_id = parse_qs(urlsplit(response.headers["location"]).query)["txn_id"][0]
+
+    page = auth_routes.client.get(response.headers["location"])
+    assert page.status_code == 200
+    assert callback in page.text
+    assert ("Sign in with SSO" in page.text) == auth_routes.with_sso
+    assert ('class="divider"' in page.text) == auth_routes.with_sso
+    assert ("Make sure you trust this URL" in page.text) == trusted
+    assert ('class="client client-warning" role="alert"' in page.text) != trusted
+    match = re.search(r'name="csrf_token" value="([^"]+)"', page.text)
+    assert match is not None
+    form = {"txn_id": txn_id, "csrf_token": match.group(1), "choice": "default"}
+    bad_csrf = auth_routes.client.post(login_url, data={**form, "csrf_token": ""})
+    assert bad_csrf.status_code == 400
+    if not auth_routes.with_sso:
+        sso_disabled = auth_routes.client.post(
+            login_url, data={**form, "choice": "sso"}
+        )
+        assert sso_disabled.status_code == 400
+        assert "Invalid sign-in choice" in sso_disabled.text
+    upstream = auth_routes.client.post(login_url, data=form)
+    assert upstream.status_code == 302
+    assert upstream.headers["location"].startswith(
+        f"{DEFAULT_ISSUER}/protocol/openid-connect/auth?"
+    )
+    assert "__Host-MCP_CONSENT_BINDING" in upstream.cookies
+
+
+@pytest.mark.parametrize(
+    ("callback", "trusted"), [(_TRUSTED_CALLBACK, True), (_UNLISTED_CALLBACK, False)]
+)
+def test_synthesized_client_sees_callback_warning(
+    auth_routes: _AuthRoutes, callback: str, trusted: bool
+) -> None:
+    response = auth_routes.authorize(CLIENT_ID, callback)
+    assert response.status_code == 302
+    assert response.headers["location"].startswith(f"{BASE_URL}{sso.SSO_LOGIN_PATH}")
+    page = auth_routes.client.get(response.headers["location"])
+    assert page.status_code == 200
+    assert callback in page.text
+    assert ("Make sure you trust this URL" in page.text) == trusted
+
+
+def test_legacy_client_trust_uses_current_patterns(auth_routes: _AuthRoutes) -> None:
+    portal = auth_routes.client.portal
+    assert portal is not None
+    portal.call(
+        auth_routes.proxy._client_store.put,  # noqa: SLF001
+        MCP_CLIENT_ID,
+        ProxyDCRClient(
+            client_id=MCP_CLIENT_ID,
+            redirect_uris=[AnyUrl(_UNLISTED_CALLBACK)],
+            scope=" ".join(SCOPES),
+            allowed_redirect_uri_patterns=[_UNLISTED_CALLBACK],
+        ),
+    )
+    response = auth_routes.authorize(MCP_CLIENT_ID, _UNLISTED_CALLBACK)
+    assert response.status_code == 302
+    assert response.headers["location"].startswith(f"{BASE_URL}{sso.SSO_LOGIN_PATH}")
+    page = auth_routes.client.get(response.headers["location"])
+    assert page.status_code == 200
+    assert _UNLISTED_CALLBACK in page.text
+    assert "Unverified redirect destination" in page.text
+
+
+@pytest.mark.parametrize(
+    ("callback", "trusted"), [(_TRUSTED_CALLBACK, True), (_UNLISTED_CALLBACK, False)]
+)
+@pytest.mark.parametrize("authorize_method", ["GET", "POST"])
+def test_authorize_error_only_redirects_to_trusted_callbacks(
+    auth_routes: _AuthRoutes, callback: str, trusted: bool, authorize_method: str
+) -> None:
+    client_id = auth_routes.register(callback)
+    invalid = auth_routes.authorize(
+        client_id, callback, method=authorize_method, scope="unsupported"
+    )
+    if trusted:
+        assert invalid.status_code == 302
+        assert parse_qs(urlsplit(invalid.headers["location"]).query)["error"] == [
+            "invalid_scope"
+        ]
+    else:
+        assert invalid.status_code == 400
+        assert "location" not in invalid.headers
+
+
+def test_login_warning_cannot_be_bypassed(auth_routes: _AuthRoutes) -> None:
+    client_id = auth_routes.register(_UNLISTED_CALLBACK)
+    response = auth_routes.authorize(client_id, _UNLISTED_CALLBACK)
+    assert response.status_code == 302
+    txn_id = parse_qs(urlsplit(response.headers["location"]).query)["txn_id"][0]
+    assert (
+        auth_routes.client.get("/consent", params={"txn_id": txn_id}).status_code == 404
+    )
+    assert (
+        auth_routes.client.post("/consent", data={"txn_id": txn_id}).status_code == 404
+    )
+    for callback_params in ({"code": "idp-code"}, {"error": "access_denied"}):
+        premature = auth_routes.client.get(
+            "/auth/callback", params={"state": txn_id, **callback_params}
+        )
+        assert premature.status_code == 403
+        assert "location" not in premature.headers
 
 
 @pytest.mark.parametrize("with_sso", [False, True], ids=["oidc", "sso"])
