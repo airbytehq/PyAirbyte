@@ -68,7 +68,8 @@ belongs to the `guidance` domain and can be selected with `AIRBYTE_MCP_DOMAINS` 
   `/.well-known/openai-apps-challenge`. The path is a 404 when unset.
 
 Interactive OIDC (Keycloak Authorization Code + PKCE), enabled when the client
-credentials are set:
+credentials are set. Browser sign-ins show the MCP client's redirect destination
+at `/auth/login` before continuing to the identity provider.
 
 - `AIRBYTE_MCP_OIDC_CLIENT_ID`: OIDC client identifier
 - `AIRBYTE_MCP_OIDC_CLIENT_SECRET`: OIDC client secret
@@ -85,10 +86,12 @@ credentials are set:
   without an owner binding or bound under an old HMAC key require sign-in again.
 - `AIRBYTE_MCP_OIDC_CLIENT_STORAGE_FACTORY`: optional `"package.module:callable"`
   naming a durable OAuth-state store factory (defaults to in-memory)
+- `AIRBYTE_MCP_ALLOWED_CLIENT_REDIRECT_URIS`: comma-separated patterns that replace
+  the default trusted destinations. Destinations outside this set show a stronger
+  warning; they are not rejected solely for being unlisted.
 - `AIRBYTE_MCP_SSO_OIDC_CONFIG_URL_TEMPLATE`: optional; enables SSO realm login.
   The default realm's discovery URL with the realm name replaced by `{realm}`.
-  Adds an identifier-entry page at `/auth/login` (beside the `/auth/callback`
-  OAuth callback) where SSO users type their company identifier
+  Adds the option to sign in with a company identifier on the login page.
 - `AIRBYTE_MCP_SSO_IDP_HINT`: optional identity-provider alias forwarded as
   Keycloak's `kc_idp_hint` on SSO logins
 

@@ -240,6 +240,7 @@ OIDC_CLIENT_SECRET_ENV = "AIRBYTE_MCP_OIDC_CLIENT_SECRET"
 OIDC_CONFIG_URL_ENV = "AIRBYTE_MCP_OIDC_CONFIG_URL"
 OIDC_RSA_PRIVATE_KEY_ENV = "AIRBYTE_MCP_OIDC_RSA_PRIVATE_KEY"
 ALLOWED_CLIENT_REDIRECT_URIS_ENV = "AIRBYTE_MCP_ALLOWED_CLIENT_REDIRECT_URIS"
+"""Redirect URI patterns treated as trusted on the interactive MCP login page."""
 
 DEFAULT_ALLOWED_CLIENT_REDIRECT_URIS = [
     "https://claude.ai/api/mcp/auth_callback",
@@ -347,8 +348,8 @@ def _env_or_default(name: str, default: str) -> str:
     return value or default
 
 
-def _resolve_allowed_client_redirect_uris() -> list[str]:
-    """Resolve callback patterns, replacing defaults when the env var is set."""
+def _resolve_trusted_client_redirect_uris() -> list[str]:
+    """Resolve trusted callback patterns, replacing defaults when the env var is set."""
     configured = os.getenv(ALLOWED_CLIENT_REDIRECT_URIS_ENV)
     if configured is None:
         return DEFAULT_ALLOWED_CLIENT_REDIRECT_URIS.copy()
@@ -358,7 +359,7 @@ def _resolve_allowed_client_redirect_uris() -> list[str]:
 def _make_oidc_proxy_factory(
     *,
     sso_config: SsoRealmConfig | None,
-    allowed_client_redirect_uris: list[str],
+    trusted_client_redirect_uris: list[str],
     signing_config: OidcAccessTokenSigningConfig,
 ) -> functools.partial[OIDCProxy]:
     factory = (
@@ -366,7 +367,11 @@ def _make_oidc_proxy_factory(
         if sso_config is not None
         else functools.partial(AirbyteOIDCProxy, signing_config=signing_config)
     )
-    return functools.partial(factory, allowed_client_redirect_uris=allowed_client_redirect_uris)
+    return functools.partial(
+        factory,
+        allowed_client_redirect_uris=None,
+        trusted_client_redirect_uris=trusted_client_redirect_uris,
+    )
 
 
 def _resolve_client_storage(*, encryption_source_material: str) -> AsyncKeyValue | None:
@@ -569,7 +574,7 @@ def _create_auth() -> AuthProvider | None:  # noqa: PLR0914
             extra_authorize_params=AIRBYTE_CLOUD_EXTRA_AUTHORIZE_PARAMS,
             proxy_factory=_make_oidc_proxy_factory(
                 sso_config=sso_config,
-                allowed_client_redirect_uris=_resolve_allowed_client_redirect_uris(),
+                trusted_client_redirect_uris=_resolve_trusted_client_redirect_uris(),
                 signing_config=signing_config,
             ),
         )

@@ -1,4 +1,4 @@
-{#- Identifier-entry page for SSO realm login. Rendered by airbyte.mcp._sso_login_page
+{#- MCP login page rendered by airbyte.mcp._sso_login_page
     with autoescaping on; every value below comes from the OAuth transaction or the
     user's previous input. Both forms post back to the current URL, like FastMCP's
     consent page, so a path-stripping load balancer cannot break the action. -#}
@@ -19,12 +19,22 @@
     <h1>{{ title }}</h1>
     <p class="lead">
       <strong>{{ client_name }}</strong> wants to use Airbyte Cloud through this MCP server.
-      Choose how you sign in.
     </p>
-    <div class="client">
-      <strong>After signing in you will return to</strong>
-      {{ client_redirect_uri }}
-    </div>
+    {% if is_trusted_redirect_uri %}
+    <section class="client">
+      <h2>Check where you’ll be redirected</h2>
+      <bdi class="redirect-uri">{{ client_redirect_uri }}</bdi>
+      <p>Make sure you trust this URL before finishing sign-in.</p>
+    </section>
+    {% else %}
+    <section class="client client-warning" role="alert">
+      <h2>Unverified redirect destination</h2>
+      <bdi class="redirect-uri">{{ client_redirect_uri }}</bdi>
+      <p>This URL is not on Airbyte’s list of trusted MCP redirect destinations.
+        Only continue if you recognize and trust it. Signing in grants this
+        client access to your Airbyte Cloud account.</p>
+    </section>
+    {% endif %}
 
     {% if error_message %}
     <div class="error" role="alert">{{ error_message }}</div>
@@ -39,6 +49,7 @@
       <button type="submit" class="btn-primary">Continue with Airbyte Cloud</button>
     </form>
 
+    {% if sso_enabled %}
     <div class="divider">or</div>
 
     <form method="POST" action="" class="option">
@@ -54,6 +65,7 @@
              maxlength="{{ identifier_max_length }}" required>
       <button type="submit" class="btn-secondary">Sign in with SSO</button>
     </form>
+    {% endif %}
 
     <p class="foot">Not you? Close this window and the connection will not be authorized.</p>
   </main>

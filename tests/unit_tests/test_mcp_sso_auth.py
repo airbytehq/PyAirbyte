@@ -605,11 +605,13 @@ def test_login_page_inlines_stylesheet_and_escapes_values() -> None:
         csrf_token="c<1>",
         client_name="<script>alert(1)</script>",
         client_redirect_uri="http://localhost:1234/cb?x=<y>&z=1",
+        is_trusted_redirect_uri=False,
         company_identifier='"><img src=x>',
         error_message="<b>bad</b>",
     )
     assert "<script>alert(1)</script>" not in html
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html
+    assert "http://localhost:1234/cb?x=&lt;y&gt;&amp;z=1" in html
     assert 'value="t&#34;1"' in html
     assert 'value="c&lt;1&gt;"' in html
     assert 'value="&#34;&gt;&lt;img src=x&gt;"' in html
@@ -628,6 +630,7 @@ def test_login_page_omits_error_block_when_there_is_no_error() -> None:
         csrf_token="c",
         client_name="Client",
         client_redirect_uri="http://l/cb",
+        is_trusted_redirect_uri=True,
     )
     assert 'role="alert"' not in html
     assert 'value=""' in html  # empty identifier prefill
@@ -707,7 +710,11 @@ class _Harness:
 @pytest.fixture
 def harness(monkeypatch: MonkeyPatch) -> Iterator[_Harness]:
     user_lookup_calls: list[dict[str, Any]] = []
-    proxy = _make_proxy(monkeypatch, user_lookup_calls=user_lookup_calls)
+    proxy = _make_proxy(
+        monkeypatch,
+        user_lookup_calls=user_lookup_calls,
+        trusted_client_redirect_uris=server.DEFAULT_ALLOWED_CLIENT_REDIRECT_URIS,
+    )
     app = Starlette(routes=proxy.get_routes("/mcp"))
     with TestClient(app, base_url=BASE_URL) as client:
         yield _Harness(proxy, client, user_lookup_calls)
@@ -726,8 +733,9 @@ def _route_authorize_params(client_id: str, redirect_uri: str) -> dict[str, str]
 
 
 @pytest.mark.parametrize("with_sso", [False, True], ids=["oidc", "sso"])
+@pytest.mark.parametrize("authorize_method", ["GET", "POST"])
 def test_redirect_policy_on_auth_routes(
-    monkeypatch: MonkeyPatch, with_sso: bool
+    monkeypatch: MonkeyPatch, with_sso: bool, authorize_method: str
 ) -> None:
     _patch_default_discovery(monkeypatch)
     monkeypatch.setenv(server.MCP_SERVER_URL_ENV, BASE_URL)
@@ -750,9 +758,9 @@ def test_redirect_policy_on_auth_routes(
     other = "https://other.example/cb"
     pathless = "https://pathless.example"
     unlisted = "https://unlisted.example/cb"
-    monkeypatch.setenv(server.ALLOWED_CLIENT_REDIRECT_URIS_ENV, unlisted)
-    old_auth = server._create_auth()
-    assert old_auth is not None
+    old_auth = sso.AirbyteOIDCProxy(
+        **_proxy_kwargs(client_storage=store, allowed_client_redirect_uris=[unlisted])
+    )
     with TestClient(
         Starlette(routes=old_auth.get_routes("/mcp")), base_url=BASE_URL
     ) as client:
@@ -767,20 +775,27 @@ def test_redirect_policy_on_auth_routes(
     auth = server._create_auth()
     assert auth is not None
     assert isinstance(auth, sso.AirbyteSsoOidcProxy) == with_sso
-    login_url = (
-        f"{BASE_URL}{sso.SSO_LOGIN_PATH}"
-        if with_sso
-        else f"{DEFAULT_ISSUER}/protocol/openid-connect/auth"
-    )
+    login_url = f"{BASE_URL}{sso.SSO_LOGIN_PATH}"
     with TestClient(
         Starlette(routes=auth.get_routes("/mcp")),
         base_url=BASE_URL,
         follow_redirects=False,
     ) as client:
+
+        def authorize(params: dict[str, str]) -> httpx.Response:
+            if authorize_method == "POST":
+                return client.post("/authorize", data=params)
+            return client.get("/authorize", params=params)
+
         registration = client.post("/register", json={"redirect_uris": [unlisted]})
-        assert registration.status_code == 400
-        assert registration.json()["error"] == "invalid_redirect_uri"
-        assert "location" not in registration.headers
+        assert registration.status_code == 201
+        unlisted_id = registration.json()["client_id"]
+
+        unsafe = "javascript:alert(1)"
+        unsafe_registration = client.post("/register", json={"redirect_uris": [unsafe]})
+        assert unsafe_registration.status_code == 400
+        assert unsafe_registration.json()["error"] == "invalid_redirect_uri"
+        assert "location" not in unsafe_registration.headers
 
         registration = client.post(
             "/register", json={"redirect_uris": [allowed, pathless, MCP_REDIRECT_URI]}
@@ -791,27 +806,113 @@ def test_redirect_policy_on_auth_routes(
         for registered_id, callback in [
             (client_id, other),
             (client_id, unlisted),
-            (old_id, unlisted),
-            (CLIENT_ID, unlisted),
+            (CLIENT_ID, unsafe),
             (client_id, "http://localhost:5678/different"),
         ]:
-            response = client.get(
-                "/authorize", params=_route_authorize_params(registered_id, callback)
-            )
+            response = authorize(_route_authorize_params(registered_id, callback))
             assert response.status_code == 400
             assert "location" not in response.headers
 
-        for registered_id, callback in [
-            (client_id, allowed),
-            (client_id, pathless),
-            (client_id, "http://localhost:5678/cb"),
-            (CLIENT_ID, allowed),
+        for registered_id, callback, trusted in [
+            (client_id, allowed, True),
+            (client_id, pathless, True),
+            (client_id, "http://localhost:5678/cb", True),
+            (CLIENT_ID, allowed, True),
+            (unlisted_id, unlisted, False),
+            (old_id, unlisted, False),
+            (CLIENT_ID, unlisted, False),
         ]:
-            response = client.get(
-                "/authorize", params=_route_authorize_params(registered_id, callback)
-            )
+            response = authorize(_route_authorize_params(registered_id, callback))
             assert response.status_code == 302
             assert response.headers["location"].startswith(login_url)
+            invalid_params = {
+                **_route_authorize_params(registered_id, callback),
+                "scope": "unsupported",
+            }
+            invalid = authorize(invalid_params)
+            if trusted:
+                assert invalid.status_code == 302
+                assert parse_qs(urlsplit(invalid.headers["location"]).query)[
+                    "error"
+                ] == ["invalid_scope"]
+            else:
+                assert invalid.status_code == 400
+                assert "location" not in invalid.headers
+            txn_id = parse_qs(urlsplit(response.headers["location"]).query)["txn_id"][0]
+            assert client.get("/consent", params={"txn_id": txn_id}).status_code == 404
+            assert client.post("/consent", data={"txn_id": txn_id}).status_code == 404
+            for callback_params in ({"code": "idp-code"}, {"error": "access_denied"}):
+                premature = client.get(
+                    "/auth/callback", params={"state": txn_id, **callback_params}
+                )
+                assert premature.status_code == 403
+                assert "location" not in premature.headers
+
+            page = client.get(response.headers["location"])
+            assert page.status_code == 200
+            assert callback in page.text
+            assert ("Sign in with SSO" in page.text) == with_sso
+            assert ('class="divider"' in page.text) == with_sso
+            assert ("Make sure you trust this URL" in page.text) == trusted
+            assert (
+                'class="client client-warning" role="alert"' in page.text
+            ) != trusted
+            match = re.search(r'name="csrf_token" value="([^"]+)"', page.text)
+            assert match is not None
+            form = {"txn_id": txn_id, "csrf_token": match.group(1), "choice": "default"}
+            bad_csrf = client.post(login_url, data={**form, "csrf_token": ""})
+            assert bad_csrf.status_code == 400
+            if not with_sso:
+                sso_disabled = client.post(login_url, data={**form, "choice": "sso"})
+                assert sso_disabled.status_code == 400
+                assert "Invalid sign-in choice" in sso_disabled.text
+            upstream = client.post(login_url, data=form)
+            assert upstream.status_code == 302
+            assert upstream.headers["location"].startswith(
+                f"{DEFAULT_ISSUER}/protocol/openid-connect/auth?"
+            )
+            assert "__Host-MCP_CONSENT_BINDING" in upstream.cookies
+
+
+@pytest.mark.parametrize("with_sso", [False, True], ids=["oidc", "sso"])
+def test_authorize_fails_closed_without_transaction_id(
+    monkeypatch: MonkeyPatch, with_sso: bool
+) -> None:
+    _patch_default_discovery(monkeypatch)
+    proxy = (
+        _make_proxy(monkeypatch)
+        if with_sso
+        else sso.AirbyteOIDCProxy(**_proxy_kwargs())
+    )
+    monkeypatch.setattr(
+        sso.OIDCProxy,
+        "authorize",
+        AsyncMock(return_value=f"{DEFAULT_ISSUER}/protocol/openid-connect/auth"),
+    )
+    with TestClient(
+        Starlette(routes=proxy.get_routes("/mcp")), base_url=BASE_URL
+    ) as client:
+        response = client.get(
+            "/authorize",
+            params=_route_authorize_params(CLIENT_ID, MCP_REDIRECT_URI),
+            follow_redirects=False,
+        )
+        assert response.status_code == 400
+        assert "location" not in response.headers
+        assert client.portal is not None
+        with pytest.raises(RuntimeError, match="missing the login transaction ID"):
+            client.portal.call(
+                proxy.authorize,
+                OAuthClientInformationFull(client_id=CLIENT_ID),
+                AuthorizationParams(
+                    state=None,
+                    scopes=None,
+                    code_challenge="client-challenge",
+                    redirect_uri=AnyUrl(MCP_REDIRECT_URI),
+                    redirect_uri_provided_explicitly=True,
+                    resource=None,
+                ),
+            )
 
 
 def _login_default(h: _Harness) -> tuple[str, httpx.Response]:
@@ -1098,8 +1199,27 @@ def test_default_choice_redirects_to_default_realm(harness: _Harness) -> None:
     assert harness.choice(txn_id) is None
 
 
-def test_sso_choice_redirects_to_realm_with_same_client(harness: _Harness) -> None:
-    txn_id, response = _login_sso(harness, "acme")
+@pytest.mark.parametrize(
+    ("redirect_uri", "warning"),
+    [
+        (MCP_REDIRECT_URI, "Make sure you trust this URL"),
+        ("https://app.scalekit.com/oauth/callback", "Unverified redirect destination"),
+    ],
+    ids=["trusted", "untrusted"],
+)
+def test_sso_choice_redirects_to_realm_with_same_client(
+    harness: _Harness, redirect_uri: str, warning: str
+) -> None:
+    txn_id = harness.start_login(redirect_uri=redirect_uri)
+    page, csrf = harness.get_login_page(txn_id)
+    assert warning in page.text
+    assert redirect_uri in page.text
+    response = harness.post_login({
+        "txn_id": txn_id,
+        "csrf_token": csrf,
+        "choice": "sso",
+        "company_identifier": "acme",
+    })
 
     assert response.status_code == 302
     location = urlsplit(response.headers["location"])
