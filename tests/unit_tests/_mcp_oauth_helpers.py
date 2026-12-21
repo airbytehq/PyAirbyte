@@ -237,24 +237,23 @@ def browser_callback(
         follow_redirects=False,
     )
     assert response.is_redirect, response.text
-    if sso_choice is not None:
-        login_url = urlsplit(response.headers["location"])
-        txn_id = parse_qs(login_url.query)["txn_id"][0]
-        assert login_url.path.endswith(sso.SSO_LOGIN_PATH)
-        page = client.get(sso.SSO_LOGIN_PATH, params={"txn_id": txn_id})
-        match = re.search(r'name="csrf_token" value="([^"]+)"', page.text)
-        assert match is not None
-        response = client.post(
-            sso.SSO_LOGIN_PATH,
-            data={
-                "txn_id": txn_id,
-                "csrf_token": match.group(1),
-                "choice": sso_choice,
-                "company_identifier": "acme" if sso_choice == "sso" else "",
-            },
-            follow_redirects=False,
-        )
-        assert response.is_redirect, response.text
+    login_url = urlsplit(response.headers["location"])
+    txn_id = parse_qs(login_url.query)["txn_id"][0]
+    assert login_url.path.endswith(sso.SSO_LOGIN_PATH)
+    page = client.get(sso.SSO_LOGIN_PATH, params={"txn_id": txn_id})
+    match = re.search(r'name="csrf_token" value="([^"]+)"', page.text)
+    assert match is not None
+    response = client.post(
+        sso.SSO_LOGIN_PATH,
+        data={
+            "txn_id": txn_id,
+            "csrf_token": match.group(1),
+            "choice": sso_choice or "default",
+            "company_identifier": "acme" if sso_choice == "sso" else "",
+        },
+        follow_redirects=False,
+    )
+    assert response.is_redirect, response.text
     state = parse_qs(urlsplit(response.headers["location"]).query)["state"][0]
     callback = client.get(
         "/auth/callback",

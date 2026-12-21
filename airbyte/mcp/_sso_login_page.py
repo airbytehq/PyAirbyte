@@ -1,9 +1,9 @@
 # Copyright (c) 2026 Airbyte, Inc., all rights reserved.
-"""Renders the identifier-entry page shown before the upstream redirect on SSO deployments.
+"""Render the MCP login page shown before redirecting to the identity provider.
 
 The markup lives in `_templates/sso_login_page.html` and the stylesheet in
 `_templates/sso_login_page.css`, both shipped inside the package and loaded through
-Jinja2's `PackageLoader`. `airbyte.mcp._sso_auth.AirbyteSsoOidcProxy` decides when the
+Jinja2's `PackageLoader`. `airbyte.mcp._sso_auth.AirbyteOIDCProxy` decides when the
 page is shown, validates what comes back, and owns the CSRF and cookie handling; this
 module only turns that state into HTML. It is the MCP equivalent of the Cloud webapp's
 `SSOIdentifierPage`, rendered server-side because the proxy has no frontend bundle, in
@@ -69,13 +69,15 @@ def render_login_page(
     csrf_token: str,
     client_name: str,
     client_redirect_uri: str,
+    is_trusted_redirect_uri: bool,
+    sso_enabled: bool = True,
     company_identifier: str = "",
     error_message: str | None = None,
 ) -> str:
-    """Render the identifier-entry page for one OAuth transaction.
+    """Render the redirect warning and sign-in options for one OAuth transaction.
 
-    Both forms carry the transaction id and the CSRF token; the SSO form adds the
-    company identifier, prefilled from `company_identifier` when the user has signed
+    Both forms carry the transaction id and the CSRF token; when enabled, the SSO
+    form adds the company identifier, prefilled when the user has signed
     in with SSO before or is correcting a rejected value. `error_message` is shown
     inline above the forms.
     """
@@ -90,6 +92,8 @@ def render_login_page(
             csrf_token=csrf_token,
             client_name=client_name,
             client_redirect_uri=client_redirect_uri,
+            is_trusted_redirect_uri=is_trusted_redirect_uri,
+            sso_enabled=sso_enabled,
             company_identifier=company_identifier,
             error_message=error_message,
             choice_default=CHOICE_DEFAULT,

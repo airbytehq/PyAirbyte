@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Airbyte, Inc., all rights reserved.
-"""SSO (multi-realm) login for the hosted MCP server's interactive OIDC path.
+"""Interactive OIDC login and SSO (multi-realm) routing for the hosted MCP server.
 
 Airbyte Cloud SSO customers each get a dedicated Keycloak realm named after their
 company identifier, and the Cloud API accepts tokens from any realm on that Keycloak
@@ -8,11 +8,10 @@ endpoint, and JWKS all come from the single discovery document it fetches at
 startup. This module makes those per-login instead, mirroring the Cloud webapp's
 `/sso` page:
 
-1. `AirbyteSsoOidcProxy.authorize` sends the browser to a small identifier-entry page
-   served by this proxy (`SsoRealmConfig.login_path`) instead of straight to the
-   default realm.
-2. The page offers "Continue with Airbyte Cloud" (the default realm, unchanged) or
-   "Sign in with SSO" plus a company identifier field.
+1. `AirbyteOIDCProxy.authorize` sends the browser to a login page that displays the
+   MCP client's redirect URI and warns the user to verify it before signing in.
+2. The page offers "Continue with Airbyte Cloud" (the default realm) and, when SSO
+   is enabled, "Sign in with SSO" plus a company identifier field.
 3. On submit the identifier is validated, substituted into
    `SsoRealmConfig.discovery_url_template`, and that realm's discovery document is
    fetched (and cached). The realm choice is stored against the OAuth transaction
@@ -66,9 +65,9 @@ from fastmcp.server.auth.oauth_proxy.models import (
 )
 from fastmcp.server.auth.oauth_proxy.ui import create_error_html
 from fastmcp.server.auth.oidc_proxy import OIDCConfiguration, OIDCProxy
-from fastmcp.server.auth.redirect_validation import build_client_redirect
+from fastmcp.server.auth.redirect_validation import build_client_redirect, validate_redirect_uri
 from fastmcp.utilities.ui import create_secure_html_response
-from mcp.server.auth.provider import TokenError
+from mcp.server.auth.provider import RegistrationError, TokenError
 from mcp.shared.auth import InvalidRedirectUriError
 from pydantic import BaseModel
 from starlette.responses import RedirectResponse
@@ -110,7 +109,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 SSO_LOGIN_PATH = "/auth/login"
-"""Route (relative to the proxy's base URL) that serves the identifier-entry page."""
+"""Route (relative to the proxy's base URL) that serves the login page."""
 
 REALM_IDENTIFIER_PATTERN = re.compile(
     r"^(?=.{1,63}\Z)[A-Za-z0-9][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+)*\Z"
@@ -639,9 +638,12 @@ class _LoginFlowError(Exception):
 
 _OVERRIDDEN_FASTMCP_METHODS = (
     "authorize",
+    "get_routes",
     "get_client",
+    "register_client",
     "get_token_verifier",
     "_handle_idp_callback",
+    "_validate_client_redirect_uri",
     "_try_transparent_refresh",
     "revoke_token",
     "_build_upstream_authorize_url",
@@ -693,28 +695,52 @@ def check_fastmcp_compatibility() -> None:
     )
     if missing:
         msg = (
-            "The installed fastmcp lacks methods, fields or method signatures that SSO "
+            "The installed fastmcp lacks methods, fields or method signatures that MCP "
             f"login depends on: {', '.join(missing)}. Pin fastmcp to a version that "
             "matches them or update airbyte.mcp._sso_auth."
         )
         raise RuntimeError(msg)
 
 
+def _redirect_uri_error(redirect_uri: str | AnyUrl) -> str | None:
+    uri = str(redirect_uri)
+    if "#" in uri:
+        return "OAuth redirect URIs must not contain a fragment."
+    try:
+        parts = urlsplit(uri)
+    except ValueError:
+        return "OAuth redirect URI is not a valid URL."
+    if parts.scheme in {"https", "http"} and "@" in parts.netloc:
+        return "HTTP(S) redirect URIs must not contain user info."
+    return None
+
+
 class AirbyteProxyDCRClient(ProxyDCRClient):
-    """Require registered and deployment-allowed redirect URIs."""
+    """Apply Cloud MCP redirect rules to FastMCP clients."""
 
     def validate_redirect_uri(self, redirect_uri: AnyUrl | None) -> AnyUrl:
         """Validate against this client's registrations and proxy allowlist."""
+        is_dcr_client = self.cimd_document is None and not self.allow_unregistered_redirect_uris
+        if redirect_uri is not None and (error := _redirect_uri_error(redirect_uri)):
+            raise InvalidRedirectUriError(error)
+        if is_dcr_client and redirect_uri is not None and redirect_uri.path == "/":
+            # The authorization request parser adds a slash to pathless URLs.
+            for registered in self.redirect_uris or []:
+                if not registered.path and (
+                    urlsplit(str(registered))._replace(path="/").geturl() == str(redirect_uri)
+                ):
+                    super().validate_redirect_uri(
+                        registered if self.allowed_redirect_uri_patterns is None else redirect_uri
+                    )
+                    return redirect_uri
+
         validated = super().validate_redirect_uri(redirect_uri)
-        if not _matches_registered_redirect_uri(validated, self.redirect_uris) and not any(
-            validated.path == "/"
-            and not registered.path
-            and validated.scheme == registered.scheme
-            and validated.host == registered.host
-            and validated.port == registered.port
-            and validated.query == registered.query
-            and validated.fragment == registered.fragment
-            for registered in self.redirect_uris or []
+        if redirect_uri is None and (error := _redirect_uri_error(validated)):
+            raise InvalidRedirectUriError(error)
+        if (
+            is_dcr_client
+            and self.allowed_redirect_uri_patterns is not None
+            and not _matches_registered_redirect_uri(validated, self.redirect_uris)
         ):
             msg = "Redirect URI is not registered for this client."
             raise InvalidRedirectUriError(msg)
@@ -722,14 +748,262 @@ class AirbyteProxyDCRClient(ProxyDCRClient):
 
 
 class AirbyteOIDCProxy(SignedOidcProxy):
-    """`OIDCProxy` with per-client and deployment-wide redirect validation."""
+    """`OIDCProxy` with a redirect trust warning before every interactive login."""
+
+    _login_path = SSO_LOGIN_PATH
+    _sso_enabled = False
+
+    def __init__(
+        self,
+        *,
+        trusted_client_redirect_uris: list[str] | None = None,
+        **oidc_kwargs: Any,  # noqa: ANN401
+    ) -> None:
+        """Build the proxy with redirect patterns used to label the login destination."""
+        check_fastmcp_compatibility()
+        self._trusted_client_redirect_uris = list(trusted_client_redirect_uris or ())
+        super().__init__(**oidc_kwargs)
+
+    async def authorize(
+        self, client: OAuthClientInformationFull, params: AuthorizationParams
+    ) -> str:
+        """Start the transaction as usual, then send the browser to the login page."""
+        upstream_url = await super().authorize(client, params)
+        query = parse_qs(urlsplit(upstream_url).query)
+        txn_id = (query.get("state") or query.get("txn_id") or [""])[0]
+        if not txn_id:
+            msg = "FastMCP's authorization URL is missing the login transaction ID."
+            raise RuntimeError(msg)
+        return f"{self._login_url()}?{urlencode({'txn_id': txn_id})}"
+
+    def _login_url(self) -> str:
+        return f"{str(self.base_url).rstrip('/')}{self._login_path}"
+
+    def get_routes(self, mcp_path: str | None = None) -> list[Route]:
+        """Add the login page route beside FastMCP's OAuth routes."""
+        routes = []
+        for route in super().get_routes(mcp_path):
+            # FastMCP mounts its consent endpoint even in external-consent mode.
+            if route.path == "/consent":
+                continue
+            if route.path == "/authorize":
+                routes.append(
+                    Route(
+                        path=route.path,
+                        endpoint=functools.partial(self._authorize_response, route.endpoint),
+                        methods=route.methods,
+                        name=route.name,
+                    )
+                )
+            else:
+                routes.append(route)
+        routes.append(
+            Route(path=self._login_path, endpoint=self._handle_login, methods=["GET", "POST"])
+        )
+        return routes
+
+    async def _authorize_response(
+        self, endpoint: Callable[[Request], Awaitable[Response]], request: Request
+    ) -> Response:
+        response = await endpoint(request)
+        location = response.headers.get("location")
+        if location is None or not (
+            HTTPStatus.MULTIPLE_CHOICES <= response.status_code < HTTPStatus.BAD_REQUEST
+        ):
+            return response
+        target = urlsplit(location)
+        if target._replace(query="").geturl() == self._login_url() and parse_qs(
+            target.query
+        ).keys() == {"txn_id"}:
+            return response
+        # The SDK redirects OAuth errors to registered URIs before the login page.
+        if validate_redirect_uri(location, self._trusted_client_redirect_uris):
+            return response
+        return _LoginFlowError(
+            HTTPStatus.BAD_REQUEST,
+            "The authorization request is invalid. Please start again from your MCP client.",
+        ).response()
+
+    async def _handle_login(self, request: Request) -> Response:
+        if request.method == "POST":
+            return await self._submit_login(request)
+        return await self._show_login_page(request)
+
+    async def _load_login_transaction(self, txn_id: str) -> OAuthTransaction:
+        txn = await self._transaction_store.get(key=txn_id) if txn_id else None
+        if txn is None:
+            raise _LoginFlowError(
+                HTTPStatus.BAD_REQUEST,
+                "This sign-in link is invalid or has expired. "
+                "Please start again from your MCP client.",
+            )
+        return txn
+
+    def _remembered_identifier(self, _request: Request, /) -> str:
+        return ""
+
+    async def _render_login(
+        self,
+        txn: OAuthTransaction,
+        *,
+        csrf_token: str,
+        company_identifier: str,
+        error_message: str | None,
+        status_code: int,
+    ) -> HTMLResponse:
+        client = await self.get_client(txn.client_id)
+        client_name = getattr(client, "client_name", None) or txn.client_id
+        page = render_login_page(
+            txn_id=txn.txn_id,
+            csrf_token=csrf_token,
+            client_name=client_name,
+            client_redirect_uri=txn.client_redirect_uri,
+            is_trusted_redirect_uri=validate_redirect_uri(
+                txn.client_redirect_uri, self._trusted_client_redirect_uris
+            ),
+            sso_enabled=self._sso_enabled,
+            company_identifier=company_identifier,
+            error_message=error_message,
+        )
+        return create_secure_html_response(page, status_code=status_code)
+
+    async def _show_login_page(self, request: Request) -> Response:
+        try:
+            txn = await self._load_login_transaction(request.query_params.get("txn_id", ""))
+        except _LoginFlowError as err:
+            return err.response()
+        csrf_token = secrets.token_urlsafe(32)
+        txn.csrf_token = csrf_token
+        txn.csrf_expires_at = time.time() + LOGIN_TTL_SECONDS
+        await self._transaction_store.put(key=txn.txn_id, value=txn, ttl=LOGIN_TTL_SECONDS)
+        response = await self._render_login(
+            txn,
+            csrf_token=csrf_token,
+            company_identifier=self._remembered_identifier(request),
+            error_message=None,
+            status_code=HTTPStatus.OK,
+        )
+        outstanding = self._decode_list_cookie(request, LOGIN_STATE_COOKIE)
+        outstanding.append(csrf_token)
+        self._set_list_cookie(
+            response,
+            LOGIN_STATE_COOKIE,
+            self._encode_list_cookie(outstanding),
+            max_age=LOGIN_TTL_SECONDS,
+        )
+        return response
+
+    def _check_login_csrf(self, request: Request, txn: OAuthTransaction, csrf_token: str) -> None:
+        expected = txn.csrf_token
+        expires_at = txn.csrf_expires_at or 0.0
+        if (
+            not expected
+            or not csrf_token
+            or not secrets.compare_digest(csrf_token, expected)
+            or time.time() > expires_at
+        ):
+            raise _LoginFlowError(
+                HTTPStatus.BAD_REQUEST,
+                "This sign-in form has expired. Please start again from your MCP client.",
+            )
+        if csrf_token not in self._decode_list_cookie(request, LOGIN_STATE_COOKIE):
+            logger.warning(
+                "Login CSRF double-submit check failed for transaction %s "
+                "(possible cross-site login forgery)",
+                txn.txn_id,
+            )
+            raise _LoginFlowError(
+                HTTPStatus.FORBIDDEN,
+                "Sign-in session mismatch. Please try signing in again.",
+            )
+
+    async def _submit_login(self, request: Request) -> Response:
+        form = await request.form()
+        txn_id = str(form.get("txn_id", ""))
+        choice = str(form.get("choice", ""))
+        csrf_token = str(form.get("csrf_token", ""))
+        try:
+            txn = await self._load_login_transaction(txn_id)
+            self._check_login_csrf(request, txn, csrf_token)
+        except _LoginFlowError as err:
+            return err.response()
+
+        return await self._submit_login_choice(request, txn, choice=choice, csrf_token=csrf_token)
+
+    async def _submit_login_choice(
+        self,
+        request: Request,
+        txn: OAuthTransaction,
+        *,
+        choice: str,
+        csrf_token: str,
+    ) -> Response:
+        if choice != CHOICE_DEFAULT:
+            return _LoginFlowError(HTTPStatus.BAD_REQUEST, "Invalid sign-in choice.").response()
+        return await self._redirect_upstream(request, txn, used_csrf_token=csrf_token)
+
+    async def _redirect_upstream(
+        self,
+        request: Request,
+        txn: OAuthTransaction,
+        *,
+        used_csrf_token: str,
+    ) -> RedirectResponse:
+        # Bind this browser to the transaction exactly as FastMCP's consent page
+        # does, so the IdP callback can reject a different browser (confused deputy).
+        consent_token = secrets.token_urlsafe(32)
+        txn.consent_token = consent_token
+        txn.csrf_token = None
+        txn.csrf_expires_at = None
+        await self._transaction_store.put(key=txn.txn_id, value=txn, ttl=LOGIN_TTL_SECONDS)
+
+        upstream_url = self._build_upstream_authorize_url(txn.txn_id, txn.model_dump())
+        response = RedirectResponse(url=upstream_url, status_code=HTTPStatus.FOUND)
+        self._set_consent_binding_cookie(request, response, txn.txn_id, consent_token)
+
+        remaining = [
+            token
+            for token in self._decode_list_cookie(request, LOGIN_STATE_COOKIE)
+            if token != used_csrf_token
+        ]
+        self._set_list_cookie(
+            response,
+            LOGIN_STATE_COOKIE,
+            self._encode_list_cookie(remaining),
+            max_age=LOGIN_TTL_SECONDS if remaining else _EMPTY_LIST_COOKIE_MAX_AGE_SECONDS,
+        )
+        return response
+
+    def _check_consent_binding(self, request: Request, txn: OAuthTransaction) -> None:
+        if txn.consent_token and self._verify_consent_binding_cookie(
+            request, txn.txn_id, txn.consent_token
+        ):
+            return
+        logger.warning(
+            "Login binding cookie missing or invalid for transaction %s "
+            "(possible confused deputy attack)",
+            txn.txn_id,
+        )
+        raise _LoginFlowError(
+            HTTPStatus.FORBIDDEN,
+            "Authorization session mismatch. This can happen if you followed a link from "
+            "another person or your session expired. Please try signing in again.",
+            title="Authorization error",
+        )
 
     async def _handle_idp_callback(self, request: Request) -> HTMLResponse | RedirectResponse:
         txn_id = request.query_params.get("state")
-        if txn_id and request.query_params.get("code") and not request.query_params.get("error"):
+        code = request.query_params.get("code")
+        error = request.query_params.get("error")
+        if txn_id and (code or error):
             txn = await self._transaction_store.get(key=txn_id)
             if txn is not None:
-                return await self._complete_owner_callback(request, txn)
+                try:
+                    self._check_consent_binding(request, txn)
+                except _LoginFlowError as err:
+                    return err.response()
+                if not error:
+                    return await self._complete_owner_callback(request, txn)
         return await super()._handle_idp_callback(request)
 
     async def _complete_owner_callback(
@@ -801,16 +1075,31 @@ class AirbyteOIDCProxy(SignedOidcProxy):
         return response
 
     async def get_client(self, client_id: str) -> OAuthClientInformationFull | None:
-        """Use intersection-aware validation for stored DCR clients."""
+        """Apply Cloud MCP redirect validation to stored and synthesized clients."""
         client = await super().get_client(client_id)
-        if (
-            not isinstance(client, ProxyDCRClient)
-            or client.allowed_redirect_uri_patterns is None
-            or client.cimd_document is not None
-            or client.allow_unregistered_redirect_uris
-        ):
+        if not isinstance(client, ProxyDCRClient):
             return client
-        return AirbyteProxyDCRClient.model_validate(client.model_dump())
+        # FastMCP only overwrites the patterns stored by older deployments when
+        # the current proxy also has an allowlist.
+        return AirbyteProxyDCRClient.model_validate(
+            {
+                **client.model_dump(),
+                "allowed_redirect_uri_patterns": self._allowed_client_redirect_uris,
+                "allow_unregistered_redirect_uris": client.allow_unregistered_redirect_uris,
+            }
+        )
+
+    async def register_client(self, client_info: OAuthClientInformationFull) -> None:
+        """Reject invalid callback URLs before storing the client."""
+        for redirect_uri in client_info.redirect_uris or []:
+            if error := _redirect_uri_error(redirect_uri):
+                raise RegistrationError("invalid_redirect_uri", error)
+        await super().register_client(client_info)
+
+    def _validate_client_redirect_uri(self, redirect_uri: str) -> bool:
+        return _redirect_uri_error(redirect_uri) is None and super()._validate_client_redirect_uri(
+            redirect_uri
+        )
 
 
 class AirbyteSsoOidcProxy(AirbyteOIDCProxy):
@@ -820,6 +1109,8 @@ class AirbyteSsoOidcProxy(AirbyteOIDCProxy):
     `config_url`) behaves exactly as before; SSO realms are reached through
     `SsoRealmConfig.discovery_url_template` with the same client id and secret.
     """
+
+    _sso_enabled = True
 
     def __init__(
         self,
@@ -835,9 +1126,9 @@ class AirbyteSsoOidcProxy(AirbyteOIDCProxy):
                 "do not pass token_verifier."
             )
             raise ValueError(msg)
-        check_fastmcp_compatibility()
         self._require_deployment_issuer(sso_config.issuer_for("realm"))
         self._sso = sso_config
+        self._login_path = sso_config.login_path
         self._registry = SsoRealmRegistry(sso_config, fetch=discovery_fetch)
         self._default_issuer = ""
         # `OAuthProxy.__init__` assigns these names; the property setters below
@@ -942,47 +1233,7 @@ class AirbyteSsoOidcProxy(AirbyteOIDCProxy):
             required_scopes=required_scopes,
         )
 
-    # -- Authorization: detour through the identifier-entry page ------------------------
-
-    async def authorize(
-        self, client: OAuthClientInformationFull, params: AuthorizationParams
-    ) -> str:
-        """Start the transaction as usual, then send the browser to the login page."""
-        upstream_url = await super().authorize(client, params)
-        query = parse_qs(urlsplit(upstream_url).query)
-        txn_id = (query.get("state") or query.get("txn_id") or [""])[0]
-        if not txn_id:
-            logger.warning(
-                "Upstream authorize URL carried no transaction id; skipping the SSO login page"
-            )
-            return upstream_url
-        base = str(self.base_url).rstrip("/")
-        return f"{base}{self._sso.login_path}?{urlencode({'txn_id': txn_id})}"
-
-    def get_routes(self, mcp_path: str | None = None) -> list[Route]:
-        """Add the login page route beside FastMCP's OAuth routes."""
-        routes = super().get_routes(mcp_path)
-        routes.append(
-            Route(path=self._sso.login_path, endpoint=self._handle_login, methods=["GET", "POST"])
-        )
-        return routes
-
-    async def _handle_login(self, request: Request) -> Response:
-        if request.method == "POST":
-            return await self._submit_login(request)
-        return await self._show_login_page(request)
-
-    async def _load_login_transaction(self, txn_id: str) -> OAuthTransaction:
-        txn = await self._transaction_store.get(key=txn_id) if txn_id else None
-        if txn is None:
-            raise _LoginFlowError(
-                HTTPStatus.BAD_REQUEST,
-                "This sign-in link is invalid or has expired. "
-                "Please start again from your MCP client.",
-            )
-        return txn
-
-    def _remembered_identifier(self, request: Request) -> str:
+    def _remembered_identifier(self, request: Request, /) -> str:
         values = self._decode_list_cookie(request, LAST_REALM_COOKIE)
         if not values:
             return ""
@@ -992,77 +1243,6 @@ class AirbyteSsoOidcProxy(AirbyteOIDCProxy):
             )
         except InvalidRealmIdentifierError:
             return ""
-
-    async def _render_login(
-        self,
-        txn: OAuthTransaction,
-        *,
-        csrf_token: str,
-        company_identifier: str,
-        error_message: str | None,
-        status_code: int,
-    ) -> HTMLResponse:
-        client = await self.get_client(txn.client_id)
-        client_name = getattr(client, "client_name", None) or txn.client_id
-        page = render_login_page(
-            txn_id=txn.txn_id,
-            csrf_token=csrf_token,
-            client_name=client_name,
-            client_redirect_uri=txn.client_redirect_uri,
-            company_identifier=company_identifier,
-            error_message=error_message,
-        )
-        return create_secure_html_response(page, status_code=status_code)
-
-    async def _show_login_page(self, request: Request) -> Response:
-        try:
-            txn = await self._load_login_transaction(request.query_params.get("txn_id", ""))
-        except _LoginFlowError as err:
-            return err.response()
-        csrf_token = secrets.token_urlsafe(32)
-        txn.csrf_token = csrf_token
-        txn.csrf_expires_at = time.time() + LOGIN_TTL_SECONDS
-        await self._transaction_store.put(key=txn.txn_id, value=txn, ttl=LOGIN_TTL_SECONDS)
-        response = await self._render_login(
-            txn,
-            csrf_token=csrf_token,
-            company_identifier=self._remembered_identifier(request),
-            error_message=None,
-            status_code=HTTPStatus.OK,
-        )
-        outstanding = self._decode_list_cookie(request, LOGIN_STATE_COOKIE)
-        outstanding.append(csrf_token)
-        self._set_list_cookie(
-            response,
-            LOGIN_STATE_COOKIE,
-            self._encode_list_cookie(outstanding),
-            max_age=LOGIN_TTL_SECONDS,
-        )
-        return response
-
-    def _check_login_csrf(self, request: Request, txn: OAuthTransaction, csrf_token: str) -> None:
-        expected = txn.csrf_token
-        expires_at = txn.csrf_expires_at or 0.0
-        if (
-            not expected
-            or not csrf_token
-            or not secrets.compare_digest(csrf_token, expected)
-            or time.time() > expires_at
-        ):
-            raise _LoginFlowError(
-                HTTPStatus.BAD_REQUEST,
-                "This sign-in form has expired. Please start again from your MCP client.",
-            )
-        if csrf_token not in self._decode_list_cookie(request, LOGIN_STATE_COOKIE):
-            logger.warning(
-                "Login CSRF double-submit check failed for transaction %s "
-                "(possible cross-site login forgery)",
-                txn.txn_id,
-            )
-            raise _LoginFlowError(
-                HTTPStatus.FORBIDDEN,
-                "Sign-in session mismatch. Please try signing in again.",
-            )
 
     async def _resolve_sso_choice(self, company_identifier: str) -> tuple[str, RealmEndpoints]:
         realm = validate_realm_identifier(
@@ -1076,115 +1256,54 @@ class AirbyteSsoOidcProxy(AirbyteOIDCProxy):
             )
         return realm, endpoints
 
-    async def _submit_login(self, request: Request) -> Response:
-        form = await request.form()
-        txn_id = str(form.get("txn_id", ""))
-        choice = str(form.get("choice", ""))
-        csrf_token = str(form.get("csrf_token", ""))
-        company_identifier = str(form.get("company_identifier", ""))
-        try:
-            txn = await self._load_login_transaction(txn_id)
-            self._check_login_csrf(request, txn, csrf_token)
-        except _LoginFlowError as err:
-            return err.response()
-
-        realm: str | None = None
-        endpoints: RealmEndpoints | None = None
-        if choice == CHOICE_SSO:
-            try:
-                realm, endpoints = await self._resolve_sso_choice(company_identifier)
-            except InvalidRealmIdentifierError as err:
-                return await self._render_login(
-                    txn,
-                    csrf_token=csrf_token,
-                    company_identifier=company_identifier,
-                    error_message=str(err),
-                    status_code=HTTPStatus.BAD_REQUEST,
-                )
-            except RealmDiscoveryUnavailableError as err:
-                logger.warning("SSO login blocked by discovery failure: %s", err)
-                return _LoginFlowError(
-                    HTTPStatus.SERVICE_UNAVAILABLE,
-                    "Single sign-on is temporarily unavailable. Please try again in a moment.",
-                ).response()
-        elif choice != CHOICE_DEFAULT:
-            return _LoginFlowError(HTTPStatus.BAD_REQUEST, "Invalid sign-in choice.").response()
-
-        return await self._redirect_upstream(
-            request, txn, realm=realm, endpoints=endpoints, used_csrf_token=csrf_token
-        )
-
-    async def _redirect_upstream(
+    async def _submit_login_choice(
         self,
         request: Request,
         txn: OAuthTransaction,
         *,
-        realm: str | None,
-        endpoints: RealmEndpoints | None,
-        used_csrf_token: str,
-    ) -> RedirectResponse:
-        if realm is not None:
-            await self._sso_choice_store.put(
-                key=txn.txn_id,
-                value=SsoRealmChoice(txn_id=txn.txn_id, realm=realm, chosen_at=time.time()),
-                ttl=LOGIN_TTL_SECONDS,
+        choice: str,
+        csrf_token: str,
+    ) -> Response:
+        if choice != CHOICE_SSO:
+            return await super()._submit_login_choice(
+                request, txn, choice=choice, csrf_token=csrf_token
             )
-        # Bind this browser to the transaction exactly as FastMCP's consent page
-        # does, so the IdP callback can reject a different browser (confused deputy).
-        consent_token = secrets.token_urlsafe(32)
-        txn.consent_token = consent_token
-        txn.csrf_token = None
-        txn.csrf_expires_at = None
-        await self._transaction_store.put(key=txn.txn_id, value=txn, ttl=LOGIN_TTL_SECONDS)
+        form = await request.form()
+        company_identifier = str(form.get("company_identifier", ""))
+        try:
+            realm, endpoints = await self._resolve_sso_choice(company_identifier)
+        except InvalidRealmIdentifierError as err:
+            return await self._render_login(
+                txn,
+                csrf_token=csrf_token,
+                company_identifier=company_identifier,
+                error_message=str(err),
+                status_code=HTTPStatus.BAD_REQUEST,
+            )
+        except RealmDiscoveryUnavailableError as err:
+            logger.warning("SSO login blocked by discovery failure: %s", err)
+            return _LoginFlowError(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                "Single sign-on is temporarily unavailable. Please try again in a moment.",
+            ).response()
 
+        await self._sso_choice_store.put(
+            key=txn.txn_id,
+            value=SsoRealmChoice(txn_id=txn.txn_id, realm=realm, chosen_at=time.time()),
+            ttl=LOGIN_TTL_SECONDS,
+        )
         with realm_context(endpoints):
-            upstream_url = self._build_upstream_authorize_url(txn.txn_id, txn.model_dump())
-        response = RedirectResponse(url=upstream_url, status_code=HTTPStatus.FOUND)
-        self._set_consent_binding_cookie(request, response, txn.txn_id, consent_token)
-
-        remaining = [
-            token
-            for token in self._decode_list_cookie(request, LOGIN_STATE_COOKIE)
-            if token != used_csrf_token
-        ]
+            response = await self._redirect_upstream(request, txn, used_csrf_token=csrf_token)
         self._set_list_cookie(
             response,
-            LOGIN_STATE_COOKIE,
-            self._encode_list_cookie(remaining),
-            max_age=LOGIN_TTL_SECONDS if remaining else _EMPTY_LIST_COOKIE_MAX_AGE_SECONDS,
+            LAST_REALM_COOKIE,
+            self._encode_list_cookie([realm]),
+            max_age=LAST_REALM_COOKIE_MAX_AGE_SECONDS,
         )
-        if realm is not None:
-            self._set_list_cookie(
-                response,
-                LAST_REALM_COOKIE,
-                self._encode_list_cookie([realm]),
-                max_age=LAST_REALM_COOKIE_MAX_AGE_SECONDS,
-            )
-        logger.info(
-            "Login page sent transaction %s to %s realm",
-            txn.txn_id,
-            f"SSO realm {realm!r}" if realm else "the default",
-        )
+        logger.info("Login page sent transaction %s to SSO realm %r", txn.txn_id, realm)
         return response
 
     # -- Callback and token lifecycle: re-resolve the realm, then defer to FastMCP ------
-
-    def _check_consent_binding(self, request: Request, txn: OAuthTransaction) -> None:
-        if txn.consent_token and self._verify_consent_binding_cookie(
-            request, txn.txn_id, txn.consent_token
-        ):
-            return
-        logger.warning(
-            "Login binding cookie missing or invalid for transaction %s "
-            "(possible confused deputy attack)",
-            txn.txn_id,
-        )
-        raise _LoginFlowError(
-            HTTPStatus.FORBIDDEN,
-            "Authorization session mismatch. This can happen if you followed a link from "
-            "another person or your session expired. Please try signing in again.",
-            title="Authorization error",
-        )
 
     async def _endpoints_for_choice(self, choice: SsoRealmChoice | None) -> RealmEndpoints | None:
         if choice is None:
@@ -1201,24 +1320,18 @@ class AirbyteSsoOidcProxy(AirbyteOIDCProxy):
             )
         return endpoints
 
-    async def _handle_idp_callback(self, request: Request) -> HTMLResponse | RedirectResponse:
-        txn_id = request.query_params.get("state")
-        if not txn_id or not request.query_params.get("code") or request.query_params.get("error"):
-            # FastMCP renders the error pages for these cases.
-            return await super()._handle_idp_callback(request)
-        txn = await self._transaction_store.get(key=txn_id)
-        if txn is None:
-            return await super()._handle_idp_callback(request)
+    async def _complete_owner_callback(
+        self, request: Request, txn: OAuthTransaction
+    ) -> HTMLResponse | RedirectResponse:
         try:
-            self._check_consent_binding(request, txn)
-            choice = await self._sso_choice_store.get(key=txn_id)
+            choice = await self._sso_choice_store.get(key=txn.txn_id)
             endpoints = await self._endpoints_for_choice(choice)
         except _LoginFlowError as err:
             return err.response()
         with realm_context(endpoints):
-            response = await self._complete_owner_callback(request, txn)
+            response = await super()._complete_owner_callback(request, txn)
         if choice is not None:
-            await self._sso_choice_store.delete(key=txn_id)
+            await self._sso_choice_store.delete(key=txn.txn_id)
         return response
 
     def _owner_issuer(self) -> str:

@@ -671,12 +671,13 @@ def test_create_auth_without_sso_template_builds_signing_proxy(
     factory = captured["oidc"].proxy_factory
     assert isinstance(factory, functools.partial)
     assert factory.func is AirbyteOIDCProxy
-    assert factory.keywords["allowed_client_redirect_uris"] == (
+    assert factory.keywords["allowed_client_redirect_uris"] is None
+    assert factory.keywords["trusted_client_redirect_uris"] == (
         server.DEFAULT_ALLOWED_CLIENT_REDIRECT_URIS
     )
 
 
-def test_create_auth_redirect_uri_allowlist_env_replaces_defaults(
+def test_create_auth_trusted_redirect_uri_env_replaces_defaults(
     monkeypatch: MonkeyPatch,
 ) -> None:
     _clear_all_auth_env(monkeypatch)
@@ -689,12 +690,13 @@ def test_create_auth_redirect_uri_allowlist_env_replaces_defaults(
     server._create_auth()
     factory = captured["oidc"].proxy_factory
     assert isinstance(factory, functools.partial)
-    assert factory.keywords["allowed_client_redirect_uris"] == [
+    assert factory.keywords["allowed_client_redirect_uris"] is None
+    assert factory.keywords["trusted_client_redirect_uris"] == [
         "https://example.test/cb"
     ]
 
 
-def test_default_redirect_uri_allowlist_rejects_unlisted_uri() -> None:
+def test_default_redirect_uri_patterns_distinguish_trusted_and_untrusted_uris() -> None:
     assert not validate_redirect_uri(
         "https://attacker.example/cb",
         server.DEFAULT_ALLOWED_CLIENT_REDIRECT_URIS,
@@ -714,7 +716,8 @@ def test_create_auth_blank_sso_template_is_unset(monkeypatch: MonkeyPatch) -> No
     factory = captured["oidc"].proxy_factory
     assert isinstance(factory, functools.partial)
     assert factory.func is AirbyteOIDCProxy
-    assert factory.keywords["allowed_client_redirect_uris"] == (
+    assert factory.keywords["allowed_client_redirect_uris"] is None
+    assert factory.keywords["trusted_client_redirect_uris"] == (
         server.DEFAULT_ALLOWED_CLIENT_REDIRECT_URIS
     )
 
@@ -837,7 +840,8 @@ def test_create_auth_rsa_factory(
     factory = captured["oidc"].proxy_factory
     assert isinstance(factory, functools.partial)
     assert factory.func is proxy_class
-    assert factory.keywords["allowed_client_redirect_uris"] == [
+    assert factory.keywords["allowed_client_redirect_uris"] is None
+    assert factory.keywords["trusted_client_redirect_uris"] == [
         "https://example.test/cb"
     ]
     assert factory.keywords["signing_config"].user_hash_key == bytes(range(32))
@@ -914,7 +918,8 @@ def test_create_auth_sso_template_installs_realm_proxy_factory(
     factory = oidc.proxy_factory
     assert isinstance(factory, functools.partial)
     assert factory.func is AirbyteSsoOidcProxy
-    assert factory.keywords["allowed_client_redirect_uris"] == (
+    assert factory.keywords["allowed_client_redirect_uris"] is None
+    assert factory.keywords["trusted_client_redirect_uris"] == (
         server.DEFAULT_ALLOWED_CLIENT_REDIRECT_URIS
     )
     config = factory.keywords["sso_config"]
