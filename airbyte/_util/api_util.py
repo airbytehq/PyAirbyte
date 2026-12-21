@@ -96,6 +96,9 @@ PUBLIC_API_FALLBACK_TIMEOUT_SECS: tuple[float, float] = (5.0, 60.0)
 
 logger = logging.getLogger(__name__)
 _T = TypeVar("_T")
+_ConnectorResponse = TypeVar(
+    "_ConnectorResponse", models.SourceResponse, models.DestinationResponse
+)
 
 
 DEV_NULL_DESTINATION_DEFINITION_ID = "a7bcc9d8-13b3-4e49-b80d-d020b90045e3"
@@ -225,21 +228,22 @@ def _wrap_sdk_error(
     """
     sdk_context = _get_sdk_error_context(error)
     problem = parse_cloud_error(error.status_code, error_response_body(error))
-    merged_context = {
-        **(base_context or {}),
-        **sdk_context,
-        "problem_type": problem.slug,
-    }
+    return _cloud_error_from_problem(problem, {**(base_context or {}), **sdk_context})
+
+
+def _cloud_error_from_problem(
+    problem: CloudErrorInfo, context: dict[str, Any]
+) -> AirbyteCloudError:
     if problem.is_actor_not_ready:
         error_type = AirbyteConnectorNotReadyError
-    elif error.status_code in {HTTPStatus.FORBIDDEN, HTTPStatus.NOT_FOUND}:
+    elif problem.status_code in {HTTPStatus.FORBIDDEN, HTTPStatus.NOT_FOUND}:
         error_type = AirbyteMissingResourceError
     else:
         error_type = AirbyteCloudError
     return error_type(
         message=problem.message,
         guidance=cloud_error_guidance(problem, for_mcp=is_mcp_mode()),
-        context=merged_context,
+        context={**context, "problem_type": problem.slug},
     )
 
 
@@ -343,24 +347,11 @@ def get_airbyte_server_instance(
     Raises:
         AirbyteLibInputError: If authentication parameters are invalid.
     """
-    # Guard: must provide either bearer token OR both client credentials
-    if bearer_token is None and (client_id is None or client_secret is None):
-        raise AirbyteLibInputError(
-            message="No authentication credentials provided.",
-            guidance="Provide either client_id and client_secret, or bearer_token.",
-        )
-
-    # Guard: cannot provide both auth methods
-    if bearer_token is not None and (client_id is not None or client_secret is not None):
-        raise AirbyteLibInputError(
-            message="Cannot use both client credentials and bearer token authentication.",
-            guidance="Provide either client_id and client_secret, or bearer_token, but not both.",
-        )
+    _validate_cloud_auth(client_id, client_secret, bearer_token)
 
     client = requests.Session()
     client.headers[AIRBYTE_CLOUD_ANALYTIC_SOURCE_HEADER] = get_cloud_api_analytic_source()
 
-    # Option 1: Bearer token authentication
     if bearer_token is not None:
         return airbyte_api.AirbyteAPI(
             security=models.Security(
@@ -369,8 +360,6 @@ def get_airbyte_server_instance(
             server_url=api_root,
             client=client,
         )
-
-    # Option 2: Client credentials flow (guaranteed non-None by first guard)
 
     return airbyte_api.AirbyteAPI(
         security=models.Security(
@@ -384,6 +373,24 @@ def get_airbyte_server_instance(
         server_url=api_root,
         client=client,
     )
+
+
+def _validate_cloud_auth(
+    client_id: SecretString | None,
+    client_secret: SecretString | None,
+    bearer_token: SecretString | None,
+) -> None:
+    if bearer_token is None and (client_id is None or client_secret is None):
+        raise AirbyteLibInputError(
+            message="No authentication credentials provided.",
+            guidance="Provide either client_id and client_secret, or bearer_token.",
+        )
+
+    if bearer_token is not None and (client_id is not None or client_secret is not None):
+        raise AirbyteLibInputError(
+            message="Cannot use both client credentials and bearer token authentication.",
+            guidance="Provide either client_id and client_secret, or bearer_token, but not both.",
+        )
 
 
 # Get workspace
@@ -804,59 +811,18 @@ def list_sources(
     limit: int | None = None,
 ) -> list[models.SourceResponse]:
     """List sources."""
-    if name is not None and name_filter:
-        raise AirbyteLibInputError(message="You can provide name or name_filter, but not both.")
-    _validate_pagination_params(limit=limit)
-    name_filter = (lambda n: n == name) if name is not None else name_filter or (lambda _: True)
-
-    _ = workspace_id  # Not used (yet)
-    airbyte_instance: airbyte_api.AirbyteAPI = get_airbyte_server_instance(
+    return _list_connector_responses(
+        workspace_id,
+        path="/sources",
+        decode=_decode_source_response,
+        api_root=api_root,
         client_id=client_id,
         client_secret=client_secret,
         bearer_token=bearer_token,
-        api_root=api_root,
+        name=name,
+        name_filter=name_filter,
+        limit=limit,
     )
-    result: list[models.SourceResponse] = []
-    current_offset = 0
-    remaining = limit
-    base_context = {"workspace_id": workspace_id, "api_root": api_root}
-    while remaining is None or remaining > 0:
-        try:
-            response: api.ListSourcesResponse = airbyte_instance.sources.list_sources(
-                api.ListSourcesRequest(
-                    workspace_ids=[workspace_id],
-                    offset=current_offset,
-                    limit=PAGE_SIZE,
-                ),
-            )
-        except SDKError as e:
-            raise _wrap_sdk_error(e, base_context) from e
-
-        if not status_ok(response.status_code):
-            raise AirbyteCloudError(
-                context={
-                    "workspace_id": workspace_id,
-                    "request_url": response.raw_response.url,
-                    "status_code": response.status_code,
-                },
-            )
-        assert response.sources_response is not None
-        page_data = response.sources_response.data
-        if not page_data:
-            break
-
-        matching_sources = [source for source in page_data if name_filter(source.name)]
-        page_results = matching_sources if remaining is None else matching_sources[:remaining]
-        result += page_results
-        if remaining is not None:
-            remaining -= len(page_results)
-
-        if not response.sources_response.next:
-            break
-
-        current_offset += len(page_data)
-
-    return result
 
 
 def list_destinations(
@@ -871,58 +837,72 @@ def list_destinations(
     limit: int | None = None,
 ) -> list[models.DestinationResponse]:
     """List destinations."""
+    return _list_connector_responses(
+        workspace_id,
+        path="/destinations",
+        decode=_decode_destination_response,
+        api_root=api_root,
+        client_id=client_id,
+        client_secret=client_secret,
+        bearer_token=bearer_token,
+        name=name,
+        name_filter=name_filter,
+        limit=limit,
+    )
+
+
+def _list_connector_responses(  # noqa: PLR0913
+    workspace_id: str,
+    *,
+    path: str,
+    decode: Callable[[dict[str, Any]], _ConnectorResponse],
+    api_root: str,
+    client_id: SecretString | None,
+    client_secret: SecretString | None,
+    bearer_token: SecretString | None,
+    name: str | None,
+    name_filter: Callable[[str], bool] | None,
+    limit: int | None,
+) -> list[_ConnectorResponse]:
     if name is not None and name_filter:
         raise AirbyteLibInputError(message="You can provide name or name_filter, but not both.")
     _validate_pagination_params(limit=limit)
     name_filter = (lambda n: n == name) if name is not None else name_filter or (lambda _: True)
+    _validate_cloud_auth(client_id, client_secret, bearer_token)
+    if bearer_token is None and client_id is not None and client_secret is not None:
+        bearer_token = get_bearer_token(
+            client_id=client_id,
+            client_secret=client_secret,
+            api_root=api_root,
+            timeout=PUBLIC_API_FALLBACK_TIMEOUT_SECS,
+        )
+        client_id = client_secret = None
 
-    _ = workspace_id  # Not used (yet)
-    airbyte_instance = get_airbyte_server_instance(
-        client_id=client_id,
-        client_secret=client_secret,
-        bearer_token=bearer_token,
-        api_root=api_root,
-    )
-    result: list[models.DestinationResponse] = []
+    result: list[_ConnectorResponse] = []
     current_offset = 0
     remaining = limit
     base_context = {"workspace_id": workspace_id, "api_root": api_root}
     while remaining is None or remaining > 0:
-        try:
-            response = airbyte_instance.destinations.list_destinations(
-                api.ListDestinationsRequest(
-                    workspace_ids=[workspace_id],
-                    offset=current_offset,
-                    limit=PAGE_SIZE,
-                ),
-            )
-        except SDKError as e:
-            raise _wrap_sdk_error(e, base_context) from e
-
-        if not status_ok(response.status_code):
-            raise AirbyteCloudError(
-                context={
-                    "workspace_id": workspace_id,
-                    "request_url": response.raw_response.url,
-                    "status_code": response.status_code,
-                },
-            )
-        assert response.destinations_response is not None
-        page_data = response.destinations_response.data
+        response = _get_public_api_json(
+            api_root=api_root,
+            path=path,
+            params={"workspaceIds": workspace_id, "offset": current_offset, "limit": PAGE_SIZE},
+            client_id=client_id,
+            client_secret=client_secret,
+            bearer_token=bearer_token,
+            error_context=base_context,
+        )
+        page_data = response["data"]
         if not page_data:
             break
 
-        matching_destinations = [
-            destination for destination in page_data if name_filter(destination.name)
-        ]
-        page_results = (
-            matching_destinations if remaining is None else matching_destinations[:remaining]
-        )
+        matches = [item for item in page_data if name_filter(item["name"])]
+        page_results = [decode(item) for item in matches[:remaining]]
         result += page_results
         if remaining is not None:
             remaining -= len(page_results)
 
-        if not response.destinations_response.next:
+        if not response.get("next"):
             break
 
         current_offset += len(page_data)
@@ -1427,38 +1407,16 @@ def get_source(
     Secrets in the returned configuration are redacted by the API.
     """
     validate_resource_id(source_id, parameter="source_id")
-    airbyte_instance = get_airbyte_server_instance(
+    raw = _get_public_api_json(
+        api_root=api_root,
+        path=f"/sources/{source_id}",
+        params=None,
         client_id=client_id,
         client_secret=client_secret,
         bearer_token=bearer_token,
-        api_root=api_root,
+        error_context={"source_id": source_id, "api_root": api_root},
     )
-    base_context = {"source_id": source_id, "api_root": api_root}
-    try:
-        response = airbyte_instance.sources.get_source(
-            api.GetSourceRequest(
-                source_id=source_id,
-            ),
-        )
-    except SDKError as e:
-        raise _wrap_sdk_error(e, base_context) from e
-
-    if status_ok(response.status_code) and response.source_response:
-        raw_response: dict[str, Any] = json.loads(response.raw_response.text)
-        source = response.source_response
-        config = raw_response.get("configuration") or {}
-        source.configuration = config  # pyrefly: ignore[bad-assignment]  # Raw config.
-        return source
-
-    raise AirbyteMissingResourceError(
-        resource_name_or_id=source_id,
-        resource_type="source",
-        log_text=response.raw_response.text,
-        context={
-            "request_url": response.raw_response.url,
-            "status_code": response.status_code,
-        },
-    )
+    return _decode_source_response(raw)
 
 
 def delete_source(
@@ -1688,37 +1646,48 @@ def get_destination(
     Secrets in the returned configuration are redacted by the API.
     """
     validate_resource_id(destination_id, parameter="destination_id")
-    airbyte_instance = get_airbyte_server_instance(
+    raw = _get_public_api_json(
+        api_root=api_root,
+        path=f"/destinations/{destination_id}",
+        params=None,
         client_id=client_id,
         client_secret=client_secret,
         bearer_token=bearer_token,
-        api_root=api_root,
+        error_context={"destination_id": destination_id, "api_root": api_root},
     )
-    base_context = {"destination_id": destination_id, "api_root": api_root}
-    try:
-        response = airbyte_instance.destinations.get_destination(
-            api.GetDestinationRequest(
-                destination_id=destination_id,
-            ),
-        )
-    except SDKError as e:
-        raise _wrap_sdk_error(e, base_context) from e
+    return _decode_destination_response(raw)
 
-    if status_ok(response.status_code) and response.destination_response:
-        raw_response: dict[str, Any] = json.loads(response.raw_response.text)
-        response.destination_response.configuration = (
-            raw_response.get("configuration") or {}  # pyrefly: ignore[bad-assignment]
-        )
-        return response.destination_response
 
-    raise AirbyteMissingResourceError(
-        resource_name_or_id=destination_id,
-        resource_type="destination",
-        log_text=response.raw_response.text,
-        context={
-            "request_url": response.raw_response.url,
-            "status_code": response.status_code,
-        },
+def _connector_response_fields(raw: dict[str, Any]) -> dict[str, Any]:
+    """Map shared fields without validating the connector-specific configuration."""
+    resource_allocation = raw.get("resourceAllocation")
+    return {
+        "configuration": raw.get("configuration") or {},
+        "created_at": raw["createdAt"],
+        "definition_id": raw["definitionId"],
+        "name": raw["name"],
+        "workspace_id": raw["workspaceId"],
+        "resource_allocation": (
+            models.ScopedResourceRequirements.from_dict(resource_allocation)
+            if resource_allocation is not None
+            else None
+        ),
+    }
+
+
+def _decode_source_response(raw: dict[str, Any]) -> models.SourceResponse:
+    return models.SourceResponse(
+        source_id=raw["sourceId"],
+        source_type=raw["sourceType"],
+        **_connector_response_fields(raw),
+    )
+
+
+def _decode_destination_response(raw: dict[str, Any]) -> models.DestinationResponse:
+    return models.DestinationResponse(
+        destination_id=raw["destinationId"],
+        destination_type=raw["destinationType"],
+        **_connector_response_fields(raw),
     )
 
 
@@ -2683,8 +2652,11 @@ def _get_public_api_json(
     client_id: SecretString | None,
     client_secret: SecretString | None,
     bearer_token: SecretString | None,
+    error_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Get raw JSON from the Public API."""
+    if error_context is not None:
+        _validate_cloud_auth(client_id, client_secret, bearer_token)
     full_url = api_root.rstrip("/") + path
     response = requests.get(
         full_url,
@@ -2703,6 +2675,18 @@ def _get_public_api_json(
             response.raise_for_status()
         except requests.HTTPError as ex:
             problem = parse_cloud_error(response.status_code, decode_cloud_error_body(response))
+            if error_context is not None:
+                raise _cloud_error_from_problem(
+                    problem,
+                    {
+                        **error_context,
+                        "status_code": response.status_code,
+                        "error_message": str(ex),
+                        "request_url": str(response.request.url),
+                        "request_method": response.request.method,
+                        "response_content_type": response.headers.get("content-type"),
+                    },
+                ) from ex
             message = problem.message
             guidance = cloud_error_guidance(problem, for_mcp=is_mcp_mode())
             error_context = {

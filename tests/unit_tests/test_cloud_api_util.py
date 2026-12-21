@@ -42,6 +42,7 @@ SOURCE_ID = "33333333-3333-4333-8333-333333333333"
 DESTINATION_ID = "44444444-4444-4444-8444-444444444444"
 DEFINITION_ID = "55555555-5555-4555-8555-555555555555"
 CONNECTOR_ID = "66666666-6666-4666-8666-666666666666"
+_CONNECTOR_API_ROOT = "https://api.airbyte.com/v1"
 
 
 @pytest.mark.parametrize("stream_names", [["orders"], []])
@@ -2616,19 +2617,6 @@ def test_get_bearer_token_sends_analytic_source_header(
     assert headers[meta.AIRBYTE_CLOUD_ANALYTIC_SOURCE_HEADER] == "pyairbyte"
 
 
-def _sdk_404_error(resource_type: str) -> SDKError:
-    """Create an SDKError like the Speakeasy SDK raises on a 404."""
-    raw_response = requests.Response()
-    raw_response.status_code = 404
-    raw_response.url = "https://api.airbyte.com/v1/connectors/connector-id"
-    return SDKError(
-        "API error occurred: Status 404",
-        404,
-        f'{{"resourceType":"{resource_type}"}}',
-        raw_response,
-    )
-
-
 def _sdk_status_error(status_code: int) -> SDKError:
     """Create an SDKError like the Speakeasy SDK raises on a non-2xx status."""
     raw_response = requests.Response()
@@ -2926,83 +2914,47 @@ def test_create_connection_non_400_sdk_errors_keep_status_context(
         pytest.param(403, id="source_403"),
     ],
 )
-def test_get_connector_falls_back_to_destination(
-    monkeypatch: pytest.MonkeyPatch,
-    source_status: int,
-) -> None:
+@responses.activate
+def test_get_connector_falls_back_to_destination(source_status: int) -> None:
     """A bare destination ID must still resolve when the source lookup 404s or 403s."""
-    raw_response = requests.Response()
-    raw_response.status_code = 200
-    raw_response.url = f"https://api.airbyte.com/v1/destinations/{DESTINATION_ID}"
-    raw_response._content = (
-        b'{"destinationId":"dest-id","name":"dest",'
-        b'"destinationType":"duckdb","workspaceId":"ws"}'
+    responses.get(
+        f"{_CONNECTOR_API_ROOT}/sources/{DESTINATION_ID}", status=source_status
     )
-    destination_response = models.DestinationResponse(
-        configuration=models.DestinationDuckdb(destination_path="/tmp/test.duckdb"),
-        created_at=0,
-        definition_id=DEFINITION_ID,
-        destination_id=DESTINATION_ID,
-        destination_type="duckdb",
-        name="dest",
-        workspace_id="ws",
-    )
-    airbyte_instance = SimpleNamespace(
-        sources=SimpleNamespace(
-            get_source=Mock(side_effect=_sdk_status_error(source_status)),
-        ),
-        destinations=SimpleNamespace(
-            get_destination=Mock(
-                return_value=api.GetDestinationResponse(
-                    content_type="application/json",
-                    status_code=200,
-                    raw_response=raw_response,
-                    destination_response=destination_response,
-                ),
-            ),
-        ),
-    )
-    monkeypatch.setattr(
-        api_util,
-        "get_airbyte_server_instance",
-        lambda **_: airbyte_instance,
+    responses.get(
+        f"{_CONNECTOR_API_ROOT}/destinations/{DESTINATION_ID}",
+        json={
+            "configuration": {"destination_path": "/tmp/test.duckdb"},
+            "createdAt": 0,
+            "definitionId": DEFINITION_ID,
+            "destinationId": DESTINATION_ID,
+            "destinationType": "duckdb",
+            "name": "dest",
+            "workspaceId": WORKSPACE_ID,
+        },
     )
 
     connector_type, response = api_util.get_connector(
         DESTINATION_ID,
-        api_root="https://api.airbyte.com/v1",
+        api_root=_CONNECTOR_API_ROOT,
         client_id=None,
         client_secret=None,
         bearer_token=SecretString("token"),
     )
 
     assert connector_type is ConnectorType.DESTINATION
-    assert response is destination_response
+    assert isinstance(response, models.DestinationResponse)
+    assert response.destination_id == DESTINATION_ID
 
 
-def test_get_connector_raises_missing_resource_when_neither_found(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    airbyte_instance = SimpleNamespace(
-        sources=SimpleNamespace(
-            get_source=Mock(side_effect=_sdk_404_error("SOURCE_CONNECTION")),
-        ),
-        destinations=SimpleNamespace(
-            get_destination=Mock(
-                side_effect=_sdk_404_error("DESTINATION_CONNECTION"),
-            ),
-        ),
-    )
-    monkeypatch.setattr(
-        api_util,
-        "get_airbyte_server_instance",
-        lambda **_: airbyte_instance,
-    )
+@responses.activate
+def test_get_connector_raises_missing_resource_when_neither_found() -> None:
+    responses.get(f"{_CONNECTOR_API_ROOT}/sources/{CONNECTOR_ID}", status=404)
+    responses.get(f"{_CONNECTOR_API_ROOT}/destinations/{CONNECTOR_ID}", status=404)
 
     with pytest.raises(AirbyteMissingResourceError):
         api_util.get_connector(
             CONNECTOR_ID,
-            api_root="https://api.airbyte.com/v1",
+            api_root=_CONNECTOR_API_ROOT,
             client_id=None,
             client_secret=None,
             bearer_token=SecretString("token"),
@@ -3029,30 +2981,24 @@ def test_get_connector_raises_missing_resource_when_neither_found(
         pytest.param(500, None, 500, False, id="server_error_does_not_fall_back"),
     ],
 )
+@responses.activate
 def test_get_connector_error_fallback(
-    monkeypatch: pytest.MonkeyPatch,
     source_status: int,
     destination_status: int | None,
     expected_status: int,
     expect_destination_call: bool,
 ) -> None:
-    get_destination = Mock(
-        side_effect=_sdk_status_error(destination_status or 200),
-    )
-    airbyte_instance = SimpleNamespace(
-        sources=SimpleNamespace(
-            get_source=Mock(side_effect=_sdk_status_error(source_status)),
-        ),
-        destinations=SimpleNamespace(get_destination=get_destination),
-    )
-    monkeypatch.setattr(
-        api_util, "get_airbyte_server_instance", lambda **_: airbyte_instance
-    )
+    responses.get(f"{_CONNECTOR_API_ROOT}/sources/{CONNECTOR_ID}", status=source_status)
+    if destination_status is not None:
+        responses.get(
+            f"{_CONNECTOR_API_ROOT}/destinations/{CONNECTOR_ID}",
+            status=destination_status,
+        )
 
     with pytest.raises(AirbyteCloudError) as exc_info:
         api_util.get_connector(
             CONNECTOR_ID,
-            api_root="https://api.airbyte.com/v1",
+            api_root=_CONNECTOR_API_ROOT,
             client_id=None,
             client_secret=None,
             bearer_token=SecretString("token"),
@@ -3061,71 +3007,45 @@ def test_get_connector_error_fallback(
     context = exc_info.value.context or {}
     assert context["status_code"] == expected_status
     assert ("source_id" in context) is (expected_status == source_status)
-    assert get_destination.called is expect_destination_call
+    assert (len(responses.calls) == 2) is expect_destination_call
 
 
-def test_get_connector_does_not_fall_back_on_non_raised_5xx_response(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A 5xx the SDK returns instead of raising is not read as "maybe a destination"."""
-    get_destination = Mock()
-    airbyte_instance = SimpleNamespace(
-        sources=SimpleNamespace(
-            get_source=Mock(
-                return_value=SimpleNamespace(
-                    status_code=500,
-                    source_response=None,
-                    raw_response=SimpleNamespace(text="boom", url="https://api"),
-                ),
-            ),
-        ),
-        destinations=SimpleNamespace(get_destination=get_destination),
-    )
-    monkeypatch.setattr(
-        api_util, "get_airbyte_server_instance", lambda **_: airbyte_instance
-    )
+@responses.activate
+def test_get_connector_does_not_fall_back_on_http_5xx_response() -> None:
+    """A server error does not imply the connector might be a destination."""
+    responses.get(f"{_CONNECTOR_API_ROOT}/sources/{CONNECTOR_ID}", status=500)
 
-    with pytest.raises(AirbyteMissingResourceError) as exc_info:
+    with pytest.raises(AirbyteCloudError) as exc_info:
         api_util.get_connector(
             CONNECTOR_ID,
-            api_root="https://api.airbyte.com/v1",
+            api_root=_CONNECTOR_API_ROOT,
             client_id=None,
             client_secret=None,
             bearer_token=SecretString("token"),
         )
 
     assert (exc_info.value.context or {})["status_code"] == 500
-    get_destination.assert_not_called()
+    assert len(responses.calls) == 1
 
 
-def test_get_source_reraises_non_404_sdk_error_as_airbyte_error(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    raw_response = requests.Response()
-    raw_response.status_code = 500
-    raw_response.url = f"https://api.airbyte.com/v1/sources/{SOURCE_ID}"
-    error = SDKError(
-        "API error occurred: Status 500", 500, "response body", raw_response
-    )
-    airbyte_instance = SimpleNamespace(
-        sources=SimpleNamespace(get_source=Mock(side_effect=error)),
-    )
-    monkeypatch.setattr(
-        api_util,
-        "get_airbyte_server_instance",
-        lambda **_: airbyte_instance,
-    )
+@responses.activate
+def test_get_source_reraises_non_404_http_error_as_airbyte_error() -> None:
+    url = f"{_CONNECTOR_API_ROOT}/sources/{SOURCE_ID}"
+    responses.get(url, status=500, json={"detail": "Cloud failure"})
 
-    with pytest.raises(AirbyteCloudError) as exc_info:
+    with pytest.raises(AirbyteCloudError, match="Cloud failure") as exc_info:
         api_util.get_source(
             SOURCE_ID,
-            api_root="https://api.airbyte.com/v1",
+            api_root=_CONNECTOR_API_ROOT,
             client_id=None,
             client_secret=None,
             bearer_token=SecretString("token"),
         )
 
     assert type(exc_info.value) is AirbyteCloudError
+    assert exc_info.value.context["source_id"] == SOURCE_ID
+    assert exc_info.value.context["request_url"] == url
+    assert exc_info.value.context["request_method"] == "GET"
 
 
 _INTERNAL_MARKER = "INTERNAL_MARKER select x from y"

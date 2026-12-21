@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import warnings
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import Mock
@@ -15,6 +16,7 @@ from airbyte.cloud.connectors import CloudDestination, CloudSource
 from airbyte.cloud.models import CloudDestinationInfo, CloudSourceInfo
 from airbyte.cloud.sync_results import SyncResult
 from airbyte.secrets.base import SecretString
+from airbyte_api import models
 
 
 API_ROOT = "https://api.airbyte.test/api/public/v1"
@@ -34,6 +36,135 @@ FULL_CONFIGURATION = {
     "dataset_location": "US",
     "extra_unknown": 1,
 }
+
+
+@pytest.mark.parametrize(
+    ("kind", "connector_type", "configuration"),
+    [
+        pytest.param(
+            "source",
+            "google-sheets",
+            {
+                "credentials": {
+                    "auth_type": "Client",
+                    "client_id": "**********",
+                    "access_token": "**********",
+                    "client_secret": "**********",
+                },
+            },
+            id="source-client",
+        ),
+        pytest.param(
+            "source",
+            "salesforce",
+            {
+                "credentials": {
+                    "auth_method": "oauth2.0",
+                    "client_id": "**********",
+                    "access_token": "**********",
+                    "client_secret": "**********",
+                },
+            },
+            id="source-oauth",
+        ),
+        pytest.param(
+            "source",
+            "tiktok-marketing",
+            {
+                "credentials": {
+                    "app_id": "**********",
+                    "secret": "**********",
+                    "auth_type": "oauth2.0",
+                    "access_token": "**********",
+                    "advertiser_id": "12345",
+                },
+            },
+            id="source-tiktok",
+        ),
+        pytest.param(
+            "destination",
+            "google-sheets",
+            {
+                "spreadsheet_id": "fixture",
+                "credentials": {
+                    "auth_type": "oauth2.0",
+                    "client_id": "**********",
+                    "client_secret": "**********",
+                },
+            },
+            id="destination-oauth",
+        ),
+    ],
+)
+@responses.activate
+def test_connector_reads_preserve_config_without_sdk_union_warnings(
+    kind: str,
+    connector_type: str,
+    configuration: dict[str, Any],
+) -> None:
+    if kind == "source":
+        connector_id = SOURCE_ID
+        get_connector = _get_source
+        list_connectors = api_util.list_sources
+        response_type = models.SourceResponse
+    else:
+        connector_id = DESTINATION_ID
+        get_connector = _get_destination
+        list_connectors = api_util.list_destinations
+        response_type = models.DestinationResponse
+
+    configuration = {**configuration, "unknown_field": {"value": "preserved"}}
+    payload = {
+        f"{kind}Id": connector_id,
+        f"{kind}Type": connector_type,
+        "name": "matching",
+        "createdAt": 1,
+        "definitionId": DEFINITION_ID,
+        "workspaceId": WORKSPACE_ID,
+        "resourceAllocation": {"jobSpecific": []},
+        "configuration": configuration,
+    }
+    endpoint = f"{API_ROOT}/{kind}s"
+    responses.get(f"{endpoint}/{connector_id}", json=payload)
+    for offset, data in enumerate((
+        [{**payload, "name": "filtered"}],
+        [payload, payload],
+    )):
+        responses.get(
+            endpoint,
+            json={"data": data, "next": f"{endpoint}?offset={offset + len(data)}"},
+            match=[
+                responses.matchers.query_param_matcher({
+                    "limit": str(api_util.PAGE_SIZE),
+                    "offset": str(offset),
+                    "workspaceIds": WORKSPACE_ID,
+                }),
+            ],
+        )
+
+    with warnings.catch_warnings(record=True) as emitted:
+        warnings.simplefilter("always")
+        detail = get_connector()
+        listed = list_connectors(
+            WORKSPACE_ID,
+            api_root=API_ROOT,
+            client_id=None,
+            client_secret=None,
+            bearer_token=TOKEN,
+            name_filter=lambda name: name == "matching",
+            limit=1,
+        )
+
+    assert not [
+        warning for warning in emitted if "Failed to decode" in str(warning.message)
+    ]
+    assert isinstance(detail, response_type)
+    assert detail.configuration == configuration
+    assert detail.resource_allocation == models.ScopedResourceRequirements(
+        job_specific=[]
+    )
+    assert listed == [detail]
+    assert len(responses.calls) == 3
 
 
 def _register_destination_response(configuration: dict[str, Any]) -> None:
