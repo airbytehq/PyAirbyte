@@ -67,7 +67,7 @@ def test_shared_redirect_contract_fixture_hash() -> None:
     assert hashlib.sha256(
         _SHARED_CASES_PATH.read_bytes().replace(b"\r\n", b"\n")
     ).hexdigest() == (
-        "0922489918de9303c0b3ed54c13794b926c36e2891d19816f5a70793fa2fc933"
+        "97b87609d8913d97b9b44272a7c13b0f80a32affce6312ae1ee0b08a19c2209c"
     )
 
 
@@ -114,6 +114,7 @@ def test_complete_form() -> None:
     assert "_airbyte-mcp.example.com" in comment
     assert "https://github.com/airbytehq/PyAirbyte/issues/123" in comment
     assert "Comment `/verify` when the record is live" in comment
+    assert "It is not bound to the redirect URL list." in comment
 
 
 def test_missing_section() -> None:
@@ -387,14 +388,38 @@ def test_idn_domain_uses_ascii_form() -> None:
     assert request.domain == "xn--bcher-kva.example"
 
 
-def test_documentation_link_requires_https() -> None:
+@pytest.mark.parametrize(
+    "link",
+    [
+        "http://example.com/mcp",
+        "https://localhost/mcp",
+        "https://a.localhost/mcp",
+        "https://127.0.0.1/mcp",
+        "https://127.0x1/mcp",
+        "https://[::1]/mcp",
+        "https://user:password@example.com/mcp",
+        "https://@example.com/mcp",
+        "https://example.com:443/mcp",
+        "https://example.com:/mcp",
+    ],
+)
+def test_documentation_link_requires_public_https_hostname(link: str) -> None:
     request, errors = verification.check(
-        _body({**VALID_FORM, "Public documentation link": "http://example.com/mcp"}),
+        _body({**VALID_FORM, "Public documentation link": link}),
         123,
     )
 
     assert request is None
     assert errors[0].startswith("**Public documentation link:**")
+
+
+@pytest.mark.parametrize(
+    "domain", ["127.1", "0177.00.00.01", "127.0x1", "127.0x", "name.09"]
+)
+def test_numeric_last_label_rejected_for_callback_and_domain(domain: str) -> None:
+    assert not verification._is_hostname(domain)
+    with pytest.raises(ValueError, match="hostname"):
+        verification.canonical_uri(f"https://{domain}/cb", domain)
 
 
 def test_check_writes_file_and_github_output(

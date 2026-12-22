@@ -69,6 +69,7 @@ FORM_FIELDS = (
     "Public documentation link",
 )
 HOST_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+NUMERIC_HOST_LABEL = re.compile(r"(?:[0-9]+|0x[0-9a-f]*)", re.IGNORECASE)
 URI_PATH = re.compile(r"/[a-zA-Z0-9/._~-]*")
 CONTROL = r"\x00-\x1f\x7f-\x9f"
 LINK_FORBIDDEN = re.compile(rf"[\s\\{CONTROL}]")
@@ -100,21 +101,13 @@ class Request:
         return tuple(dict.fromkeys(urlsplit(uri).netloc for uri in self.uris))
 
 
-def _is_ip_address(value: str) -> bool:
-    try:
-        ipaddress.ip_address(value)
-    except ValueError:
-        return False
-    return True
-
-
 def _is_hostname(value: str, *, minimum_labels: int = 2) -> bool:
     labels = value.split(".")
     return (
         len(value) <= MAX_HOST_LENGTH
         and len(labels) >= minimum_labels
         and all(HOST_LABEL.fullmatch(label) for label in labels)
-        and not _is_ip_address(value)
+        and not NUMERIC_HOST_LABEL.fullmatch(labels[-1])
     )
 
 
@@ -166,17 +159,17 @@ def _valid_https_link(value: str) -> bool:
     try:
         parsed = urlsplit(value)
         host = parsed.hostname
-        port = parsed.port
-        if not host or parsed.scheme != "https" or port == 0:
+        if not host or parsed.scheme != "https" or ":" in parsed.netloc or "@" in parsed.netloc:
             return False
         ascii_host = host.encode("idna").decode().removesuffix(".")
     except (UnicodeError, ValueError):
         return False
-    return _is_ip_address(ascii_host) or _is_hostname(ascii_host, minimum_labels=1)
+    return _is_hostname(ascii_host) and not ascii_host.endswith(".localhost")
 
 
 def canonical_uri(uri: str, domain: str) -> str:
     """Validate a callback URL and lowercase its hostname."""
+    # URL rules live on main and release-candidate/v1. Update the shared case file on both.
     if len(uri) > MAX_URI_LENGTH:
         raise ValueError(f"Use at most {MAX_URI_LENGTH} characters.")
     if not uri.startswith("https://"):
@@ -255,7 +248,10 @@ def check(body: str, issue: int) -> tuple[Request | None, list[str]]:
         errors.extend(uri_errors)
     docs_link = fields.get("Public documentation link")
     if docs_link is not None and not _valid_https_link(docs_link):
-        errors.append("**Public documentation link:** Enter a valid HTTPS URL.")
+        errors.append(
+            "**Public documentation link:** Use an HTTPS URL with a public DNS hostname "
+            "and no credentials or explicit port."
+        )
     return (None, errors) if errors else (Request(issue, domain, uris), [])
 
 
@@ -266,7 +262,8 @@ def pending_comment(request: Request) -> str:
         "### Add a DNS record to verify your domain\n\n"
         f"Add a **TXT** record at `{request.record_name}` with this exact value:\n\n"
         f"```text\n{request.record_value}\n```\n\n"
-        "This record proves control of the domain and its subdomains for this request only. "
+        "This record proves domain-wide control for this request, including subdomains. "
+        "It is not bound to the redirect URL list. "
         "Leave it in place while the URLs are listed. Airbyte rechecks it weekly; "
         "deleting it withdraws the listing.\n\n"
         f"Airbyte will verify these redirect URLs:\n\n```text\n{uris}\n```\n\n"

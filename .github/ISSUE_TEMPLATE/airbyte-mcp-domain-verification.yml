@@ -10,8 +10,11 @@ body:
         Being unlisted never blocks login.
 
         This issue is public. After submitting, you'll receive
-        instructions to add a DNS TXT record and request verification. An Airbyte maintainer reviews
-        verified requests before adding the URLs to the trusted list.
+        instructions to add a DNS TXT record and request verification. The record proves control
+        of the domain for this request; it is not bound to the redirect URL list.
+        An Airbyte maintainer must confirm each callback in the vendor's official documentation.
+        The domain-verified label is a hint, not approval: a successful Domain verified comment
+        must match the current request.
 
         On issues with more than 1,000 comments, the workflow may refuse the author's `/verify`
         if it cannot confirm the attempt count, and a body edit clears the verification label if
@@ -44,6 +47,6 @@ body:
     id: docs-link
     attributes:
       label: Public documentation link
-      description: Link to your documentation for this MCP client or Airbyte integration.
+      description: Use an HTTPS link on a public DNS hostname, without credentials or a port.
     validations:
       required: true
