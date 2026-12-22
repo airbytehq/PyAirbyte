@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run --locked --script --python 3.13
 # /// script
 # requires-python = ">=3.11,<3.14"
-# dependencies = ["dnspython>=2.9.2,<3.0"]
+# dependencies = ["dnspython>=2.9.2,<3.0", "pydantic>=2.0,<3.0"]
 # ///
 # Copyright (c) 2026 Airbyte, Inc., all rights reserved.
 """Check requests to list trusted Airbyte MCP redirect URLs."""
@@ -19,6 +19,7 @@ import ssl
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 import dns.exception
@@ -30,6 +31,10 @@ import dns.rcode
 import dns.rdataclass
 import dns.rdatatype
 import dns.resolver
+
+
+if TYPE_CHECKING:
+    from airbyte_mcp_trusted_list import VerifiedEntry
 
 
 MAX_URIS = 10
@@ -491,21 +496,25 @@ def verify(request: Request) -> list[str]:
         return [f"Verification did not finish within {REQUEST_TIMEOUT} seconds."]
 
 
-def _verified_comment(request: Request, body_hash: str) -> str:
-    entries = json.dumps(
+def _verified_entries(request: Request) -> str:
+    return json.dumps(
         [
             {"uri": uri, "verified_domain": request.domain, "issue_number": request.issue}
             for uri in request.uris
         ],
         indent=2,
     )
+
+
+def _verified_comment(request: Request, body_hash: str) -> str:
     return (
         "### Domain verified\n\n"
         f"Verified domain: `{request.domain}`\n\n"
         f"Checked issue body SHA-256: `{body_hash}`\n\n"
-        f"Reviewer: assess whether `{request.domain}` belongs to the company or app. "
-        "If approved, append these objects to the trusted redirect list's `verified` array:\n\n"
-        f"```json\n{entries}\n```\n\n"
+        "If the issue author requested this check, the workflow can open a draft listing PR. "
+        "A maintainer must confirm each callback in the vendor's official documentation "
+        "before approving.\n\n"
+        f"```json\n{_verified_entries(request)}\n```\n\n"
         "Leave the TXT record in place while the URLs are listed. Airbyte rechecks it weekly.\n"
     )
 
@@ -531,20 +540,69 @@ def _write_result(result: str, comment: str, comment_file: Path) -> None:
             output_file.write(f"result={result}\n")
 
 
-def main() -> None:
-    """Handle the command-line request."""
-    parser = argparse.ArgumentParser(description=__doc__)
-    commands = parser.add_subparsers(dest="command", required=True)
-    for command, help_text in (
-        ("check", "Validate a request without contacting the network."),
-        ("verify", "Verify DNS domain control and redirect host TLS certificates."),
-    ):
-        request_parser = commands.add_parser(command, help=help_text)
-        request_parser.add_argument("--issue-number", required=True, type=_positive_issue)
-        request_parser.add_argument("--body-file", required=True, type=Path)
-        request_parser.add_argument("--comment-file", required=True, type=Path)
-    args = parser.parse_args()
+def _listed_request(issue: int, entries: list[VerifiedEntry]) -> Request:
+    domain = entries[0].verified_domain
+    if not _is_hostname(domain) or any(entry.verified_domain != domain for entry in entries):
+        raise ValueError("Each issue must use one valid verification domain.")
+    uris = tuple(entry.uri for entry in entries)
+    if any(canonical_uri(uri, domain) != uri for uri in uris):
+        raise ValueError("Verified redirect URLs must be canonical.")
+    request = Request(issue, domain, uris)
+    if len(uris) > MAX_URIS:
+        raise ValueError(f"This issue has more than {MAX_URIS} redirect URIs.")
+    if len(request.hosts) > MAX_HOSTS:
+        raise ValueError(f"This issue has more than {MAX_HOSTS} redirect hosts.")
+    return request
 
+
+def _accepts_contract_entries(entries: list[object]) -> bool:
+    from airbyte_mcp_trusted_list import VerifiedEntry  # noqa: PLC0415
+
+    grouped: dict[int, list[VerifiedEntry]] = {}
+    try:
+        for data in entries:
+            entry = VerifiedEntry.model_validate(data)
+            if canonical_uri(entry.uri, entry.verified_domain) != entry.uri:
+                return False
+            grouped.setdefault(entry.issue_number, []).append(entry)
+        for issue, group in grouped.items():
+            _listed_request(issue, group)
+    except ValueError:
+        return False
+    return True
+
+
+def _check_contract(fixture: Path) -> None:
+    cases = json.loads(fixture.read_bytes())
+    for kind in ("verified_entries", "grouped_lists"):
+        for expected in (True, False):
+            section = f"{'valid' if expected else 'invalid'}_{kind}"
+            for case in cases[section]:
+                if _accepts_contract_entries(case["verified"]) != expected:
+                    raise ValueError(f"Redirect contract disagreement: {case['id']}.")
+
+
+def _prepare_addition(args: argparse.Namespace) -> None:
+    from airbyte_mcp_trusted_list import TrustedList, VerifiedEntry  # noqa: PLC0415
+
+    body = args.body_file.read_bytes()
+    request, _ = check(body.decode("utf-8"), args.issue_number)
+    if request is None or args.entries_file.read_bytes() != _verified_entries(request).encode():
+        raise ValueError("Verified redirect entries do not match the current request.")
+    args.comment_file.write_text(
+        _verified_comment(request, hashlib.sha256(body).hexdigest()), encoding="utf-8"
+    )
+    entries = [
+        VerifiedEntry.model_validate(entry) for entry in json.loads(_verified_entries(request))
+    ]
+    _listed_request(args.issue_number, entries)
+    trusted = TrustedList.read(args.list_file)
+    for issue, group in trusted.groups().items():
+        _listed_request(issue, group)
+    args.list_file.write_bytes(trusted.with_entries(args.issue_number, entries))
+
+
+def _run_request(args: argparse.Namespace) -> None:
     body = args.body_file.read_bytes()
     request, errors = check(body.decode("utf-8"), args.issue_number)
     if request is None:
@@ -554,11 +612,45 @@ def main() -> None:
     elif failures := verify(request):
         _write_result("not-verified", _not_verified_comment(failures), args.comment_file)
     else:
+        if args.entries_file:
+            args.entries_file.write_text(_verified_entries(request), encoding="utf-8")
         _write_result(
             "verified",
             _verified_comment(request, hashlib.sha256(body).hexdigest()),
             args.comment_file,
         )
+
+
+def main() -> None:
+    """Handle the command-line request."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for command, help_text in (
+        ("check", "Validate a request without contacting the network."),
+        ("verify", "Verify DNS domain control and redirect host TLS certificates."),
+        ("prepare-addition", "Validate verified entries and prepare a list addition offline."),
+    ):
+        request_parser = commands.add_parser(command, help=help_text)
+        request_parser.add_argument("--issue-number", required=True, type=_positive_issue)
+        request_parser.add_argument("--body-file", required=True, type=Path)
+        request_parser.add_argument("--comment-file", required=True, type=Path)
+        request_parser.add_argument(
+            "--entries-file", type=Path, required=command == "prepare-addition"
+        )
+        if command == "prepare-addition":
+            request_parser.add_argument("--list-file", required=True, type=Path)
+    contract = commands.add_parser("check-contract", help="Check shared redirect validation cases.")
+    contract.add_argument("--fixture", required=True, type=Path)
+    args = parser.parse_args()
+    try:
+        if args.command == "prepare-addition":
+            _prepare_addition(args)
+        elif args.command == "check-contract":
+            _check_contract(args.fixture)
+        else:
+            _run_request(args)
+    except (ValueError, OSError) as error:
+        parser.error(str(error))
 
 
 if __name__ == "__main__":

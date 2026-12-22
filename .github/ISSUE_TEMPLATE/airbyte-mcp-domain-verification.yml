@@ -12,6 +12,8 @@ body:
         This issue is public. After submitting, you'll receive
         instructions to add a DNS TXT record and request verification. The record proves control
         of the domain for this request; it is not bound to the redirect URL list.
+        When your `/verify` passes, the workflow opens a draft pull request to list the redirects.
+        Human review and approval are required before it can merge.
         An Airbyte maintainer must confirm each callback in the vendor's official documentation.
         The domain-verified label is a hint, not approval: a successful Domain verified comment
         must match the current request.
