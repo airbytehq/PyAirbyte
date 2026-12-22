@@ -147,8 +147,10 @@ def test_trusted_list_rejects_invalid_verified_entries(
     "payload",
     [
         '{"legacy":["cursor://client/cb"],"legacy":[],"verified":[]}',
-        '{"legacy":[],"verified":[{"uri":"https://example.com/cb",'
-        '"verified_domain":"example.com","issue_number":1,"issue_number":2}]}',
+        (
+            '{"legacy":[],"verified":[{"uri":"https://example.com/cb",'
+            + '"verified_domain":"example.com","issue_number":1,"issue_number":2}]}'
+        ),
     ],
 )
 def test_trusted_list_rejects_duplicate_json_keys(tmp_path: Path, payload: str) -> None:
