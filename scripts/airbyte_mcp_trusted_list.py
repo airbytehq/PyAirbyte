@@ -21,7 +21,7 @@ _MAX_URI_LENGTH = 2048
 _MAX_HOST_LENGTH = 253
 _MIN_DNS_LABELS = 2
 _DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
-_NUMERIC_HOST_LABEL = re.compile(r"(?:[0-9]+|0x[0-9a-f]*)", re.IGNORECASE)
+_NUMERIC_HOST_LABEL = re.compile(r"(?:[0-9]+|0x[0-9a-f]*)")
 _PATH = re.compile(r"/[a-zA-Z0-9/._~-]+")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
