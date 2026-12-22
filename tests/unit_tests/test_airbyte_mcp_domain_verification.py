@@ -108,6 +108,7 @@ def test_complete_form() -> None:
     assert "_airbyte-mcp.example.com" in comment
     assert "https://github.com/airbytehq/PyAirbyte/issues/123" in comment
     assert "Comment `/verify` when the record is live" in comment
+    assert "It is not bound to the redirect URL list." in comment
 
 
 def test_missing_section() -> None:
