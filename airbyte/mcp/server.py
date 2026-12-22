@@ -60,7 +60,7 @@ import sys
 from contextlib import asynccontextmanager
 from importlib.resources import files
 from ipaddress import ip_address
-from typing import TYPE_CHECKING, Literal, ParamSpec, Protocol, Self
+from typing import TYPE_CHECKING, Annotated, ParamSpec, Protocol, Self
 from urllib.parse import urlsplit
 
 from fastmcp_extensions import (
@@ -73,12 +73,12 @@ from fastmcp_extensions import (
     mcp_server,
 )
 from pydantic import (
+    AfterValidator,
     BaseModel,
     ConfigDict,
     Field,
     StrictInt,
     StrictStr,
-    field_validator,
     model_validator,
 )
 from starlette.responses import JSONResponse, PlainTextResponse
@@ -280,33 +280,21 @@ def _is_verified_redirect_hostname(value: str) -> bool:
     return False
 
 
-class _TrustedRedirectUriEntry(BaseModel):
+def _validate_trusted_redirect_uri(uri: str) -> str:
+    if not uri or any(char.isspace() for char in uri):
+        raise ValueError("Redirect URI must be non-empty and contain no whitespace.")
+    if error := _redirect_uri_error(uri):
+        raise ValueError(error)
+    return uri
+
+
+_TrustedRedirectUri = Annotated[StrictStr, AfterValidator(_validate_trusted_redirect_uri)]
+
+
+class _VerifiedTrustedRedirectUriEntry(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    uri: StrictStr
-
-    @field_validator("uri")
-    @classmethod
-    def _validate_uri(cls, uri: str) -> str:
-        if not uri or any(char.isspace() for char in uri):
-            raise ValueError("Redirect URI must be non-empty and contain no whitespace.")
-        if error := _redirect_uri_error(uri):
-            raise ValueError(error)
-        return uri
-
-
-class _LegacyTrustedRedirectUriEntry(_TrustedRedirectUriEntry):
-    legacy: Literal[True]
-
-    @field_validator("legacy", mode="before")
-    @classmethod
-    def _validate_legacy_flag(cls, value: object) -> Literal[True]:
-        if value is not True:
-            raise ValueError("Legacy redirect URI entries must set legacy to true.")
-        return value
-
-
-class _VerifiedTrustedRedirectUriEntry(_TrustedRedirectUriEntry):
+    uri: _TrustedRedirectUri
     verified_domain: StrictStr
     issue_number: StrictInt = Field(gt=0, lt=10_000_000)
 
@@ -343,18 +331,20 @@ class _VerifiedTrustedRedirectUriEntry(_TrustedRedirectUriEntry):
 class _TrustedRedirectUriList(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    entries: list[_LegacyTrustedRedirectUriEntry | _VerifiedTrustedRedirectUriEntry] = Field(
-        min_length=1
-    )
+    legacy: list[_TrustedRedirectUri]
+    verified: list[_VerifiedTrustedRedirectUriEntry]
 
-    @field_validator("entries")
-    @classmethod
-    def _validate_unique_uris(
-        cls, entries: list[_LegacyTrustedRedirectUriEntry | _VerifiedTrustedRedirectUriEntry]
-    ) -> list[_LegacyTrustedRedirectUriEntry | _VerifiedTrustedRedirectUriEntry]:
-        if len({entry.uri for entry in entries}) != len(entries):
+    def patterns(self) -> list[str]:
+        return [*self.legacy, *(entry.uri for entry in self.verified)]
+
+    @model_validator(mode="after")
+    def _validate_patterns(self) -> Self:
+        patterns = self.patterns()
+        if not patterns:
+            raise ValueError("The trusted redirect list must contain at least one URI.")
+        if len(set(patterns)) != len(patterns):
             raise ValueError("Duplicate redirect URI pattern.")
-        return entries
+        return self
 
 
 def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -369,8 +359,7 @@ def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
 def _load_trusted_client_redirect_uris(resource: Traversable) -> list[str]:
     """Load the trusted patterns from a strict JSON document in file order.
 
-    The legacy entries are frozen. Do not add new legacy entries; use
-    `verified_domain` and `issue_number` for all new entries.
+    The `legacy` list is frozen. Add new entries only to `verified`.
     """
     try:
         data = _TrustedRedirectUriList.model_validate(
@@ -378,7 +367,7 @@ def _load_trusted_client_redirect_uris(resource: Traversable) -> list[str]:
         )
     except ValueError as exc:
         raise ValueError(f"{resource.name}: {exc}") from exc
-    return [entry.uri for entry in data.entries]
+    return data.patterns()
 
 
 DEFAULT_ALLOWED_CLIENT_REDIRECT_URIS: list[str] = _load_trusted_client_redirect_uris(
