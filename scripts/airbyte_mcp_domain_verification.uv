@@ -563,8 +563,10 @@ def _listed_request(issue: int, entries: list[VerifiedEntry]) -> Request:
     if any(canonical_uri(uri, domain) != uri for uri in uris):
         raise ValueError("Verified redirect URLs must be canonical.")
     request = Request(issue, domain, uris)
-    if len(uris) > MAX_URIS or len(request.hosts) > MAX_HOSTS:
-        raise ValueError("This issue exceeds the URI or host limit.")
+    if len(uris) > MAX_URIS:
+        raise ValueError(f"This issue has more than {MAX_URIS} redirect URIs.")
+    if len(request.hosts) > MAX_HOSTS:
+        raise ValueError(f"This issue has more than {MAX_HOSTS} redirect hosts.")
     return request
 
 
@@ -647,6 +649,10 @@ def _recheck_list(list_file: Path, comments_dir: Path | None, results_file: Path
         digest = fingerprint(entries)
         try:
             request = _listed_request(issue, entries)
+        except ValueError as error:
+            save(_recheck_error(issue, digest, str(error)))
+            continue
+        try:
             previous = (
                 _previous_recheck(comments_dir / f"{issue}.json", digest) if comments_dir else None
             )
@@ -675,10 +681,10 @@ def _recheck_list(list_file: Path, comments_dir: Path | None, results_file: Path
             save(replace(_recheck_action(request.issue, errors, previous, now), fingerprint=digest))
 
 
-def _recheck_error(issue: int, digest: str) -> _RecheckResult:
-    return _RecheckResult(
-        issue, "error", "none", ["Recheck could not complete."], fingerprint=digest
-    )
+def _recheck_error(
+    issue: int, digest: str, reason: str = "Recheck could not complete."
+) -> _RecheckResult:
+    return _RecheckResult(issue, "error", "none", [reason], fingerprint=digest)
 
 
 def _save_recheck_results(path: Path, digest: str, results: dict[int, _RecheckResult]) -> None:

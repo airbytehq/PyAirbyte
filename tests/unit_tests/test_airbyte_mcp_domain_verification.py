@@ -768,6 +768,37 @@ def test_recheck_isolates_missing_issue_history(
     ]
 
 
+def test_recheck_surfaces_invalid_group_without_counting_it_as_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    trusted_file = tmp_path / "trusted.json"
+    verified = [
+        SAMPLE_VERIFIED[0],
+        {**SAMPLE_VERIFIED[1], "verified_domain": "bad.example.com"},
+        SAMPLE_VERIFIED[2],
+    ]
+    trusted_file.write_bytes(
+        json.dumps({"legacy": SAMPLE_LEGACY, "verified": verified}).encode()
+    )
+    results_file = tmp_path / "results.json"
+    checked = []
+
+    def verify(request: verification.Request, _deadline: float) -> list[str]:
+        checked.append(request.issue)
+        return []
+
+    monkeypatch.setattr(verification, "_verify_before", verify)
+
+    verification._recheck_list(trusted_file, None, results_file)
+
+    assert checked == [124]
+    error, passing = json.loads(results_file.read_bytes())["results"]
+    assert (error["issue"], error["status"], error["action"]) == (123, "error", "none")
+    assert error["errors"] == ["Each issue must use one valid verification domain."]
+    assert error["previous_errors"] == []
+    assert passing["status"] == "pass"
+
+
 @pytest.mark.parametrize(
     ("failed_now", "days_ago", "expected_action"),
     [

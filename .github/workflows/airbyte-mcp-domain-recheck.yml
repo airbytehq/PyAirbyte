@@ -59,7 +59,13 @@ jobs:
 
       - name: Find request issues in the trusted list
         run: |
-          "$SCRIPT" list-issues --list-file "rc/$LIST_FILE" > "$RUNNER_TEMP/recheck-issues.txt"
+          if ! "$SCRIPT" list-issues --list-file "rc/$LIST_FILE" > "$RUNNER_TEMP/recheck-issues.txt"; then
+            {
+              echo '### Domain recheck could not start'
+              echo 'Inspect the trusted redirect list and the Find request issues step log. No removal actions were taken.'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
 
       - name: Fetch request issue comments
         env:
@@ -84,6 +90,9 @@ jobs:
             --results-file "$RUNNER_TEMP/recheck-results.json"
           {
             echo '### Domain recheck results'
+            if jq -e 'any(.results[]; .status == "error")' "$RUNNER_TEMP/recheck-results.json" > /dev/null; then
+              echo 'Maintainer action required: investigate the issues marked error below. These errors do not count toward removal.'
+            fi
             if [[ "$DRY_RUN" == true ]]; then
               echo 'Dry run: no issues, branches, or pull requests were changed.'
             fi
