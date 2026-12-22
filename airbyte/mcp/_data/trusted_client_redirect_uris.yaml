@@ -1,0 +1,21 @@
+entries:
+- uri: https://claude.ai/api/mcp/auth_callback
+- uri: https://chatgpt.com/connector_platform_oauth_redirect
+- uri: https://chatgpt.com/connector/oauth/*
+- uri: cursor://anysphere.cursor-mcp/oauth/callback
+- uri: https://www.cursor.com/agents/mcp/oauth/callback
+- uri: https://www.cursor.com/bot/mcp/oauth/callback
+- uri: https://vscode.dev/redirect
+- uri: https://insiders.vscode.dev/redirect
+- uri: https://api.devin.ai/mcp/oauth/callback
+- uri: https://www.perplexity.ai/rest/connections/oauth_callback
+- uri: https://enterprise.perplexity.ai/rest/connections/oauth_callback
+- uri: https://www.perplexity.com/rest/connections/oauth_callback
+- uri: https://enterprise.perplexity.com/rest/connections/oauth_callback
+- uri: https://callback.mistral.ai/v1/integrations_auth/oauth2_callback
+- uri: https://antigravity.google/oauth-callback
+- uri: https://antigravity.google.com/oauth/callback
+- uri: https://vertexaisearch.cloud.google.com/oauth-redirect
+- uri: http://localhost
+- uri: http://127.0.0.1
+- uri: http://[::1]

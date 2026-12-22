@@ -3,59 +3,58 @@
 
 from __future__ import annotations
 
-import re
 import subprocess
 from importlib.resources import files
 from pathlib import Path
 from zipfile import ZipFile
 
 import pytest
+import yaml
 
 from airbyte.mcp import server
 
 
-_RESOURCE_NAME = "trusted_client_redirect_uris.txt"
+_RESOURCE_NAME = "trusted_client_redirect_uris.yaml"
+_ERROR_PREFIX = r"^trusted_client_redirect_uris\.yaml:"
+_VERIFIED_ENTRY = {
+    "uri": "https://App.Example.com/oauth/callback",
+    "verified_domain": "example.com",
+    "issue_number": 1234,
+}
 
 
-def test_default_trusted_redirect_uris_include_legacy_patterns() -> None:
+def test_default_trusted_redirect_uris_loaded_from_resource() -> None:
     resource = files("airbyte.mcp").joinpath("_data", _RESOURCE_NAME)
     patterns = server._load_trusted_client_redirect_uris(resource)
     assert patterns == server.DEFAULT_ALLOWED_CLIENT_REDIRECT_URIS
-    assert {
-        "https://claude.ai/api/mcp/auth_callback",
-        "https://chatgpt.com/connector_platform_oauth_redirect",
-        "https://chatgpt.com/connector/oauth/*",
-        "cursor://anysphere.cursor-mcp/oauth/callback",
-        "https://www.cursor.com/agents/mcp/oauth/callback",
-        "https://www.cursor.com/bot/mcp/oauth/callback",
-        "https://vscode.dev/redirect",
-        "https://insiders.vscode.dev/redirect",
-        "https://api.devin.ai/mcp/oauth/callback",
-        "https://www.perplexity.ai/rest/connections/oauth_callback",
-        "https://enterprise.perplexity.ai/rest/connections/oauth_callback",
-        "https://www.perplexity.com/rest/connections/oauth_callback",
-        "https://enterprise.perplexity.com/rest/connections/oauth_callback",
-        "https://callback.mistral.ai/v1/integrations_auth/oauth2_callback",
-        "https://antigravity.google/oauth-callback",
-        "https://antigravity.google.com/oauth/callback",
-        "https://vertexaisearch.cloud.google.com/oauth-redirect",
-        "http://localhost",
-        "http://127.0.0.1",
-        "http://[::1]",
-    }.issubset(patterns)
+    assert patterns
+    assert len(set(patterns)) == len(patterns)
 
 
-def test_load_trusted_redirect_uris_with_comments_and_request_metadata(
-    tmp_path: Path,
-) -> None:
+def test_trusted_redirect_uri_resource_uses_canonical_yaml() -> None:
+    resource = files("airbyte.mcp").joinpath("_data", _RESOURCE_NAME)
+    contents = resource.read_text(encoding="utf-8")
+    assert contents == yaml.safe_dump(
+        yaml.safe_load(contents), sort_keys=False, allow_unicode=True
+    )
+
+
+def test_load_trusted_redirect_uris_with_request_metadata(tmp_path: Path) -> None:
     resource = tmp_path / _RESOURCE_NAME
     resource.write_text(
-        "# Legacy patterns\n"
-        "http://localhost\n"
-        "  \n"
-        "  # Verified domains\n"
-        "https://example.com/callback EXAMPLE.COM 1234\n"
-        "https://App.Example.com/oauth/callback example.com 5678\n",
+        yaml.safe_dump(
+            {
+                "entries": [
+                    {"uri": "http://localhost"},
+                    {
+                        "uri": "https://example.com/callback",
+                        "verified_domain": "EXAMPLE.COM",
+                        "issue_number": 5678,
+                    },
+                    _VERIFIED_ENTRY,
+                ],
+            },
+        ),
         encoding="utf-8",
     )
 
@@ -67,89 +66,104 @@ def test_load_trusted_redirect_uris_with_comments_and_request_metadata(
 
 
 @pytest.mark.parametrize(
-    ("contents", "line", "reason"),
-    [
-        pytest.param("", 1, "Expected at least one redirect URI pattern.", id="empty"),
-        pytest.param(
-            "# No entries\n\n",
-            1,
-            "Expected at least one redirect URI pattern.",
-            id="only-comments",
-        ),
-        pytest.param(
-            "https://example.com/cb\n\nhttps://example.com/cb example.com 1234",
-            3,
-            "Duplicate redirect URI pattern.",
-            id="duplicate",
-        ),
-        pytest.param(
-            "# Vendor\nhttps://example.com/cb#fragment",
-            2,
-            "OAuth redirect URIs must not contain a fragment.",
-            id="redirect-uri-fragment",
-        ),
-        pytest.param(
-            "https://user@example.com/cb",
-            1,
-            "HTTP(S) redirect URIs must not contain user info.",
-            id="redirect-uri-user-info",
-        ),
-        pytest.param(
-            "https://notexample.com/cb example.com 1234",
-            1,
-            "Verified domain must match the URL host or a parent domain.",
-            id="not-a-parent-label",
-        ),
-        pytest.param(
-            "custom:/cb example.com 1234",
-            1,
-            "Verified domain must match the URL host or a parent domain.",
-            id="no-host",
-        ),
-        pytest.param(
-            "https://example.com/cb example.com abc",
-            1,
-            "Issue number must be a positive integer.",
-            id="non-numeric-issue",
-        ),
-        pytest.param(
-            "https://example.com/cb example.com 0",
-            1,
-            "Issue number must be a positive integer.",
-            id="zero-issue",
-        ),
-        pytest.param(
-            "https://example.com/cb example.com -1234",
-            1,
-            "Issue number must be a positive integer.",
-            id="negative-issue",
-        ),
-        pytest.param(
-            "https://example.com/cb example.com",
-            1,
-            "Expected a pattern alone or a pattern, domain and issue number.",
-            id="missing-field",
-        ),
-        pytest.param(
-            "https://example.com/cb example.com 1234 extra",
-            1,
-            "Expected a pattern alone or a pattern, domain and issue number.",
-            id="extra-field",
-        ),
-    ],
+    "contents", ["", "entries: [}"], ids=["empty-file", "malformed"]
 )
-def test_load_trusted_redirect_uris_rejects_invalid_data(
-    tmp_path: Path,
-    contents: str,
-    line: int,
-    reason: str,
+def test_load_trusted_redirect_uris_rejects_invalid_yaml(
+    tmp_path: Path, contents: str
 ) -> None:
     resource = tmp_path / _RESOURCE_NAME
     resource.write_text(contents, encoding="utf-8")
 
-    with pytest.raises(
-        ValueError, match=re.escape(f"{_RESOURCE_NAME}:{line}: {reason}")
-    ):
+    with pytest.raises(ValueError, match=_ERROR_PREFIX):
+        server._load_trusted_client_redirect_uris(resource)
+
+
+@pytest.mark.parametrize(
+    ("document", "reason"),
+    [
+        pytest.param({"entries": []}, "at least 1 item", id="empty-entries"),
+        pytest.param(
+            {"entries": [_VERIFIED_ENTRY, {"uri": _VERIFIED_ENTRY["uri"]}]},
+            "Duplicate redirect URI pattern.",
+            id="duplicate",
+        ),
+        pytest.param(
+            {"entries": [_VERIFIED_ENTRY], "unexpected": True},
+            "Extra inputs are not permitted",
+            id="unknown-document-field",
+        ),
+        pytest.param(
+            {"entries": [{**_VERIFIED_ENTRY, "unexpected": True}]},
+            "Extra inputs are not permitted",
+            id="unknown-entry-field",
+        ),
+        pytest.param(
+            {"entries": [{"uri": "https://example.com/cb#fragment"}]},
+            "OAuth redirect URIs must not contain a fragment.",
+            id="redirect-uri-fragment",
+        ),
+        pytest.param(
+            {"entries": [{"uri": "https://user@example.com/cb"}]},
+            r"HTTP\(S\) redirect URIs must not contain user info",
+            id="redirect-uri-user-info",
+        ),
+        pytest.param(
+            {"entries": [{"uri": ""}]},
+            "Redirect URI must be non-empty and contain no whitespace.",
+            id="empty-uri",
+        ),
+        pytest.param(
+            {"entries": [{**_VERIFIED_ENTRY, "uri": "https://notexample.com/cb"}]},
+            "Verified domain must match the URL host or a parent domain.",
+            id="not-a-parent-label",
+        ),
+        pytest.param(
+            {"entries": [{**_VERIFIED_ENTRY, "uri": "custom:/cb"}]},
+            "Verified domain must match the URL host or a parent domain.",
+            id="no-host",
+        ),
+        pytest.param(
+            {"entries": [{"uri": _VERIFIED_ENTRY["uri"], "issue_number": 1234}]},
+            "Verified domain and issue number must be provided together.",
+            id="missing-domain",
+        ),
+        pytest.param(
+            {
+                "entries": [
+                    {"uri": _VERIFIED_ENTRY["uri"], "verified_domain": "example.com"}
+                ]
+            },
+            "Verified domain and issue number must be provided together.",
+            id="missing-issue",
+        ),
+    ],
+)
+def test_load_trusted_redirect_uris_rejects_invalid_document(
+    tmp_path: Path,
+    document: object,
+    reason: str,
+) -> None:
+    resource = tmp_path / _RESOURCE_NAME
+    resource.write_text(yaml.safe_dump(document), encoding="utf-8")
+
+    with pytest.raises(ValueError, match=rf"(?s){_ERROR_PREFIX}.*{reason}"):
+        server._load_trusted_client_redirect_uris(resource)
+
+
+@pytest.mark.parametrize("issue_number", ["abc", "1234", False, True, 1234.0, 0, -1234])
+def test_load_trusted_redirect_uris_requires_a_positive_integer_issue_number(
+    tmp_path: Path,
+    issue_number: object,
+) -> None:
+    resource = tmp_path / _RESOURCE_NAME
+    resource.write_text(
+        yaml.safe_dump({
+            "entries": [{**_VERIFIED_ENTRY, "issue_number": issue_number}]
+        }),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match=rf"(?s){_ERROR_PREFIX}.*issue_number"):
         server._load_trusted_client_redirect_uris(resource)
 
 

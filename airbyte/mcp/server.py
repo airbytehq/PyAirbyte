@@ -54,13 +54,13 @@ import functools
 import logging
 import os
 import pkgutil
-import re
 import sys
 from contextlib import asynccontextmanager
 from importlib.resources import files
-from typing import TYPE_CHECKING, ParamSpec, Protocol
+from typing import TYPE_CHECKING, ParamSpec, Protocol, Self
 from urllib.parse import urlsplit
 
+import yaml
 from fastmcp_extensions import (
     JWTAuthConfig,
     OIDCAuthConfig,
@@ -69,6 +69,15 @@ from fastmcp_extensions import (
     UserFacingErrorMiddleware,
     build_mcp_auth,
     mcp_server,
+)
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictInt,
+    StrictStr,
+    field_validator,
+    model_validator,
 )
 from starlette.responses import JSONResponse, PlainTextResponse
 
@@ -248,46 +257,67 @@ ALLOWED_CLIENT_REDIRECT_URIS_ENV = "AIRBYTE_MCP_ALLOWED_CLIENT_REDIRECT_URIS"
 """Redirect URI patterns treated as trusted on the interactive MCP login page."""
 
 
-def _load_trusted_client_redirect_uris(resource: Traversable) -> list[str]:
-    """Load the trusted patterns in file order, validating any request metadata."""
-    patterns: list[str] = []
-    seen: set[str] = set()
-    for line_number, raw_line in enumerate(
-        resource.read_text(encoding="utf-8").splitlines(), start=1
-    ):
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-        location = f"{resource.name}:{line_number}"
-        pattern, *metadata = line.split()
-        if len(metadata) not in {0, 2}:
-            raise ValueError(
-                f"{location}: Expected a pattern alone or a pattern, domain and issue number."
-            )
-        if pattern in seen:
-            raise ValueError(f"{location}: Duplicate redirect URI pattern.")
-        if error := _redirect_uri_error(pattern):
-            raise ValueError(f"{location}: {error}")
-        if metadata:
-            domain, issue_number = metadata
-            host = urlsplit(pattern).hostname
+class TrustedRedirectUriEntry(BaseModel):
+    """A legacy redirect URI pattern or a redirect URI with verification metadata."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    uri: StrictStr
+    verified_domain: StrictStr | None = None
+    issue_number: StrictInt | None = Field(default=None, gt=0)
+
+    @field_validator("uri")
+    @classmethod
+    def _validate_uri(cls, uri: str) -> str:
+        if not uri or any(char.isspace() for char in uri):
+            raise ValueError("Redirect URI must be non-empty and contain no whitespace.")
+        if error := _redirect_uri_error(uri):
+            raise ValueError(error)
+        return uri
+
+    @model_validator(mode="after")
+    def _validate_request_metadata(self) -> Self:
+        if (self.verified_domain is None) != (self.issue_number is None):
+            raise ValueError("Verified domain and issue number must be provided together.")
+        if self.verified_domain is not None:
+            host = urlsplit(self.uri).hostname
             host_labels = host.lower().split(".") if host else []
-            domain_labels = domain.lower().split(".")
+            domain_labels = self.verified_domain.lower().split(".")
             if not all(domain_labels) or host_labels[-len(domain_labels) :] != domain_labels:
-                raise ValueError(
-                    f"{location}: Verified domain must match the URL host or a parent domain."
-                )
-            if re.fullmatch(r"0*[1-9][0-9]*", issue_number) is None:
-                raise ValueError(f"{location}: Issue number must be a positive integer.")
-        patterns.append(pattern)
-        seen.add(pattern)
-    if not patterns:
-        raise ValueError(f"{resource.name}:1: Expected at least one redirect URI pattern.")
-    return patterns
+                raise ValueError("Verified domain must match the URL host or a parent domain.")
+        return self
+
+
+class TrustedRedirectUriList(BaseModel):
+    """The packaged, ordered collection of trusted redirect URIs."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    entries: list[TrustedRedirectUriEntry] = Field(min_length=1)
+
+    @field_validator("entries")
+    @classmethod
+    def _validate_unique_uris(
+        cls, entries: list[TrustedRedirectUriEntry]
+    ) -> list[TrustedRedirectUriEntry]:
+        if len({entry.uri for entry in entries}) != len(entries):
+            raise ValueError("Duplicate redirect URI pattern.")
+        return entries
+
+
+def _load_trusted_client_redirect_uris(resource: Traversable) -> list[str]:
+    """Load the trusted patterns from a strict YAML document in file order."""
+    try:
+        data = TrustedRedirectUriList.model_validate(
+            yaml.safe_load(resource.read_text(encoding="utf-8"))
+        )
+    except (ValueError, yaml.YAMLError) as exc:
+        raise ValueError(f"{resource.name}: {exc}") from exc
+    return [entry.uri for entry in data.entries]
 
 
 DEFAULT_ALLOWED_CLIENT_REDIRECT_URIS = _load_trusted_client_redirect_uris(
-    files("airbyte.mcp").joinpath("_data", "trusted_client_redirect_uris.txt"),
+    files("airbyte.mcp").joinpath("_data", "trusted_client_redirect_uris.yaml"),
 )
 
 # Upstream authorize scopes requested for the interactive OIDC flow, also
