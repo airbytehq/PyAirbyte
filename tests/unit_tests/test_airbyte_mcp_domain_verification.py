@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib.machinery
 import importlib.util
+import argparse
 import hashlib
 import json
 import ssl
@@ -49,6 +50,46 @@ VALID_FORM = {
     "Redirect URIs": "https://APP.Example.com/oauth/Callback\nhttps://app.example.com/oauth/Callback",
     "Public documentation link": "https://docs.example.com/mcp",
 }
+
+_SHARED_CASES_PATH = (
+    Path(__file__).with_name("fixtures") / "trusted_redirect_uri_validation_cases.json"
+)
+_SHARED_CASES = json.loads(_SHARED_CASES_PATH.read_bytes())
+
+
+def test_shared_redirect_contract_fixture_hash() -> None:
+    assert hashlib.sha256(_SHARED_CASES_PATH.read_bytes()).hexdigest() == (
+        "0922489918de9303c0b3ed54c13794b926c36e2891d19816f5a70793fa2fc933"
+    )
+
+
+@pytest.mark.parametrize(
+    ("entry", "valid"),
+    [
+        pytest.param(case["verified"][0], valid, id=case["id"])
+        for section, valid in (
+            ("valid_verified_entries", True),
+            ("invalid_verified_entries", False),
+        )
+        for case in _SHARED_CASES[section]
+    ],
+)
+def test_request_matches_shared_redirect_contract(entry: dict, valid: bool) -> None:
+    uri, domain, issue = (
+        entry[key] for key in ("uri", "verified_domain", "issue_number")
+    )
+    try:
+        canonical = verification.canonical_uri(uri, domain)
+        checked_issue = verification._positive_issue(str(issue))
+    except (ValueError, argparse.ArgumentTypeError):
+        accepted = False
+    else:
+        accepted = canonical == uri and type(issue) is int and checked_issue == issue
+    assert accepted is valid
+    if valid:
+        request = verification.Request(issue, domain, (uri,))
+        comment = verification._verified_comment(request, "a" * 64)
+        assert json.loads(comment.split("```json\n")[1].split("\n```")[0]) == [entry]
 
 
 def _body(fields: dict[str, str]) -> str:
