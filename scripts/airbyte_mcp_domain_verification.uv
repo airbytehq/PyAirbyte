@@ -810,7 +810,7 @@ def _run_request(args: argparse.Namespace) -> None:
         _write_result("not-verified", _not_verified_comment(failures), args.comment_file)
     else:
         if args.entries_file:
-            args.entries_file.write_text(_verified_entries(request), encoding="utf-8")
+            args.entries_file.write_bytes(_verified_entries(request).encode("utf-8"))
         _write_result(
             "verified",
             _verified_comment(request, hashlib.sha256(body).hexdigest()),

@@ -125,19 +125,30 @@ def test_prepare_listing_revalidates_artifact_and_list(
 ) -> None:
     monkeypatch.syspath_prepend(str(SCRIPT_FILE.parent))
     body = tmp_path / "body.md"
-    body.write_text(_body(VALID_FORM), encoding="utf-8")
-    request, _ = verification.check(body.read_text(encoding="utf-8"), 123)
+    body.write_text(_body(VALID_FORM), encoding="utf-8", newline="\r\n")
+    request, _ = verification.check(body.read_bytes().decode("utf-8"), 123)
     assert request is not None
     expected = verification._verified_entries(request)
     entries = tmp_path / "entries.json"
-    entries.write_text(
-        expected.replace(
-            '"issue_number": 123', '"issue_number": 123, "issue_number": 123'
-        )
-        if case == "altered"
-        else expected,
-        encoding="utf-8",
+    comment = tmp_path / "comment.md"
+    args = argparse.Namespace(
+        command="verify",
+        body_file=body,
+        issue_number=123,
+        entries_file=entries,
+        comment_file=comment,
+        list_file=tmp_path / "list.json",
     )
+    monkeypatch.setattr(verification, "verify", lambda request: [])
+    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+    verification._run_request(args)
+    assert entries.read_bytes() == expected.encode("utf-8")
+    if case == "altered":
+        entries.write_bytes(
+            expected.replace(
+                '"issue_number": 123', '"issue_number": 123, "issue_number": 123'
+            ).encode("utf-8")
+        )
     legacy = [
         request.uris[0] if case == "duplicate-uri" else "http://localhost/callback"
     ]
@@ -151,17 +162,9 @@ def test_prepare_listing_revalidates_artifact_and_list(
             }
             for i in range(6)
         ]
-    listing = tmp_path / "list.json"
+    listing = args.list_file
     original = json.dumps({"legacy": legacy, "verified": current})
     listing.write_text(original, encoding="utf-8")
-    comment = tmp_path / "comment.md"
-    args = argparse.Namespace(
-        body_file=body,
-        issue_number=123,
-        entries_file=entries,
-        comment_file=comment,
-        list_file=listing,
-    )
     if case != "valid":
         with pytest.raises(ValueError):
             verification._prepare_addition(args)
