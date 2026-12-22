@@ -1,0 +1,281 @@
+#!/usr/bin/env -S uv run --script --python 3.13
+# /// script
+# requires-python = ">=3.11,<3.14"
+# dependencies = ["dnspython>=2.8.0,<3.0"]
+# ///
+# Copyright (c) 2026 Airbyte, Inc., all rights reserved.
+"""Check requests to list trusted Airbyte MCP redirect URLs."""
+
+from __future__ import annotations
+
+import argparse
+import ipaddress
+import os
+import re
+from dataclasses import dataclass
+from email.errors import HeaderParseError
+from email.headerregistry import Address
+from pathlib import Path
+from urllib.parse import urlsplit
+
+
+MAX_URIS = 10
+MAX_HOSTS = 5
+MAX_URI_LENGTH = 2048
+MAX_HOST_LENGTH = 253
+
+FORM_FIELDS = (
+    "Company or app name",
+    "Contact email",
+    "Domain to verify",
+    "Redirect URIs",
+    "Public documentation link",
+    "Company links",
+)
+HOST_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+URI_PATH = re.compile(r"/[a-zA-Z0-9/._~-]*")
+CONTROL = r"\x00-\x1f\x7f-\x9f"
+CONTROL_CHARACTERS = re.compile(f"[{CONTROL}]")
+LINK_FORBIDDEN = re.compile(rf"[\s\\{CONTROL}]")
+URI_FORBIDDEN = re.compile(rf"[\s\\*?#\[\]@{CONTROL}]")
+
+
+@dataclass(frozen=True)
+class Request:
+    """Validated values used for DNS proof and listing."""
+
+    issue: int
+    domain: str
+    uris: tuple[str, ...]
+
+    @property
+    def record_name(self) -> str:
+        """Return the DNS name that must contain the challenge."""
+        return f"_airbyte-mcp.{self.domain}"
+
+    @property
+    def record_value(self) -> str:
+        """Return the challenge associated with this issue."""
+        return f"https://github.com/airbytehq/PyAirbyte/issues/{self.issue}"
+
+
+def _is_ip_address(value: str) -> bool:
+    try:
+        ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    return True
+
+
+def _is_hostname(value: str, *, minimum_labels: int = 2) -> bool:
+    labels = value.split(".")
+    return (
+        len(value) <= MAX_HOST_LENGTH
+        and len(labels) >= minimum_labels
+        and all(HOST_LABEL.fullmatch(label) for label in labels)
+        and not _is_ip_address(value)
+    )
+
+
+def _in_domain(host: str, domain: str) -> bool:
+    host_labels = host.split(".")
+    domain_labels = domain.split(".")
+    return host_labels[-len(domain_labels) :] == domain_labels
+
+
+def _parse_fields(body: str) -> tuple[dict[str, str], list[str]]:
+    sections: dict[str, list[list[str]]] = {}
+    current: list[str] | None = None
+    for line in body.replace("\r\n", "\n").split("\n"):
+        if line.startswith("### "):
+            heading = line[4:]
+            current = []
+            sections.setdefault(heading, []).append(current)
+        elif current is not None:
+            current.append(line)
+
+    fields = {}
+    errors = []
+    for heading in FORM_FIELDS:
+        matches = sections.get(heading, [])
+        if len(matches) > 1:
+            errors.append(f"**{heading}:** Keep exactly one section with this heading.")
+        elif (
+            not matches
+            or (not (value := "\n".join(matches[0]).strip("\n")).strip())
+            or (value.strip() == "_No response_")
+        ):
+            errors.append(f"**{heading}:** Fill in this required field.")
+        else:
+            fields[heading] = value
+    return fields, errors
+
+
+def _valid_contact_email(value: str, domain: str) -> bool:
+    if CONTROL_CHARACTERS.search(value):
+        return False
+    try:
+        address = Address(addr_spec=value)
+    except (ValueError, HeaderParseError, IndexError):
+        return False
+    return bool(
+        address.username
+        and address.domain
+        and _is_hostname(address.domain.lower())
+        and _in_domain(address.domain.lower(), domain)
+    )
+
+
+def _valid_https_link(value: str) -> bool:
+    if LINK_FORBIDDEN.search(value):
+        return False
+    try:
+        parsed = urlsplit(value)
+        host = parsed.hostname
+        port = parsed.port
+        if not host or parsed.scheme != "https" or port == 0:
+            return False
+        ascii_host = host.encode("idna").decode().removesuffix(".")
+    except (UnicodeError, ValueError):
+        return False
+    return _is_ip_address(ascii_host) or _is_hostname(ascii_host, minimum_labels=1)
+
+
+def canonical_uri(uri: str, domain: str) -> str:
+    """Validate a callback URL and lowercase its hostname."""
+    if len(uri) > MAX_URI_LENGTH:
+        raise ValueError(f"Use at most {MAX_URI_LENGTH} characters.")
+    if not uri.startswith("https://"):
+        raise ValueError("Start the URL with `https://`.")
+    if URI_FORBIDDEN.search(uri):
+        raise ValueError(
+            "Remove wildcards, query strings, fragments, user info, backslashes, and whitespace."
+        )
+    authority, slash, tail = uri.removeprefix("https://").partition("/")
+    host = authority.lower()
+    if ":" in host:
+        raise ValueError("Omit the explicit port; HTTPS uses port 443.")
+    if not authority.isascii() or not _is_hostname(host) or not _in_domain(host, domain):
+        raise ValueError(
+            "Use the domain to verify or one of its subdomains as the hostname, not an IP address."
+        )
+    path = slash + tail
+    if not path or path == "/":
+        raise ValueError("Include a callback path other than `/`.")
+    if not URI_PATH.fullmatch(path) or {".", ".."}.intersection(path.split("/")):
+        raise ValueError(
+            "Use only letters, digits, and `/ - . _ ~` in the path, with no `.` or `..` segments."
+        )
+    return f"https://{host}{path}"
+
+
+def _redirect_uris(value: str, domain: str) -> tuple[tuple[str, ...], list[str]]:
+    uris = {}
+    errors = []
+    for line_number, line in enumerate(value.split("\n"), start=1):
+        if not line:
+            continue
+        try:
+            canonical = canonical_uri(line, domain)
+        except ValueError as error:
+            errors.append(f"**Redirect URIs (line {line_number}):** {error}")
+        else:
+            uris[canonical] = urlsplit(canonical).netloc
+
+    if len(uris) > MAX_URIS:
+        errors.append(f"**Redirect URIs:** Include at most {MAX_URIS} distinct URLs.")
+    if len(set(uris.values())) > MAX_HOSTS:
+        errors.append(f"**Redirect URIs:** Use at most {MAX_HOSTS} distinct hostnames.")
+    return tuple(uris), errors
+
+
+def check(body: str, issue: int) -> tuple[Request | None, list[str]]:
+    """Validate an issue form without accessing the network."""
+    fields, errors = _parse_fields(body)
+    domain = fields.get("Domain to verify", "")
+    valid_domain = _is_hostname(domain)
+    if "Domain to verify" in fields and not valid_domain:
+        errors.append(
+            "**Domain to verify:** Use a lowercase hostname with at least two labels, "
+            "not an IP address."
+        )
+    email = fields.get("Contact email")
+    if email is not None and valid_domain and not _valid_contact_email(email, domain):
+        errors.append(
+            "**Contact email:** Use a valid email address on the domain to verify or a subdomain."
+        )
+    uris: tuple[str, ...] = ()
+    redirect_uris = fields.get("Redirect URIs")
+    if redirect_uris is not None and valid_domain:
+        uris, uri_errors = _redirect_uris(redirect_uris, domain)
+        errors.extend(uri_errors)
+    docs_link = fields.get("Public documentation link")
+    if docs_link is not None and not _valid_https_link(docs_link):
+        errors.append("**Public documentation link:** Enter a valid HTTPS URL.")
+    company_links = fields.get("Company links")
+    if company_links is not None and not any(
+        _valid_https_link(link) for link in company_links.split()
+    ):
+        errors.append("**Company links:** Include at least one valid HTTPS URL.")
+    return (None, errors) if errors else (Request(issue, domain, uris), [])
+
+
+def pending_comment(request: Request) -> str:
+    """Render challenge instructions for a valid form."""
+    uris = "\n".join(request.uris)
+    return (
+        "### Add a DNS record to verify your domain\n\n"
+        f"Add a **TXT** record at `{request.record_name}` with this exact value:\n\n"
+        f"```text\n{request.record_value}\n```\n\n"
+        "This record proves control of the domain and its subdomains for this request only. "
+        "Leave it in place while the URLs are listed. Airbyte rechecks it weekly; "
+        "deleting it withdraws the listing.\n\n"
+        f"Airbyte will verify these redirect URLs:\n\n```text\n{uris}\n```\n\n"
+        "Comment `/verify` when the record is live.\n"
+    )
+
+
+def invalid_comment(errors: list[str]) -> str:
+    """Render instructions for correcting a form."""
+    return (
+        "### Update your domain verification request\n\n"
+        + "\n".join(f"- {error}" for error in errors)
+        + "\n"
+    )
+
+
+def _positive_issue(value: str) -> int:
+    if not re.fullmatch(r"[1-9][0-9]*", value):
+        raise argparse.ArgumentTypeError("Use a positive issue number.")
+    return int(value)
+
+
+def _write_result(result: str, comment: str, comment_file: Path) -> None:
+    comment_file.write_text(comment, encoding="utf-8")
+    if output := os.environ.get("GITHUB_OUTPUT"):
+        with Path(output).open("a", encoding="utf-8") as output_file:
+            output_file.write(f"result={result}\n")
+
+
+def main() -> None:
+    """Handle the command-line request."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    check_parser = commands.add_parser(
+        "check", help="Validate a request without contacting the network."
+    )
+    check_parser.add_argument("--issue-number", required=True, type=_positive_issue)
+    check_parser.add_argument("--body-file", required=True, type=Path)
+    check_parser.add_argument("--comment-file", required=True, type=Path)
+    args = parser.parse_args()
+
+    with args.body_file.open(encoding="utf-8", newline="") as body_file:
+        request, errors = check(body_file.read(), args.issue_number)
+    if request is None:
+        _write_result("invalid", invalid_comment(errors), args.comment_file)
+    else:
+        _write_result("pending", pending_comment(request), args.comment_file)
+
+
+if __name__ == "__main__":
+    main()
