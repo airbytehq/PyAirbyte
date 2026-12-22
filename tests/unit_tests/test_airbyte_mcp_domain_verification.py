@@ -243,17 +243,14 @@ def test_exact_uri_preserves_path(path: str) -> None:
 
 
 def test_request_script_exports_canonical_uri_through_runpy(tmp_path: Path) -> None:
+    code = "; ".join([
+        "import runpy, sys",
+        "canonical_uri = runpy.run_path(sys.argv[1])['canonical_uri']",
+        "uri = canonical_uri('https://App.Example.com/cb', 'example.com')",
+        "assert uri == 'https://app.example.com/cb'",
+    ])
     subprocess.run(
-        [
-            sys.executable,
-            "-I",
-            "-c",
-            "import runpy, sys; "
-            "canonical_uri = runpy.run_path(sys.argv[1])['canonical_uri']; "
-            "assert canonical_uri('https://App.Example.com/cb', 'example.com') "
-            "== 'https://app.example.com/cb'",
-            str(SCRIPT_FILE),
-        ],
+        [sys.executable, "-I", "-c", code, str(SCRIPT_FILE)],
         cwd=tmp_path,
         check=True,
         timeout=10,
