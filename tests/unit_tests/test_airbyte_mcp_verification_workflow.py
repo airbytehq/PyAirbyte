@@ -45,6 +45,8 @@ def test_invalidation_can_report_when_the_offline_check_is_skipped() -> None:
     assert '$command != "verify" or .state == "open"' in fetch["run"]
     report = jobs["report"]
     assert "needs.prepare.outputs.body-hash != ''" in report["if"]
+    assert "needs.prepare.result != 'success'" in report["if"]
+    assert "needs.prepare.result != 'skipped'" in report["if"]
     assert (
         "github.event.action == 'edited' || github.event.action == 'reopened'"
         in report["if"]
@@ -61,15 +63,13 @@ def test_edit_uses_latest_verified_comment_before_removing_label_or_posting() ->
     workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
     steps = workflow["jobs"]["report"]["steps"]
     current = steps[0]["run"]
-    assert (
-        'select(.user.login == "github-actions[bot]" and .user.type == "Bot")'
-        in current
-    )
+    assert 'select(.author.__typename == "Bot" and' in current
     assert 'startswith("### Domain verified\\n")' in current
     assert "Checked issue body SHA-256:" in current
     assert "page <= 10" in current
     assert "timeout --kill-after=1s 5s gh api" in current
-    assert "verified_hash=${page_hash:-$verified_hash}" in current
+    assert "comments(last: 100, before: $before)" in current
+    assert "first(.nodes | reverse[]" in current
     still_verified = current.index('if [[ "$verified_hash" == "$current_hash" ]]; then')
     invalidate = current.index('echo "invalidate=true"')
     matches = current.index('echo "matches=true"')
@@ -83,27 +83,33 @@ def test_edit_uses_latest_verified_comment_before_removing_label_or_posting() ->
     sys.platform != "linux" or shutil.which("jq") is None,
     reason="Requires Linux and jq",
 )
-@pytest.mark.parametrize("history", ["timeout", "oversized", "current"])
+@pytest.mark.parametrize(
+    "history", ["timeout", "oversized", "current", "verify-failed", "verify-passed"]
+)
 def test_edit_report_handles_bounded_history(tmp_path: Path, history: str) -> None:
     workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
     script = workflow["jobs"]["report"]["steps"][0]["run"]
     output = tmp_path / "output"
     calls = tmp_path / "calls"
-    mock_api = """
+    mock_api = r"""
     timeout() {
       case "${*: -1}" in
-        *comments*)
+        before=*)
           printf '%s\n' "${*: -1}" >> "$MOCK_CALLS"
           if [[ "$MOCK_HISTORY" == timeout ]]; then
             return 124
-          elif [[ "$MOCK_HISTORY" == oversized || "${*: -1}" == *'&page=1' ]]; then
-            jq -nc '[range(100) | {user: {login: "reader", type: "User"}}]'
+          elif [[ "$MOCK_HISTORY" == oversized || "${*: -1}" == before=null ]]; then
+            echo '{"data":{"repository":{"issue":{"comments":{"nodes":[],"pageInfo":{"hasPreviousPage":true,"startCursor":"older"}}}}}}'
           else
-            jq -nc --arg hash "$CHECKED_HASH" '[{user: {login: "github-actions[bot]", type: "Bot"},
-                body: ("### Domain verified\n\nChecked issue body SHA-256: \u0060" + $hash + "\u0060\n")}]'
+            jq -nc --arg hash "$CHECKED_HASH" '{data: {repository: {issue: {comments: {
+              pageInfo: {hasPreviousPage: true, startCursor: "unneeded"},
+              nodes: [{author: {login: "github-actions", __typename: "Bot"},
+                body: ("### Domain verified\n\nChecked issue body SHA-256: \u0060" + $hash + "\u0060\n")}]
+            }}}}}'
           fi
           ;;
         *)
+          if [[ "$MOCK_HISTORY" == verify-* ]]; then return 124; fi
           printf '%s\n' '{"state":"open","body":"","labels":[{"name":"verified"},{"name":"request"}]}'
           ;;
       esac
@@ -121,14 +127,25 @@ def test_edit_report_handles_bounded_history(tmp_path: Path, history: str) -> No
             "ISSUE_NUMBER": "1",
             "REQUEST_LABEL": "request",
             "VERIFIED_LABEL": "verified",
-            "EVENT_ACTION": "edited",
+            "EVENT_ACTION": "created" if history.startswith("verify-") else "edited",
+            "COMMAND": "verify" if history.startswith("verify-") else "check",
+            "CHECK_RESULT": "verified" if history == "verify-passed" else "failed",
             "CHECKED_HASH": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         },
         text=True,
         capture_output=True,
-        check=True,
+        check=False,
         timeout=10,
     )
+    if history == "verify-failed":
+        assert result.returncode == 0
+        assert output.read_text().splitlines() == ["labeled=true", "invalidate=true"]
+        return
+    if history == "verify-passed":
+        assert result.returncode == 1
+        assert not output.exists()
+        return
+    assert result.returncode == 0, result.stderr
     assert (
         len(calls.read_text().splitlines())
         == {"timeout": 1, "oversized": 10, "current": 2}[history]
@@ -142,6 +159,75 @@ def test_edit_report_handles_bounded_history(tmp_path: Path, history: str) -> No
             "invalidate=true",
             "matches=true",
         ]
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux" or shutil.which("jq") is None,
+    reason="Requires Linux and jq",
+)
+@pytest.mark.parametrize(
+    ("history", "pages", "status", "outputs"),
+    [
+        ("complete", 2, 0, ["allowed=true", "counted=true", "last=true"]),
+        ("limit", 1, 0, []),
+        ("incomplete", 10, 1, []),
+    ],
+)
+def test_attempt_scan_never_treats_truncated_history_as_a_fresh_limit(
+    tmp_path: Path, history: str, pages: int, status: int, outputs: list[str]
+) -> None:
+    script = WORKFLOW.parents[2] / "scripts/airbyte_mcp_verify_attempt.sh"
+    (tmp_path / "request.json").write_text('{"user":{"login":"author"}}')
+    output = tmp_path / "output"
+    output.touch()
+    mock_api = r"""
+    timeout() {
+      case "${*: -1}" in
+        before=*)
+          echo saw-page >&2
+          if [[ "$MOCK_HISTORY" == limit ]]; then size=10; else size=0; fi
+          if [[ "$MOCK_HISTORY" == complete && "${*: -1}" == before=older ]]; then
+            size=9; more=false
+          else
+            more=true
+          fi
+          jq -nc --argjson size "$size" --argjson more "$more" --arg marker "$ATTEMPT_MARKER" '
+            {data: {repository: {issue: {comments: {pageInfo: {hasPreviousPage: $more, startCursor: "older"},
+              nodes: [range($size) | {author: {login: "github-actions", __typename: "Bot"}, body: $marker}]}
+            }}}}'
+          ;;
+        *) echo read ;;
+      esac
+    }
+    export -f timeout
+    bash "$1"
+    """
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            mock_api,
+            "test",
+            str(script),
+        ],
+        env={
+            **os.environ,
+            "MOCK_HISTORY": history,
+            "RUNNER_TEMP": str(tmp_path),
+            "GITHUB_OUTPUT": str(output),
+            "GITHUB_REPOSITORY": "example/test",
+            "ISSUE_NUMBER": "1",
+            "COMMENTER": "author",
+            "ATTEMPT_MARKER": "attempt",
+            "ATTEMPT_LIMIT": "10",
+        },
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == status, result.stderr
+    assert result.stderr.count("saw-page") == pages
+    assert output.read_text().splitlines() == outputs
 
 
 def test_verification_label_requires_posted_evidence() -> None:
