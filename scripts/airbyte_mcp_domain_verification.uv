@@ -1,7 +1,7 @@
-#!/usr/bin/env -S uv run --script --python 3.13
+#!/usr/bin/env -S uv run --locked --script --python 3.13
 # /// script
 # requires-python = ">=3.11,<3.14"
-# dependencies = ["dnspython>=2.8.0,<3.0"]
+# dependencies = ["dnspython>=2.9.2,<3.0"]
 # ///
 # Copyright (c) 2026 Airbyte, Inc., all rights reserved.
 """Check requests to list trusted Airbyte MCP redirect URLs."""
@@ -35,6 +35,7 @@ import dns.resolver
 
 
 MAX_URIS = 10
+MAX_DISPLAYED_URI_ERRORS = 20
 MAX_HOSTS = 5
 MAX_URI_LENGTH = 2048
 MAX_HOST_LENGTH = 253
@@ -61,13 +62,14 @@ FORM_FIELDS = (
     "Domain to verify",
     "Redirect URIs",
     "Public documentation link",
-    "Company links",
 )
+OPTIONAL_FORM_FIELDS = ("Company links",)
 HOST_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 URI_PATH = re.compile(r"/[a-zA-Z0-9/._~-]*")
 CONTROL = r"\x00-\x1f\x7f-\x9f"
 LINK_FORBIDDEN = re.compile(rf"[\s\\{CONTROL}]")
 URI_FORBIDDEN = re.compile(rf"[\s\\*?#\[\]@{CONTROL}]")
+HTML = re.compile(r"<\s*(?:[!/]|[a-z])", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -119,19 +121,25 @@ def _in_domain(host: str, domain: str) -> bool:
 
 
 def _parse_fields(body: str) -> tuple[dict[str, str], list[str]]:
+    if HTML.search(body):
+        return {}, ["Remove HTML tags and HTML comments from the request."]
     sections: dict[str, list[list[str]]] = {}
     current: list[str] | None = None
     for line in body.replace("\r\n", "\n").split("\n"):
         if line.startswith("### "):
             heading = line[4:]
+            if heading not in FORM_FIELDS + OPTIONAL_FORM_FIELDS:
+                return {}, ["Keep only the five headings from the request form."]
             current = []
             sections.setdefault(heading, []).append(current)
         elif current is not None:
             current.append(line)
+        elif line.strip():
+            return {}, ["Remove text before the first heading in the request form."]
 
     fields = {}
     errors = []
-    for heading in FORM_FIELDS:
+    for heading in FORM_FIELDS + OPTIONAL_FORM_FIELDS:
         matches = sections.get(heading, [])
         if len(matches) > 1:
             errors.append(f"**{heading}:** Keep exactly one section with this heading.")
@@ -140,7 +148,8 @@ def _parse_fields(body: str) -> tuple[dict[str, str], list[str]]:
             or (not (value := "\n".join(matches[0]).strip("\n")).strip())
             or (value.strip() == "_No response_")
         ):
-            errors.append(f"**{heading}:** Fill in this required field.")
+            if heading in FORM_FIELDS:
+                errors.append(f"**{heading}:** Fill in this required field.")
         else:
             fields[heading] = value
     return fields, errors
@@ -195,12 +204,22 @@ def _redirect_uris(value: str, domain: str) -> tuple[tuple[str, ...], list[str]]
     for line_number, line in enumerate(value.split("\n"), start=1):
         if not line:
             continue
-        try:
-            canonical = canonical_uri(line, domain)
-        except ValueError as error:
-            errors.append(f"**Redirect URIs (line {line_number}):** {error}")
+        if "," in line:
+            reason = "Enter one URL per line, without commas."
         else:
-            uris[canonical] = urlsplit(canonical).netloc
+            try:
+                canonical = canonical_uri(line, domain)
+            except ValueError as error:
+                reason = str(error)
+            else:
+                uris[canonical] = urlsplit(canonical).netloc
+                continue
+        errors.append(f"**Redirect URIs (line {line_number}):** {reason}")
+        if len(errors) == MAX_DISPLAYED_URI_ERRORS:
+            errors.append(
+                "**Redirect URIs:** Fix the lines shown above and check the remaining URLs."
+            )
+            break
 
     if len(uris) > MAX_URIS:
         errors.append(f"**Redirect URIs:** Include at most {MAX_URIS} distinct URLs.")
@@ -282,7 +301,7 @@ class _PublicResolver(dns.resolver.Resolver):
         qname: dns.name.Name | str,
         rdtype: dns.rdatatype.RdataType | str = dns.rdatatype.A,
         rdclass: dns.rdataclass.RdataClass | str = dns.rdataclass.IN,
-        tcp: bool = False,  # noqa: FBT001, FBT002 - dnspython passes tcp positionally.
+        tcp: bool = True,  # noqa: ARG002, FBT001, FBT002 - matches dnspython's signature.
         *,
         lifetime: float | None = None,
     ) -> dns.resolver.Answer:
@@ -298,7 +317,7 @@ class _PublicResolver(dns.resolver.Resolver):
                     qname,
                     rdtype,
                     rdclass,
-                    tcp=tcp,
+                    tcp=True,
                     lifetime=_remaining(deadline, DNS_TIMEOUT),
                     search=False,
                 )
@@ -339,7 +358,7 @@ def _authoritative_txt(record_name: str, address: str, deadline: float) -> tuple
             response = _txt_response(query, address, deadline)
         except _DeadlineExceededError:
             raise
-        except (OSError, dns.exception.DNSException):
+        except (OSError, EOFError, dns.exception.DNSException):
             if attempt == DNS_ATTEMPTS - 1:
                 raise
             continue
@@ -405,7 +424,7 @@ def _txt_error(
             values = _authoritative_txt(request.record_name, address, deadline)
         except _DeadlineExceededError:
             raise
-        except (OSError, dns.exception.DNSException):
+        except (OSError, EOFError, dns.exception.DNSException):
             continue
         if expected in values:
             return None
@@ -482,13 +501,21 @@ def verify(request: Request) -> list[str]:
         return [f"Verification did not finish within {REQUEST_TIMEOUT} seconds."]
 
 
-def _verified_comment(request: Request) -> str:
-    entries = "\n".join(f"{uri} {request.domain} {request.issue}" for uri in request.uris)
+def _verified_comment(request: Request, body_hash: str) -> str:
+    entries = json.dumps(
+        [
+            {"uri": uri, "verified_domain": request.domain, "issue_number": request.issue}
+            for uri in request.uris
+        ],
+        indent=2,
+    )
     return (
         "### Domain verified\n\n"
-        "An Airbyte maintainer will review this request. If approved, add these lines to the "
-        "trusted redirect URLs list:\n\n"
-        f"```text\n{entries}\n```\n\n"
+        f"Verified domain: `{request.domain}`\n\n"
+        f"Checked issue body SHA-256: `{body_hash}`\n\n"
+        f"Reviewer: assess whether `{request.domain}` belongs to the company or app. "
+        "If approved, append these objects to the trusted redirect list's `entries` array:\n\n"
+        f"```json\n{entries}\n```\n\n"
         "Leave the TXT record in place while the URLs are listed. Airbyte rechecks it weekly.\n"
     )
 
@@ -658,8 +685,8 @@ def _recheck_list(list_file: Path, comments_dir: Path | None, results_file: Path
 
 
 def _run_request(args: argparse.Namespace) -> None:
-    with args.body_file.open(encoding="utf-8", newline="") as body_file:
-        request, errors = check(body_file.read(), args.issue_number)
+    body = args.body_file.read_bytes()
+    request, errors = check(body.decode("utf-8"), args.issue_number)
     if request is None:
         _write_result("invalid", invalid_comment(errors), args.comment_file)
     elif args.command == "check":
@@ -667,7 +694,11 @@ def _run_request(args: argparse.Namespace) -> None:
     elif failures := verify(request):
         _write_result("not-verified", _not_verified_comment(failures), args.comment_file)
     else:
-        _write_result("verified", _verified_comment(request), args.comment_file)
+        _write_result(
+            "verified",
+            _verified_comment(request, hashlib.sha256(body).hexdigest()),
+            args.comment_file,
+        )
 
 
 def main() -> None:
