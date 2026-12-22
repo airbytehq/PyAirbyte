@@ -12,6 +12,10 @@ body:
         This issue is public. After submitting, you'll receive
         instructions to add a DNS TXT record and request verification. An Airbyte maintainer reviews
         verified requests before adding the URLs to the trusted list.
+
+        On issues with more than 1,000 comments, the workflow may refuse the author's `/verify`
+        if it cannot confirm the attempt count, and a body edit clears the verification label if
+        the latest successful result is outside the scan window. An Airbyte maintainer can still run `/verify`.
   - type: input
     id: app-name
     attributes:
