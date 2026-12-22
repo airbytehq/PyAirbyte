@@ -7,6 +7,18 @@
       ]
     },
     {
+      "id": "two-letter-tld",
+      "verified": [
+        {"uri": "https://app.example.io/cb", "verified_domain": "example.io", "issue_number": 1234}
+      ]
+    },
+    {
+      "id": "punycode-tld",
+      "verified": [
+        {"uri": "https://app.example.xn--p1ai/cb", "verified_domain": "example.xn--p1ai", "issue_number": 1234}
+      ]
+    },
+    {
       "id": "parent-domain",
       "verified": [
         {"uri": "https://app.eu.example.com/oauth/Callback-1._~", "verified_domain": "example.com", "issue_number": 1}
@@ -144,6 +156,30 @@
       "id": "ip-host",
       "verified": [
         {"uri": "https://192.0.2.1/cb", "verified_domain": "example.com", "issue_number": 1234}
+      ]
+    },
+    {
+      "id": "abbreviated-ipv4-host",
+      "verified": [
+        {"uri": "https://127.1/cb", "verified_domain": "127.1", "issue_number": 1234}
+      ]
+    },
+    {
+      "id": "abbreviated-hex-ipv4-host",
+      "verified": [
+        {"uri": "https://0x7f.1/cb", "verified_domain": "0x7f.1", "issue_number": 1234}
+      ]
+    },
+    {
+      "id": "octal-ipv4-host",
+      "verified": [
+        {"uri": "https://0177.0.0.1/cb", "verified_domain": "0177.0.0.1", "issue_number": 1234}
+      ]
+    },
+    {
+      "id": "hex-ipv4-final-label",
+      "verified": [
+        {"uri": "https://127.0.0.0x1/cb", "verified_domain": "127.0.0.0x1", "issue_number": 1234}
       ]
     },
     {

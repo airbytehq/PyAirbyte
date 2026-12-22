@@ -415,9 +415,10 @@ def test_verified_redirect_uri_rejects_non_canonical_callbacks(
         {"uri": "https://App.Example.com/cb"},
         {"verified_domain": "Example.com"},
         {"verified_domain": "com"},
+        {"verified_domain": "example.x"},
         {"verified_domain": "127.0.0.1"},
     ],
-    ids=["upper-host", "upper-domain", "bare-tld", "ip-domain"],
+    ids=["upper-host", "upper-domain", "bare-tld", "single-letter-tld", "ip-domain"],
 )
 def test_verified_redirect_uri_requires_canonical_dns_names(
     tmp_path: Path, overrides: dict[str, str]
