@@ -18,7 +18,7 @@ import socket
 import ssl
 import sys
 import time
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -33,6 +33,7 @@ import dns.rcode
 import dns.rdataclass
 import dns.rdatatype
 import dns.resolver
+from airbyte_mcp_recheck_results import HistoryOrigin, RecheckResult, RecheckResults, read_history
 
 
 if TYPE_CHECKING:
@@ -57,10 +58,7 @@ HTTPS_PORT = 443
 REQUEST_TIMEOUT = 90
 RECHECK_RETRY_DELAY = 30
 RECHECK_TIMEOUT = 20 * 60
-RECHECK_MARKER_LINES = 2
 REMOVAL_DELAY = timedelta(days=6)
-RECHECK_FAILED = "<!-- airbyte-mcp-recheck: failed -->"
-RECHECK_PASSED = "<!-- airbyte-mcp-recheck: passed -->"
 CERTIFICATE_EXPIRED = 10
 CERTIFICATE_HOSTNAME_MISMATCH = 62
 
@@ -582,78 +580,45 @@ def _listed_request(issue: int, entries: list[VerifiedEntry]) -> Request:
     return request
 
 
-@dataclass(frozen=True)
-class _RecheckState:
-    failed: bool
-    created_at: datetime
-    comment_id: int
-    errors: tuple[str, ...]
-
-
-@dataclass(frozen=True)
-class _RecheckResult:
-    issue: int
-    status: str
-    action: str
-    errors: list[str]
-    previous_errors: tuple[str, ...] = ()
-    fingerprint: str = ""
-
-
-def _previous_recheck(comments_file: Path, digest: str) -> _RecheckState | None:
-    newest = None
-    pages = json.loads(comments_file.read_text(encoding="utf-8"))
-    for page in pages:
-        for comment in page:
-            user = comment["user"]
-            if user["login"] != "github-actions[bot]" or user["type"] != "Bot":
-                continue
-            lines = comment["body"].strip().splitlines()
-            if (
-                len(lines) < RECHECK_MARKER_LINES
-                or lines[-2] != f"<!-- airbyte-mcp-recheck-entries: {digest} -->"
-            ):
-                continue
-            if lines[-1] not in {RECHECK_FAILED, RECHECK_PASSED}:
-                continue
-            state = _RecheckState(
-                failed=lines[-1] == RECHECK_FAILED,
-                created_at=datetime.fromisoformat(comment["created_at"].replace("Z", "+00:00")),
-                comment_id=comment["id"],
-                errors=tuple(line[2:] for line in lines if line.startswith("- ")),
-            )
-            if newest is None or (state.created_at, state.comment_id) > (
-                newest.created_at,
-                newest.comment_id,
-            ):
-                newest = state
-    return newest
-
-
 def _recheck_action(
-    issue: int, errors: list[str], previous: _RecheckState | None, now: datetime
-) -> _RecheckResult:
-    failed_before = previous is not None and previous.failed
+    issue: int, digest: str, errors: list[str], previous: RecheckResult | None, now: datetime
+) -> RecheckResult:
+    first_failure = (
+        previous.first_failure_at if previous and previous.fingerprint == digest else None
+    )
     if not errors:
-        return _RecheckResult(issue, "pass", "recover" if failed_before else "none", errors)
-    if previous is None or not previous.failed:
-        return _RecheckResult(issue, "fail", "warn", errors)
-    if now - previous.created_at >= REMOVAL_DELAY:
-        return _RecheckResult(issue, "fail", "propose-removal", errors, previous.errors)
-    return _RecheckResult(issue, "fail", "none", errors)
+        return RecheckResult(
+            issue=issue,
+            status="pass",
+            action="recover" if first_failure else "none",
+            errors=errors,
+            previous_errors=[],
+            fingerprint=digest,
+        )
+    if first_failure is None:
+        # Lost history restarts the warning interval; absence never counts toward removal.
+        action = "warn"
+    elif now - first_failure >= REMOVAL_DELAY:
+        action = "propose-removal"
+    else:
+        action = "none"
+    return RecheckResult(
+        issue=issue,
+        status="fail",
+        action=action,
+        errors=errors,
+        previous_errors=previous.errors if previous and action == "propose-removal" else [],
+        fingerprint=digest,
+        first_failure_at=first_failure or now,
+    )
 
 
-def _ordered_issues(issues: list[int], previous_file: Path | None, now: datetime) -> list[int]:
+def _ordered_issues(
+    issues: list[int], previous: dict[int, RecheckResult], now: datetime
+) -> list[int]:
     if not issues:
         return issues
-    if previous_file is None or not previous_file.is_file():
-        completed = set()
-    else:
-        try:
-            previous = json.loads(previous_file.read_bytes())["results"]
-            completed = {row["issue"] for row in previous if row["status"] in {"pass", "fail"}}
-        except (KeyError, TypeError, ValueError, OSError):
-            completed = set()
+    completed = {issue for issue, row in previous.items() if row.status in {"pass", "fail"}}
     offset = (now.date().toordinal() // 7) % len(issues)
     rotated = issues[offset:] + issues[:offset]
     return sorted(rotated, key=completed.__contains__)
@@ -661,25 +626,34 @@ def _ordered_issues(issues: list[int], previous_file: Path | None, now: datetime
 
 def _recheck_list(
     list_file: Path,
-    comments_dir: Path | None,
     results_file: Path,
     previous_file: Path | None = None,
+    history: HistoryOrigin | None = None,
 ) -> None:
     from airbyte_mcp_trusted_list import TrustedList, fingerprint  # noqa: PLC0415
 
     trusted = TrustedList.read(list_file)
-    results: dict[int, _RecheckResult] = {}
-    pending: list[tuple[Request, str, _RecheckState | None, float]] = []
+    results: dict[int, RecheckResult] = {}
+    pending: list[tuple[Request, str, RecheckResult | None, float]] = []
     deadline = time.monotonic() + RECHECK_TIMEOUT
     now = datetime.now(tz=timezone.utc)
+    previous_results: dict[int, RecheckResult] = {}
+    if previous_file is not None:
+        try:
+            previous_results = {row.issue: row for row in read_history(previous_file, now).results}
+        except (OSError, ValueError):
+            print(
+                "No readable prior recheck history; failure warnings start a new interval.",
+                file=sys.stderr,
+            )
 
-    def save(result: _RecheckResult) -> None:
+    def save(result: RecheckResult) -> None:
         results[result.issue] = result
-        _save_recheck_results(results_file, trusted.digest, results)
+        _save_recheck_results(results_file, trusted.digest, results, history)
 
-    _save_recheck_results(results_file, trusted.digest, results)
+    _save_recheck_results(results_file, trusted.digest, results, history)
     groups = trusted.groups()
-    for issue in _ordered_issues(list(groups), previous_file, now):
+    for issue in _ordered_issues(list(groups), previous_results, now):
         entries = groups[issue]
         digest = fingerprint(entries)
         try:
@@ -687,10 +661,8 @@ def _recheck_list(
         except ValueError as error:
             save(_recheck_error(issue, digest, str(error)))
             continue
+        previous = previous_results.get(issue)
         try:
-            previous = (
-                _previous_recheck(comments_dir / f"{issue}.json", digest) if comments_dir else None
-            )
             _remaining(deadline, RECHECK_TIMEOUT)
             errors = _recheck_failures(request, deadline)
         except Exception:
@@ -699,7 +671,7 @@ def _recheck_list(
         if errors:
             pending.append((request, digest, previous, time.monotonic() + RECHECK_RETRY_DELAY))
         else:
-            save(replace(_recheck_action(issue, errors, previous, now), fingerprint=digest))
+            save(_recheck_action(issue, digest, errors, previous, now))
 
     for request, digest, previous, retry_at in pending:
         delay = max(0.0, retry_at - time.monotonic())
@@ -713,19 +685,30 @@ def _recheck_list(
         except Exception:
             save(_recheck_error(request.issue, digest))
         else:
-            save(replace(_recheck_action(request.issue, errors, previous, now), fingerprint=digest))
+            save(_recheck_action(request.issue, digest, errors, previous, now))
 
 
 def _recheck_error(
     issue: int, digest: str, reason: str = "Recheck could not complete."
-) -> _RecheckResult:
-    return _RecheckResult(issue, "error", "none", [reason], fingerprint=digest)
+) -> RecheckResult:
+    return RecheckResult(
+        issue=issue,
+        status="error",
+        action="none",
+        errors=[reason],
+        previous_errors=[],
+        fingerprint=digest,
+    )
 
 
-def _save_recheck_results(path: Path, digest: str, results: dict[int, _RecheckResult]) -> None:
-    payload = {"list_sha256": digest, "results": [asdict(result) for result in results.values()]}
+def _save_recheck_results(
+    path: Path, digest: str, results: dict[int, RecheckResult], history: HistoryOrigin | None
+) -> None:
+    payload = RecheckResults(list_sha256=digest, results=list(results.values()), history=history)
     temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    temporary.write_text(
+        payload.model_dump_json(indent=2, exclude_none=True) + "\n", encoding="utf-8"
+    )
     temporary.replace(path)
 
 
@@ -788,17 +771,19 @@ def main() -> None:
 
     recheck = commands.add_parser("recheck", help="Recheck listed redirects.")
     recheck.add_argument("--list-file", required=True, type=Path)
-    recheck.add_argument("--comments-dir", type=Path)
     recheck.add_argument("--results-file", required=True, type=Path)
     recheck.add_argument("--previous-results-file", type=Path)
+    recheck.add_argument("--record-history", action="store_true")
+    validate_history = commands.add_parser("validate-recheck-history")
+    validate_history.add_argument("--results-file", required=True, type=Path)
+    validate_history.add_argument("--run-id", required=True, type=int)
+    validate_history.add_argument("--run-attempt", required=True, type=int)
     contract = commands.add_parser("check-contract", help="Check shared redirect validation cases.")
     contract.add_argument("--fixture", required=True, type=Path)
     list_issues = commands.add_parser(
         "list-issues", help="Print the issue numbers in the trusted list."
     )
     list_issues.add_argument("--list-file", required=True, type=Path)
-    list_issues.add_argument("--previous-results-file", type=Path)
-    list_issues.add_argument("--with-fingerprints", action="store_true")
     remove = commands.add_parser("remove", help="Remove only the entries for one issue.")
     remove.add_argument("--list-file", required=True, type=Path)
     remove.add_argument("--issue", required=True, type=_positive_issue)
@@ -806,20 +791,29 @@ def main() -> None:
 
     try:
         if args.command == "recheck":
-            _recheck_list(
-                args.list_file, args.comments_dir, args.results_file, args.previous_results_file
+            history = None
+            if args.record_history:
+                history = HistoryOrigin(
+                    run_id=int(os.environ["GITHUB_RUN_ID"]),
+                    run_attempt=int(os.environ["GITHUB_RUN_ATTEMPT"]),
+                    dry_run=False,
+                )
+            _recheck_list(args.list_file, args.results_file, args.previous_results_file, history)
+        elif args.command == "validate-recheck-history":
+            read_history(
+                args.results_file,
+                datetime.now(tz=timezone.utc),
+                origin=HistoryOrigin(
+                    run_id=args.run_id, run_attempt=args.run_attempt, dry_run=False
+                ),
             )
         elif args.command == "check-contract":
             _check_contract(args.fixture)
         elif args.command == "list-issues":
-            from airbyte_mcp_trusted_list import TrustedList, fingerprint  # noqa: PLC0415
+            from airbyte_mcp_trusted_list import TrustedList  # noqa: PLC0415
 
-            groups = TrustedList.read(args.list_file).groups()
-            for issue in _ordered_issues(
-                list(groups), args.previous_results_file, datetime.now(tz=timezone.utc)
-            ):
-                digest = f"\t{fingerprint(groups[issue])}" if args.with_fingerprints else ""
-                sys.stdout.write(f"{issue}{digest}\n")
+            for issue in TrustedList.read(args.list_file).groups():
+                sys.stdout.write(f"{issue}\n")
         elif args.command == "remove":
             from airbyte_mcp_trusted_list import TrustedList  # noqa: PLC0415
 

@@ -33,7 +33,6 @@ jobs:
     permissions:
       actions: read
       contents: read
-      issues: read
     outputs:
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
       source-revision: ${{ steps.source.outputs.commit }}
@@ -76,53 +75,47 @@ jobs:
           fi
 
       - name: Fetch results from the previous scheduled recheck
+        if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           if previous=$(timeout --kill-after=1s 15s gh api --method GET \
             "repos/$GITHUB_REPOSITORY/actions/workflows/airbyte-mcp-domain-recheck.yml/runs" \
-            -f event=schedule -f branch="$DEFAULT_BRANCH" -f status=completed -F per_page=1 \
-            --jq '.workflow_runs[0] // empty | [.id, .run_attempt] | @tsv') &&
-            [[ -n "$previous" ]]; then
-            read -r run_id attempt <<< "$previous"
-            if ! timeout --kill-after=1s 30s gh run download "$run_id" --repo "$GITHUB_REPOSITORY" \
-              --name "domain-recheck-results-$attempt" --dir "$RUNNER_TEMP/previous-recheck"; then
-              echo '::warning::Previous results unavailable; using the weekly rotation.'
+            -f event=schedule -f branch="$DEFAULT_BRANCH" -f status=success -F per_page=5 |
+            jq -r --arg branch "$DEFAULT_BRANCH" --argjson current "$GITHUB_RUN_NUMBER" '
+              .workflow_runs | map(select(.head_branch == $branch and .event == "schedule" and
+                .conclusion == "success" and .run_number < $current)) |
+              sort_by(.run_number) | last // empty | [.id, .run_attempt] | @tsv'); then
+            IFS=$'\t' read -r run_id attempt <<< "$previous"
+            if [[ "$run_id" =~ ^[1-9][0-9]*$ && "$attempt" =~ ^[1-9][0-9]*$ ]]; then
+              candidate=$(mktemp -d "$RUNNER_TEMP/recheck-history.XXXXXXXX")
+              if timeout --kill-after=1s 15s gh run download "$run_id" --repo "$GITHUB_REPOSITORY" \
+                --name "domain-recheck-results-$attempt" --dir "$candidate" &&
+                timeout --kill-after=1s 10s "$SCRIPT" validate-recheck-history \
+                  --results-file "$candidate/recheck-results.json" --run-id "$run_id" --run-attempt "$attempt"; then
+                mv -- "$candidate/recheck-results.json" "$RUNNER_TEMP/previous-recheck-results.json"
+                exit 0
+              fi
             fi
           fi
-
-      - name: Find request issues in the trusted list
-        run: |
-          if ! "$SCRIPT" list-issues --list-file "rc/$LIST_FILE" \
-            --with-fingerprints \
-            --previous-results-file "$RUNNER_TEMP/previous-recheck/recheck-results.json" \
-            > "$RUNNER_TEMP/recheck-issues.txt"; then
-            {
-              echo '### Domain recheck could not start'
-              echo 'Inspect the trusted redirect list and the Find request issues step log. No removal actions were taken.'
-            } >> "$GITHUB_STEP_SUMMARY"
-            exit 1
-          fi
-
-      - name: Fetch request issue comments
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          if ! timeout --kill-after=5s 180s bash source/scripts/airbyte_mcp_recheck_history.sh \
-            "$RUNNER_TEMP/recheck-comments" < "$RUNNER_TEMP/recheck-issues.txt"; then
-            echo '::warning::Could not finish fetching request histories. Unavailable histories will not count toward removal.'
-          fi
+          echo '::warning::No usable scheduled history. Failure warnings start a new interval.'
 
       - name: Recheck redirects and determine actions
         id: check
+        shell: bash
         env:
           DRY_RUN: ${{ inputs.dry-run }}
+          RECORD_HISTORY: ${{ github.event_name == 'schedule' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && inputs.dry-run != true }}
         run: |
+          history=()
+          if [[ "$RECORD_HISTORY" == true ]]; then
+            history+=(--record-history)
+          fi
           "$SCRIPT" recheck --list-file "rc/$LIST_FILE" \
-            --comments-dir "$RUNNER_TEMP/recheck-comments" \
-            --previous-results-file "$RUNNER_TEMP/previous-recheck/recheck-results.json" \
-            --results-file "$RUNNER_TEMP/recheck-results.json"
+            --previous-results-file "$RUNNER_TEMP/previous-recheck-results.json" \
+            --results-file "$RUNNER_TEMP/recheck-results.json" "${history[@]}"
           {
             echo '### Domain recheck results'
             if jq -e 'any(.results[]; .status == "error")' "$RUNNER_TEMP/recheck-results.json" > /dev/null; then
@@ -137,13 +130,13 @@ jobs:
 
       - name: Upload recheck results
         id: upload
-        if: inputs.dry-run != true
+        if: inputs.dry-run != true && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
         uses: actions/upload-artifact@v6.0.0
         with:
           name: domain-recheck-results-${{ github.run_attempt }}
           path: ${{ runner.temp }}/recheck-results.json
           if-no-files-found: error
-          retention-days: 15
+          retention-days: 90
 
       - name: Flag incomplete rechecks
         env:

@@ -12,7 +12,7 @@ import runpy
 import ssl
 import sys
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -721,22 +721,8 @@ SAMPLE_LIST = (
 )
 
 
-def _recheck_comment(
-    marker: str,
-    created_at: datetime,
-    comment_id: int,
-    login: str = "github-actions[bot]",
-    digest: str = "test",
-) -> dict[str, object]:
-    return {
-        "id": comment_id,
-        "created_at": created_at.isoformat().replace("+00:00", "Z"),
-        "user": {
-            "login": login,
-            "type": "Bot" if login == "github-actions[bot]" else "User",
-        },
-        "body": f"Latest check\n\n- Prior DNS failure\n\n<!-- airbyte-mcp-recheck-entries: {digest} -->\n{marker}",
-    }
+def _history_origin(run_id: int) -> verification.HistoryOrigin:
+    return verification.HistoryOrigin(run_id=run_id, run_attempt=1, dry_run=False)
 
 
 def test_recheck_checks_each_listed_issue_and_retries_failures(
@@ -745,21 +731,19 @@ def test_recheck_checks_each_listed_issue_and_retries_failures(
     trusted_file = tmp_path / "trusted.json"
     trusted_file.write_bytes(SAMPLE_LIST.encode())
     results_file = tmp_path / "results.json"
-    comments_dir = tmp_path / "comments"
-    comments_dir.mkdir()
+    previous = tmp_path / "previous.json"
     now = datetime.now(tz=timezone.utc)
-    prior_comment = _recheck_comment(
-        verification.RECHECK_FAILED,
+    trusted = trusted_list.TrustedList.read(trusted_file)
+    prior = verification._recheck_action(
+        123,
+        trusted_list.fingerprint(trusted.groups()[123]),
+        ["Prior DNS failure"],
+        None,
         now - timedelta(days=7),
-        1,
-        digest=trusted_list.fingerprint(
-            trusted_list.TrustedList.read(trusted_file).groups()[123]
-        ),
     )
-    (comments_dir / "123.json").write_text(
-        json.dumps([[prior_comment]]), encoding="utf-8"
+    verification._save_recheck_results(
+        previous, trusted.digest, {123: prior}, _history_origin(12)
     )
-    (comments_dir / "124.json").write_text("[[]]", encoding="utf-8")
     checked: list[str] = []
     delays: list[int] = []
     monkeypatch.setattr(verification, "_txt_errors", lambda *_: [])
@@ -785,8 +769,8 @@ def test_recheck_checks_each_listed_issue_and_retries_failures(
             "recheck",
             "--list-file",
             str(trusted_file),
-            "--comments-dir",
-            str(comments_dir),
+            "--previous-results-file",
+            str(previous),
             "--results-file",
             str(results_file),
         ],
@@ -813,6 +797,7 @@ def test_recheck_checks_each_listed_issue_and_retries_failures(
             "errors": ["TLS failed"],
             "previous_errors": ["Prior DNS failure"],
             "fingerprint": trusted_list.fingerprint(groups[123]),
+            "first_failure_at": prior.model_dump(mode="json")["first_failure_at"],
         },
         {
             "issue": 124,
@@ -825,21 +810,27 @@ def test_recheck_checks_each_listed_issue_and_retries_failures(
     ]
 
 
-def test_recheck_isolates_missing_issue_history(
+def test_recheck_without_readable_history_starts_a_new_warning_interval(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     trusted_file = tmp_path / "trusted.json"
     trusted_file.write_bytes(SAMPLE_LIST.encode())
-    (tmp_path / "124.json").write_text("[[]]", encoding="utf-8")
+    previous = tmp_path / "previous.json"
+    previous.write_text("not JSON")
     results_file = tmp_path / "results.json"
-    monkeypatch.setattr(verification, "_verify_before", lambda *_: [])
+    monkeypatch.setattr(
+        verification, "_verify_before", lambda *_: ["Missing DNS proof"]
+    )
+    monkeypatch.setattr(verification, "RECHECK_RETRY_DELAY", 0)
 
-    verification._recheck_list(trusted_file, tmp_path, results_file)
+    verification._recheck_list(
+        trusted_file, results_file, previous, _history_origin(13)
+    )
 
     results = json.loads(results_file.read_bytes())["results"]
     assert sorted((row["issue"], row["status"], row["action"]) for row in results) == [
-        (123, "error", "none"),
-        (124, "pass", "none"),
+        (123, "fail", "warn"),
+        (124, "fail", "warn"),
     ]
 
 
@@ -864,7 +855,7 @@ def test_recheck_surfaces_invalid_group_without_counting_it_as_failure(
 
     monkeypatch.setattr(verification, "_verify_before", verify)
 
-    verification._recheck_list(trusted_file, None, results_file)
+    verification._recheck_list(trusted_file, results_file)
 
     assert checked == [124]
     error, passing = sorted(
@@ -896,7 +887,7 @@ def test_recheck_keeps_same_domain_issues_independent(
         "_verify_before",
         lambda request, _: [] if len(request.uris) == 4 else ["Wrong group"],
     )
-    verification._recheck_list(path, None, output)
+    verification._recheck_list(path, output)
     assert sorted(
         (row["issue"], row["status"])
         for row in json.loads(output.read_bytes())["results"]
@@ -907,14 +898,12 @@ def test_recheck_keeps_same_domain_issues_independent(
     ]
 
 
-def test_recheck_orders_unfinished_before_completed_and_rotates(tmp_path: Path) -> None:
-    previous = tmp_path / "previous.json"
-    previous.write_text(
-        json.dumps({
-            "results": [{"issue": 2, "status": "pass"}, {"issue": 3, "status": "error"}]
-        })
-    )
+def test_recheck_orders_unfinished_before_completed_and_rotates() -> None:
     now = datetime(2026, 12, 21, tzinfo=timezone.utc)
+    previous = {
+        2: verification._recheck_action(2, "a" * 64, [], None, now),
+        3: verification._recheck_error(3, "b" * 64),
+    }
     issues = [1, 2, 3, 4]
     assert verification._ordered_issues(issues, previous, now)[-1] == 2
     assert verification._ordered_issues(
@@ -952,8 +941,15 @@ def test_recheck_request_timeouts_advance_failure_history(
         json.dumps({"legacy": [], "verified": SAMPLE_VERIFIED[:1]}).encode()
     )
     output = tmp_path / "results.json"
-    comments = tmp_path / "123.json"
-    comments.write_text("[[]]")
+    now = datetime(2026, 12, 7, tzinfo=timezone.utc)
+    days = [0]
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> datetime:
+            return now + timedelta(days=days[0])
+
+    monkeypatch.setattr(verification, "datetime", Clock)
     clock = [0.0]
 
     def verify(_request: verification.Request, deadline: float) -> list[str]:
@@ -966,21 +962,18 @@ def test_recheck_request_timeouts_advance_failure_history(
     monkeypatch.setattr(verification.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(verification.time, "sleep", sleep)
     monkeypatch.setattr(verification, "_verify_before", verify)
-    verification._recheck_list(path, tmp_path, output)
+    verification._recheck_list(path, output, history=_history_origin(21))
     first = json.loads(output.read_bytes())["results"][0]
     assert (first["status"], first["action"]) == ("fail", "warn")
-    prior = _recheck_comment(
-        verification.RECHECK_FAILED,
-        datetime.now(tz=timezone.utc) - timedelta(days=7),
-        1,
-        digest=first["fingerprint"],
-    )
-    comments.write_text(json.dumps([[prior]]))
-    verification._recheck_list(path, tmp_path, output)
+    previous = tmp_path / "previous.json"
+    output.rename(previous)
+    days[0] = 7
+    verification._recheck_list(path, output, previous, _history_origin(22))
     second = json.loads(output.read_bytes())["results"][0]
     assert (second["status"], second["action"]) == ("fail", "propose-removal")
+    assert second["first_failure_at"] == first["first_failure_at"]
     monkeypatch.setattr(verification, "RECHECK_TIMEOUT", 1)
-    verification._recheck_list(path, tmp_path, output)
+    verification._recheck_list(path, output, previous, _history_origin(23))
     exhausted = json.loads(output.read_bytes())["results"][0]
     assert (exhausted["status"], exhausted["action"]) == ("error", "none")
 
@@ -1002,43 +995,110 @@ def test_recheck_state_matrix(
     previous = (
         None
         if days_ago is None
-        else verification._RecheckState(
-            True, now - timedelta(days=days_ago), 42, ("Prior failure",)
+        else verification._recheck_action(
+            123, "a" * 64, ["Prior failure"], None, now - timedelta(days=days_ago)
         )
     )
     errors = ["Current failure"] if failed_now else []
     assert (
-        verification._recheck_action(123, errors, previous, now).action
+        verification._recheck_action(123, "a" * 64, errors, previous, now).action
         == expected_action
     )
 
 
-def test_only_newest_bot_recheck_comment_controls_state(tmp_path: Path) -> None:
-    time_now = datetime(2026, 12, 21, 14, tzinfo=timezone.utc)
-    failure = _recheck_comment(
-        verification.RECHECK_FAILED, time_now - timedelta(days=7), 1
-    )
-    recovery = _recheck_comment(
-        verification.RECHECK_PASSED, time_now - timedelta(days=1), 2
-    )
-    forged = _recheck_comment(
-        verification.RECHECK_FAILED, time_now, 3, login="requester"
-    )
-    comments_file = tmp_path / "123.json"
-    comments_file.write_text(
-        json.dumps([[failure], [forged, recovery]]), encoding="utf-8"
-    )
+def test_weekly_rechecks_carry_artifact_state_even_with_2000_new_comments(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    start = datetime(2026, 12, 7, tzinfo=timezone.utc)
+    day = 0
+    errors = ["Missing DNS proof"]
 
-    assert verification._previous_recheck(comments_file, "different entries") is None
-    previous = verification._previous_recheck(comments_file, "test")
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> datetime:
+            return start + timedelta(days=day)
 
-    assert previous is not None
-    assert not previous.failed
-    assert previous.comment_id == 2
-    assert (
-        verification._recheck_action(123, ["New failure"], previous, time_now).action
-        == "warn"
+    trusted = tmp_path / "trusted.json"
+    trusted.write_text(json.dumps({"legacy": [], "verified": SAMPLE_VERIFIED[:1]}))
+    history: Path | None = None
+    monkeypatch.setattr(verification, "datetime", Clock)
+    monkeypatch.setattr(verification, "_verify_before", lambda *_: errors)
+    monkeypatch.setattr(verification, "RECHECK_RETRY_DELAY", 0)
+
+    def run(expected: str) -> dict[str, str]:
+        nonlocal history
+        results = tmp_path / f"results-{day}.json"
+        verification._recheck_list(
+            trusted, results, history, _history_origin(100 + day)
+        )
+        history = results
+        [row] = json.loads(results.read_bytes())["results"]
+        assert row["action"] == expected
+        return row
+
+    first = run("warn")
+    (tmp_path / "123.json").write_text(
+        json.dumps({"comments": [{"body": "Unrelated"}] * 2000})
     )
+    day = 5
+    assert run("none")["first_failure_at"] == first["first_failure_at"]
+    day = 7
+    assert run("propose-removal")["first_failure_at"] == first["first_failure_at"]
+    day = 14
+    assert history is not None
+    history.unlink()
+    restarted = run("warn")
+    assert restarted["first_failure_at"] != first["first_failure_at"]
+    day = 19
+    assert run("none")["first_failure_at"] == restarted["first_failure_at"]
+    day = 21
+    assert run("propose-removal")["first_failure_at"] == restarted["first_failure_at"]
+    errors = []
+    day = 28
+    assert "first_failure_at" not in run("recover")
+    errors = ["Missing DNS proof"]
+    day = 35
+    assert run("warn")["first_failure_at"] != restarted["first_failure_at"]
+    trusted.write_text(json.dumps({"legacy": [], "verified": SAMPLE_VERIFIED[:2]}))
+    day = 42
+    assert run("warn")["first_failure_at"] != first["first_failure_at"]
+
+
+@pytest.mark.parametrize(
+    "origin", ["valid", "dry", "wrong-run", "wrong-attempt", "legacy"]
+)
+def test_history_validation_binds_artifact_to_non_dry_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, origin: str
+) -> None:
+    artifact = tmp_path / "results.json"
+    data: dict[str, object] = {"list_sha256": "a" * 64, "results": []}
+    if origin != "legacy":
+        data["history"] = {
+            "run_id": 2 if origin == "wrong-run" else 1,
+            "run_attempt": 2 if origin == "wrong-attempt" else 1,
+            "dry_run": origin == "dry",
+        }
+    artifact.write_text(json.dumps(data))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            str(SCRIPT_FILE),
+            "validate-recheck-history",
+            "--results-file",
+            str(artifact),
+            "--run-id",
+            "1",
+            "--run-attempt",
+            "1",
+        ],
+    )
+    if origin == "valid":
+        verification.main()
+    else:
+        with pytest.raises(SystemExit) as error:
+            verification.main()
+        assert error.value.code == 2
 
 
 def test_remove_deletes_only_target_issue_lines(

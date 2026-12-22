@@ -96,60 +96,91 @@ def test_workflow_flags_fixture_mismatch_after_saving_rechecks() -> None:
     sys.platform != "linux" or shutil.which("jq") is None,
     reason="Requires Linux and jq",
 )
-def test_history_fetch_starts_at_newest_and_distinguishes_no_marker_from_an_api_error(
-    tmp_path: Path,
+@pytest.mark.parametrize("artifact", ["valid", "missing", "invalid"])
+def test_history_fetch_skips_ineligible_runs_and_never_uses_stale_artifacts(
+    tmp_path: Path, artifact: str
 ) -> None:
+    workflow = yaml.safe_load(
+        (
+            SCRIPTS.parent / ".github/workflows/airbyte-mcp-domain-recheck.yml"
+        ).read_text()
+    )
+    steps = {step["name"]: step for step in workflow["jobs"]["recheck"]["steps"]}
+    fetch = steps["Fetch results from the previous scheduled recheck"]
+    assert "github.event.repository.default_branch" in fetch["if"]
+    assert "-f event=schedule" in fetch["run"]
+    assert "-f status=success" in fetch["run"]
+    assert "/actions/workflows/airbyte-mcp-domain-recheck.yml/runs" in fetch["run"]
+    assert "Fetch request issue comments" not in steps
+    assert "inputs.dry-run != true" in steps["Upload recheck results"]["if"]
+    assert steps["Upload recheck results"]["with"]["retention-days"] == 90
+    assert (
+        "github.event_name == 'schedule'"
+        in steps["Recheck redirects and determine actions"]["env"]["RECORD_HISTORY"]
+    )
+    candidates = [
+        {
+            "id": run,
+            "run_number": run,
+            "run_attempt": 2,
+            "head_branch": branch,
+            "event": event,
+            "conclusion": conclusion,
+        }
+        for run, branch, event, conclusion in [
+            (12, "main", "schedule", "success"),
+            (11, "feature", "schedule", "success"),
+            (10, "main", "workflow_dispatch", "success"),
+            (9, "main", "schedule", "failure"),
+            (8, "main", "schedule", "success"),
+            (7, "main", "schedule", "success"),
+            (6, "main", "schedule", "success"),
+        ]
+    ]
     mock_api = r"""
     timeout() {
-      local issue=${*: -3:1} before=${*: -1} nodes='[]'
-      printf '%s %s\n' "$issue" "$before" >&2
-      if [[ "$issue $before" == 'issue=123 before=older' ]]; then return 124; fi
-      if [[ "$issue $before" == 'issue=125 before=older' ]]; then
-        nodes=$(jq -nc --arg marker "$MOCK_MARKER" '[{
-          author: {__typename: "Bot", login: "github-actions"}, fullDatabaseId: "123",
-          createdAt: "2026-12-20T12:00:00Z",
-          body: ("### Weekly domain verification failed\n\n- Missing DNS proof\n\n" + $marker +
-            "\n<!-- airbyte-mcp-recheck: failed -->\n")
-        }]')
-      fi
-      jq -nc --argjson nodes "$nodes" '{data: {repository: {issue: {comments: {
-        nodes: $nodes, pageInfo: {hasPreviousPage: true, startCursor: "older"}
-      }}}}}'
+      shift 2
+      case "$*" in
+        "gh api "*) printf '%s\n' "$MOCK_RUNS" ;;
+        "gh run download "*)
+          echo "download:$4" >&2
+          [[ "$MOCK_ARTIFACT" != missing ]] || return 1
+          printf '%s\n' "$4" > "${*: -1}/recheck-results.json"
+          ;;
+        "mock-verifier validate-recheck-history "*)
+          echo "validate:$6:$8" >&2
+          [[ "$MOCK_ARTIFACT" == valid ]]
+          ;;
+        *) return 1 ;;
+      esac
     }
-    source "$1" "$2"
     """
-    digest = "a" * 64
     result = subprocess.run(
-        [
-            "bash",
-            "-c",
-            mock_api,
-            "test",
-            str(SCRIPTS / "airbyte_mcp_recheck_history.sh"),
-            str(tmp_path),
-        ],
+        ["bash", "-eo", "pipefail", "-c", mock_api + fetch["run"]],
         env={
             **os.environ,
             "GITHUB_REPOSITORY": "example/test",
-            "MOCK_MARKER": f"<!-- airbyte-mcp-recheck-entries: {digest} -->",
+            "GITHUB_RUN_NUMBER": "12",
+            "DEFAULT_BRANCH": "main",
+            "RUNNER_TEMP": str(tmp_path),
+            "SCRIPT": "mock-verifier",
+            "MOCK_RUNS": json.dumps({"workflow_runs": candidates}),
+            "MOCK_ARTIFACT": artifact,
         },
-        input="".join(f"{issue}\t{digest}\n" for issue in (123, 124, 125)),
         capture_output=True,
         text=True,
         check=True,
         timeout=10,
     )
-    assert "Could not read recheck history for issue #123" in result.stdout
-    assert sorted(path.name for path in tmp_path.glob("*.json")) == [
-        "124.json",
-        "125.json",
-    ]
-    assert json.loads((tmp_path / "124.json").read_text()) == [[]]
-    ([[state]]) = json.loads((tmp_path / "125.json").read_text())
-    assert state["id"] == "123"
-    assert state["body"].endswith("<!-- airbyte-mcp-recheck: failed -->\n")
-    assert result.stderr.count("issue=124") == 10
-    assert result.stderr.count("issue=125") == 2
+    assert result.stderr.splitlines() == ["download:8"] + (
+        [] if artifact == "missing" else ["validate:8:2"]
+    )
+    selected = tmp_path / "previous-recheck-results.json"
+    if artifact == "valid":
+        assert selected.read_text() == "8\n"
+    else:
+        assert not selected.exists()
+        assert "Failure warnings start a new interval" in result.stdout
 
 
 @pytest.mark.parametrize(
@@ -189,7 +220,7 @@ def test_report_actions(
         if args[:2] == ("pr", "create"):
             assert "--draft" in args
         if args[:2] == ("issue", "comment"):
-            assert body is not None and "airbyte-mcp-recheck-entries:" in body
+            assert body is not None and "airbyte-mcp-recheck-entries:" not in body
         return "https://github.example/removal"
 
     def run(*args: str) -> str:
