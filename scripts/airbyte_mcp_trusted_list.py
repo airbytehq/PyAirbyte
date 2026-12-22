@@ -7,7 +7,6 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass
-from ipaddress import ip_address
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
@@ -22,23 +21,19 @@ _MAX_URI_LENGTH = 2048
 _MAX_HOST_LENGTH = 253
 _MIN_DNS_LABELS = 2
 _DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+_NUMERIC_HOST_LABEL = re.compile(r"(?:[0-9]+|0x[0-9a-f]*)", re.IGNORECASE)
 _PATH = re.compile(r"/[a-zA-Z0-9/._~-]+")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 
 def _is_hostname(value: str) -> bool:
     labels = value.split(".")
-    if (
-        len(value) > _MAX_HOST_LENGTH
-        or len(labels) < _MIN_DNS_LABELS
-        or not all(_DNS_LABEL.fullmatch(label) for label in labels)
-    ):
-        return False
-    try:
-        ip_address(value)
-    except ValueError:
-        return True
-    return False
+    return (
+        len(value) <= _MAX_HOST_LENGTH
+        and len(labels) >= _MIN_DNS_LABELS
+        and all(_DNS_LABEL.fullmatch(label) for label in labels)
+        and not _NUMERIC_HOST_LABEL.fullmatch(labels[-1])
+    )
 
 
 def _validate_uri(uri: str) -> str:
