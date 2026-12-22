@@ -117,6 +117,67 @@ def test_complete_form() -> None:
     assert "It is not bound to the redirect URL list." in comment
 
 
+@pytest.mark.parametrize(
+    "case", ["valid", "altered", "duplicate-uri", "existing-issue", "too-many-hosts"]
+)
+def test_prepare_listing_revalidates_artifact_and_list(
+    case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.syspath_prepend(str(SCRIPT_FILE.parent))
+    body = tmp_path / "body.md"
+    body.write_text(_body(VALID_FORM), encoding="utf-8")
+    request, _ = verification.check(body.read_text(encoding="utf-8"), 123)
+    assert request is not None
+    expected = verification._verified_entries(request)
+    entries = tmp_path / "entries.json"
+    entries.write_text(
+        expected.replace(
+            '"issue_number": 123', '"issue_number": 123, "issue_number": 123'
+        )
+        if case == "altered"
+        else expected,
+        encoding="utf-8",
+    )
+    legacy = [
+        request.uris[0] if case == "duplicate-uri" else "http://localhost/callback"
+    ]
+    current = json.loads(expected) if case == "existing-issue" else []
+    if case == "too-many-hosts":
+        current = [
+            {
+                "uri": f"https://app{i}.example.com/callback",
+                "verified_domain": "example.com",
+                "issue_number": 99,
+            }
+            for i in range(6)
+        ]
+    listing = tmp_path / "list.json"
+    original = json.dumps({"legacy": legacy, "verified": current})
+    listing.write_text(original, encoding="utf-8")
+    comment = tmp_path / "comment.md"
+    args = argparse.Namespace(
+        body_file=body,
+        issue_number=123,
+        entries_file=entries,
+        comment_file=comment,
+        list_file=listing,
+    )
+    if case != "valid":
+        with pytest.raises(ValueError):
+            verification._prepare_addition(args)
+        assert listing.read_text(encoding="utf-8") == original
+        return
+
+    verification._prepare_addition(args)
+    assert json.loads(listing.read_text(encoding="utf-8")) == {
+        "legacy": legacy,
+        "verified": json.loads(expected),
+    }
+    assert comment.read_text(encoding="utf-8") == verification._verified_comment(
+        request, hashlib.sha256(body.read_bytes()).hexdigest()
+    )
+
+
 def test_missing_section() -> None:
     fields = {
         label: value for label, value in VALID_FORM.items() if label != "Redirect URIs"

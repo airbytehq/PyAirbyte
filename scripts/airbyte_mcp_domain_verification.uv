@@ -521,21 +521,25 @@ def _recheck_failures(request: Request, deadline: float) -> list[str]:
     return errors
 
 
-def _verified_comment(request: Request, body_hash: str) -> str:
-    entries = json.dumps(
+def _verified_entries(request: Request) -> str:
+    return json.dumps(
         [
             {"uri": uri, "verified_domain": request.domain, "issue_number": request.issue}
             for uri in request.uris
         ],
         indent=2,
     )
+
+
+def _verified_comment(request: Request, body_hash: str) -> str:
     return (
         "### Domain verified\n\n"
         f"Verified domain: `{request.domain}`\n\n"
         f"Checked issue body SHA-256: `{body_hash}`\n\n"
-        f"Reviewer: assess whether `{request.domain}` belongs to the company or app. "
-        "If approved, append these objects to the trusted redirect list's `verified` array:\n\n"
-        f"```json\n{entries}\n```\n\n"
+        "If the issue author requested this check, the workflow can open a draft listing PR. "
+        "A maintainer must confirm each callback in the vendor's official documentation "
+        "before approving.\n\n"
+        f"```json\n{_verified_entries(request)}\n```\n\n"
         "Leave the TXT record in place while the URLs are listed. Airbyte rechecks it weekly.\n"
     )
 
@@ -775,6 +779,26 @@ def _check_contract(fixture: Path) -> None:
                     raise ValueError(f"Redirect contract disagreement: {case['id']}.")
 
 
+def _prepare_addition(args: argparse.Namespace) -> None:
+    from airbyte_mcp_trusted_list import TrustedList, VerifiedEntry  # noqa: PLC0415
+
+    body = args.body_file.read_bytes()
+    request, _ = check(body.decode("utf-8"), args.issue_number)
+    if request is None or args.entries_file.read_bytes() != _verified_entries(request).encode():
+        raise ValueError("Verified redirect entries do not match the current request.")
+    args.comment_file.write_text(
+        _verified_comment(request, hashlib.sha256(body).hexdigest()), encoding="utf-8"
+    )
+    entries = [
+        VerifiedEntry.model_validate(entry) for entry in json.loads(_verified_entries(request))
+    ]
+    _listed_request(args.issue_number, entries)
+    trusted = TrustedList.read(args.list_file)
+    for issue, group in trusted.groups().items():
+        _listed_request(issue, group)
+    args.list_file.write_bytes(trusted.with_entries(args.issue_number, entries))
+
+
 def _run_request(args: argparse.Namespace) -> None:
     body = args.body_file.read_bytes()
     request, errors = check(body.decode("utf-8"), args.issue_number)
@@ -785,6 +809,8 @@ def _run_request(args: argparse.Namespace) -> None:
     elif failures := verify(request):
         _write_result("not-verified", _not_verified_comment(failures), args.comment_file)
     else:
+        if args.entries_file:
+            args.entries_file.write_text(_verified_entries(request), encoding="utf-8")
         _write_result(
             "verified",
             _verified_comment(request, hashlib.sha256(body).hexdigest()),
@@ -796,18 +822,29 @@ def _run_creation_time(value: str) -> datetime:
     return datetime.strptime(value, "%Y-%m-%dT%H:%M:%S%z")
 
 
-def main() -> None:
-    """Handle the command-line request."""
-    parser = argparse.ArgumentParser(description=__doc__)
-    commands = parser.add_subparsers(dest="command", required=True)
+def _register_request_commands(commands: argparse._SubParsersAction) -> None:
     for command, help_text in (
         ("check", "Validate a request without contacting the network."),
         ("verify", "Verify DNS domain control and redirect host TLS certificates."),
+        ("prepare-addition", "Validate verified entries and prepare a list addition offline."),
     ):
         request_parser = commands.add_parser(command, help=help_text)
         request_parser.add_argument("--issue-number", required=True, type=_positive_issue)
         request_parser.add_argument("--body-file", required=True, type=Path)
         request_parser.add_argument("--comment-file", required=True, type=Path)
+
+        request_parser.add_argument(
+            "--entries-file", type=Path, required=command == "prepare-addition"
+        )
+        if command == "prepare-addition":
+            request_parser.add_argument("--list-file", required=True, type=Path)
+
+
+def main() -> None:
+    """Handle the command-line request."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    _register_request_commands(commands)
 
     recheck = commands.add_parser("recheck", help="Recheck listed redirects.")
     recheck.add_argument("--list-file", required=True, type=Path)
@@ -832,7 +869,9 @@ def main() -> None:
     args = parser.parse_args()
 
     try:
-        if args.command == "recheck":
+        if args.command == "prepare-addition":
+            _prepare_addition(args)
+        elif args.command == "recheck":
             from airbyte_mcp_recheck_results import HistoryOrigin  # noqa: PLC0415
 
             history = None

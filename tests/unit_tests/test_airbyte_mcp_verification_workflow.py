@@ -1,6 +1,8 @@
 # Copyright (c) 2026 Airbyte, Inc., all rights reserved.
 """Regression checks for the request workflow's job and step dependencies."""
 
+import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -15,6 +17,162 @@ WORKFLOW = (
     Path(__file__).resolve().parents[2]
     / ".github/workflows/airbyte-mcp-domain-verification.yml"
 )
+
+
+def test_only_the_listing_job_can_write_contents_and_pull_requests() -> None:
+    jobs = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"]
+    assert all(level == "read" for level in jobs["check"]["permissions"].values())
+    assert jobs["listing"]["permissions"] == {
+        "contents": "write",
+        "pull-requests": "write",
+    }
+    assert jobs["listing"]["needs"] == ["prepare", "check", "report"]
+    assert (
+        "github.event.comment.user.login == github.event.issue.user.login"
+        in jobs["listing"]["if"]
+    )
+    assert "needs.check.outputs.entries-artifact-id" in jobs["listing"]["if"]
+    assert "needs.report.outputs.verification-comment-id" in jobs["listing"]["if"]
+    assert all(
+        job["permissions"].get(scope) != "write"
+        for name, job in jobs.items()
+        if name != "listing"
+        for scope in ("contents", "pull-requests")
+    )
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux" or shutil.which("jq") is None,
+    reason="Requires Linux and jq",
+)
+@pytest.mark.parametrize(
+    ("event", "scenario", "closed", "message"),
+    [
+        ("edited", "stale", True, ""),
+        ("edited", "matching", False, ""),
+        ("created", "duplicate", False, "Expected at most one listing PR"),
+        ("created", "mismatch", False, "redirect contracts differ"),
+        (
+            "created",
+            "stale-result",
+            False,
+            "successful verification is no longer current",
+        ),
+        ("created", "replace", True, "https://github.com/owner/repo/pull/91"),
+    ],
+)
+def test_listing_job_guardrails(
+    tmp_path: Path, event: str, scenario: str, closed: bool, message: str
+) -> None:
+    body_hash = hashlib.sha256(b"current body").hexdigest()
+    pr = {
+        "number": 90,
+        "body": f"Checked issue body SHA-256: `{body_hash}`"
+        if scenario == "matching"
+        else "",
+        "user": {"login": "github-actions[bot]"},
+        "base": {"ref": "release-candidate/v1"},
+    }
+    gh = tmp_path / "gh"
+    gh.write_text(
+        """#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "$RUNNER_TEMP/api.log"
+if [[ "$2" == repos/owner/repo/issues/123 ]]; then
+  printf '%s' '{"body":"current body","state":"open","user":{"login":"requester"},"labels":[{"name":"request"},{"name":"verified"}]}'
+elif [[ "$2" == --method && "$3" == GET && "$4" == repos/owner/repo/pulls &&
+        "$6" == state=open && "$8" == head=owner:airbyte-mcp-listing/issue-123 ]]; then
+  if [[ -e "$RUNNER_TEMP/closed" ]]; then echo '[]'; else printf '%s' "$PULLS"; fi
+elif [[ "$2" == repos/owner/repo/issues/90/comments ]]; then
+  echo '{}'
+elif [[ "$2" == --method && "$3" == PATCH && "$4" == repos/owner/repo/pulls/90 ]]; then
+  touch "$RUNNER_TEMP/closed"
+elif [[ "$2" == repos/owner/repo/issues/comments/5 ]]; then
+  printf '%s' '{"created_at":"2026-01-01T00:00:00Z","issue_url":"https://api.github.com/repos/owner/repo/issues/123","body":"/verify","user":{"login":"requester"}}'
+elif [[ "$2" == graphql ]]; then
+  id=6
+  [[ "$SCENARIO" != stale-result ]] || id=8
+  jq -cn --argjson id "$id" '{data:{repository:{issue:{timelineItems:{nodes:[]},comments:{nodes:[{fullDatabaseId:$id,body:"### Domain verified\\n",createdAt:"2026-01-01T00:01:00Z",author:{__typename:"Bot",login:"github-actions"}}],pageInfo:{hasPreviousPage:false}}}}}}'
+elif [[ "$2" == repos/owner/repo/git/ref/heads/release-candidate/v1 ]]; then
+  echo '{"object":{"sha":"base"}}'
+elif [[ "$2" == repos/owner/repo/pulls && "$4" == base=release-candidate/v1 &&
+        "$6" == head=owner:airbyte-mcp-listing/issue-123 && "$8" == draft=true ]]; then
+  echo 'https://github.com/owner/repo/pull/91'
+else
+  exit 2
+fi
+""",
+        encoding="utf-8",
+    )
+    gh.chmod(0o755)
+    git = tmp_path / "git"
+    git.write_text(
+        """#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "$RUNNER_TEMP/git.log"
+case "$7" in
+  rev-parse) echo base ;;
+  write-tree) echo tree ;;
+  -c) echo new-commit ;;
+esac
+""",
+        encoding="utf-8",
+    )
+    git.chmod(0o755)
+    source = tmp_path / "source"
+    rc = tmp_path / "rc"
+    for directory in (source, rc):
+        directory.mkdir()
+        (directory / "contract.json").write_text(
+            str(directory == rc and scenario == "mismatch"), encoding="utf-8"
+        )
+    (source / "scripts").mkdir()
+    verifier = source / "scripts/airbyte_mcp_domain_verification.uv"
+    verifier.write_text(
+        '#!/usr/bin/env bash\n[[ "$1" != prepare-addition ]] || '
+        'printf "### Domain verified\\n" > "$RUNNER_TEMP/expected-verification.md"\n',
+        encoding="utf-8",
+    )
+    verifier.chmod(0o755)
+    (tmp_path / "verified-entries.json").write_text(
+        '[{"uri":"https://example.com/callback"}]', encoding="utf-8"
+    )
+    result = subprocess.run(
+        ["bash", str(WORKFLOW.parents[2] / "scripts/airbyte_mcp_listing_pr.sh")],
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "PATH": f"{tmp_path}:{os.environ['PATH']}",
+            "RUNNER_TEMP": str(tmp_path),
+            "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"),
+            "GITHUB_REPOSITORY": "owner/repo",
+            "GITHUB_API_URL": "https://api.github.com",
+            "ISSUE_NUMBER": "123",
+            "REQUEST_LABEL": "request",
+            "VERIFIED_LABEL": "verified",
+            "EVENT_ACTION": event,
+            "BASE": "release-candidate/v1",
+            "CONTRACT_FIXTURE": "contract.json",
+            "TRUSTED_LIST": "list.json",
+            "CHECKED_HASH": body_hash,
+            "VERIFIED_COMMENT_ID": "6",
+            "VERIFY_COMMAND_ID": "5",
+            "PULLS": json.dumps([pr, pr] if scenario == "duplicate" else [pr]),
+            "SCENARIO": scenario,
+        },
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert (result.returncode != 0) == (scenario == "duplicate"), result.stderr
+    assert (tmp_path / "closed").exists() == closed
+    assert message in result.stdout + result.stderr
+    api_log = (tmp_path / "api.log").read_text(encoding="utf-8")
+    assert ("draft=true" in api_log) == (scenario == "replace")
+    if scenario == "replace":
+        assert api_log.index(" PATCH ") < api_log.index("draft=true")
+        pr_body = (tmp_path / "listing-pr.md").read_text(encoding="utf-8")
+        assert "from #123" in pr_body
+        assert "- `https://example.com/callback`" in pr_body
+        assert "official vendor documentation" in pr_body
 
 
 @pytest.mark.skipif(

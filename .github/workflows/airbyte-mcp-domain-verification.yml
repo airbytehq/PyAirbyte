@@ -142,6 +142,7 @@ jobs:
     outputs:
       result: ${{ steps.check.outputs.result }}
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      entries-artifact-id: ${{ steps.entries.outputs.artifact-id }}
     steps:
       - name: Fetch authorized issue body
         id: issue
@@ -190,7 +191,7 @@ jobs:
           fi
           ./scripts/airbyte_mcp_domain_verification.uv "$COMMAND" \
             --issue-number "$ISSUE_NUMBER" --body-file "$RUNNER_TEMP/request-body.md" \
-            --comment-file "$comment_file"
+            --comment-file "$comment_file" --entries-file "$RUNNER_TEMP/verified-entries.json"
           if [[ "$EVENT_ACTION" == edited ]]; then
             printf '\nThe request body changed. Earlier verification results no longer apply.\n' >> "$comment_file"
           fi
@@ -202,6 +203,18 @@ jobs:
         with:
           name: domain-verification-comment-${{ github.run_attempt }}
           path: ${{ runner.temp }}/domain-verification-comment.md
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload verified entries
+        id: entries
+        if: >-
+          steps.check.outputs.result == 'verified' &&
+          github.event.comment.user.login == github.event.issue.user.login
+        uses: actions/upload-artifact@v6.0.0
+        with:
+          name: domain-verification-entries-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/verified-entries.json
           if-no-files-found: error
           retention-days: 1
 
@@ -220,6 +233,8 @@ jobs:
     timeout-minutes: 5
     permissions:
       issues: write
+    outputs:
+      verification-comment-id: ${{ steps.post.outputs.comment-id }}
     steps:
       - name: Confirm issue still matches the checked request
         id: current
@@ -404,3 +419,65 @@ jobs:
           if ! fresh_hash=$(current_hash) || [[ "$fresh_hash" != "$CHECKED_HASH" ]]; then
             timeout --kill-after=1s 30s gh issue edit "$ISSUE_NUMBER" --repo "$GITHUB_REPOSITORY" --remove-label "$VERIFIED_LABEL"
           fi
+
+  listing:
+    name: Manage draft listing PR
+    needs: [prepare, check, report]
+    if: >-
+      !cancelled() && needs.prepare.result != 'skipped' &&
+      ((github.event.action == 'edited' && github.event.changes.body) ||
+      (github.event_name == 'issue_comment' &&
+      github.event.comment.user.login == github.event.issue.user.login &&
+      needs.prepare.outputs.allowed == 'true' && needs.report.result == 'success' &&
+      needs.check.outputs.result == 'verified' && needs.check.outputs.entries-artifact-id != '' &&
+      needs.report.outputs.verification-comment-id != ''))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    concurrency:
+      group: airbyte-mcp-listing-${{ github.event.issue.number }}
+      cancel-in-progress: false
+    env:
+      BASE: release-candidate/v1
+      CONTRACT_FIXTURE: tests/unit_tests/fixtures/trusted_redirect_uri_validation_cases.json
+      TRUSTED_LIST: airbyte/mcp/_data/trusted_client_redirect_uris.json
+    steps:
+      - name: Check out workflow code
+        uses: actions/checkout@v6.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: source
+          persist-credentials: false
+
+      - name: Check out release candidate
+        if: github.event_name == 'issue_comment'
+        uses: actions/checkout@v6.0.1
+        with:
+          ref: release-candidate/v1
+          path: rc
+          persist-credentials: false
+
+      - name: Download verified entries
+        if: github.event_name == 'issue_comment'
+        uses: actions/download-artifact@v6.0.0
+        with:
+          artifact-ids: ${{ needs.check.outputs.entries-artifact-id }}
+          path: ${{ runner.temp }}
+
+      - name: Set up uv
+        if: github.event_name == 'issue_comment'
+        uses: astral-sh/setup-uv@v7.2.0
+        with:
+          version: "0.14.0"
+          enable-cache: false
+
+      - name: Update draft listing PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_ACTION: ${{ github.event.action }}
+          CHECKED_HASH: ${{ needs.prepare.outputs.body-hash }}
+          VERIFIED_COMMENT_ID: ${{ needs.report.outputs.verification-comment-id }}
+          VERIFY_COMMAND_ID: ${{ github.event.comment.id }}
+        run: bash source/scripts/airbyte_mcp_listing_pr.sh

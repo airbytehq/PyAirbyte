@@ -150,6 +150,18 @@ class TrustedList:
         remaining = [entry for entry in self.document.verified if entry.issue_number != issue]
         return _dump(_ListDocument(legacy=self.document.legacy, verified=remaining))
 
+    def with_entries(self, issue: int, entries: list[VerifiedEntry]) -> bytes:
+        """Return canonical bytes after adding one new issue."""
+        if (
+            issue in self.groups()
+            or not entries
+            or any(entry.issue_number != issue for entry in entries)
+        ):
+            raise ValueError("The request must add entries for one issue not already listed.")
+        return _dump(
+            _ListDocument(legacy=self.document.legacy, verified=[*self.document.verified, *entries])
+        )
+
 
 def fingerprint(entries: list[VerifiedEntry]) -> str:
     """Bind recheck history to the ordered entries for one issue."""
