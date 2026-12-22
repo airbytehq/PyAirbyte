@@ -153,6 +153,19 @@ def test_blank_issue() -> None:
 
 
 @pytest.mark.parametrize(
+    "field", ["Company or app name", "Domain to verify", "Public documentation link"]
+)
+@pytest.mark.parametrize("line_break", ["\n", "\r\n", "\r"])
+def test_single_line_fields_reject_line_breaks(field: str, line_break: str) -> None:
+    body = _body({**VALID_FORM, field: f"{VALID_FORM[field]}{line_break}More text"})
+
+    request, errors = verification.check(body, 123)
+
+    assert request is None
+    assert errors == [f"**{field}:** Enter the value on one line."]
+
+
+@pytest.mark.parametrize(
     ("body", "message"),
     [
         ("Introduction\n" + _body(VALID_FORM), "Remove text before the first heading"),
