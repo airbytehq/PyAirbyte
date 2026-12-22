@@ -798,6 +798,7 @@ def main() -> None:
     )
     list_issues.add_argument("--list-file", required=True, type=Path)
     list_issues.add_argument("--previous-results-file", type=Path)
+    list_issues.add_argument("--with-fingerprints", action="store_true")
     remove = commands.add_parser("remove", help="Remove only the entries for one issue.")
     remove.add_argument("--list-file", required=True, type=Path)
     remove.add_argument("--issue", required=True, type=_positive_issue)
@@ -811,13 +812,14 @@ def main() -> None:
         elif args.command == "check-contract":
             _check_contract(args.fixture)
         elif args.command == "list-issues":
-            from airbyte_mcp_trusted_list import TrustedList  # noqa: PLC0415
+            from airbyte_mcp_trusted_list import TrustedList, fingerprint  # noqa: PLC0415
 
-            issues = list(TrustedList.read(args.list_file).groups())
+            groups = TrustedList.read(args.list_file).groups()
             for issue in _ordered_issues(
-                issues, args.previous_results_file, datetime.now(tz=timezone.utc)
+                list(groups), args.previous_results_file, datetime.now(tz=timezone.utc)
             ):
-                sys.stdout.write(f"{issue}\n")
+                digest = f"\t{fingerprint(groups[issue])}" if args.with_fingerprints else ""
+                sys.stdout.write(f"{issue}{digest}\n")
         elif args.command == "remove":
             from airbyte_mcp_trusted_list import TrustedList  # noqa: PLC0415
 

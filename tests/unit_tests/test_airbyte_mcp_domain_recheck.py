@@ -96,20 +96,29 @@ def test_workflow_flags_fixture_mismatch_after_saving_rechecks() -> None:
     sys.platform != "linux" or shutil.which("jq") is None,
     reason="Requires Linux and jq",
 )
-def test_history_fetch_publishes_only_complete_issue_histories(tmp_path: Path) -> None:
-    mock_api = """
+def test_history_fetch_starts_at_newest_and_distinguishes_no_marker_from_an_api_error(
+    tmp_path: Path,
+) -> None:
+    mock_api = r"""
     timeout() {
-      case "${*: -1}" in
-        */123/comments*'&page=1'|*/124/comments*)
-          jq -nc '[range(100) | {user: {login: "github-actions[bot]", type: "Bot"}}]'
-          ;;
-        */123/comments*) return 124 ;;
-        */125/comments*) printf '[]\n' ;;
-        *) return 1 ;;
-      esac
+      local issue=${*: -3:1} before=${*: -1} nodes='[]'
+      printf '%s %s\n' "$issue" "$before" >&2
+      if [[ "$issue $before" == 'issue=123 before=older' ]]; then return 124; fi
+      if [[ "$issue $before" == 'issue=125 before=older' ]]; then
+        nodes=$(jq -nc --arg marker "$MOCK_MARKER" '[{
+          author: {__typename: "Bot", login: "github-actions"}, fullDatabaseId: "123",
+          createdAt: "2026-12-20T12:00:00Z",
+          body: ("### Weekly domain verification failed\n\n- Missing DNS proof\n\n" + $marker +
+            "\n<!-- airbyte-mcp-recheck: failed -->\n")
+        }]')
+      fi
+      jq -nc --argjson nodes "$nodes" '{data: {repository: {issue: {comments: {
+        nodes: $nodes, pageInfo: {hasPreviousPage: true, startCursor: "older"}
+      }}}}}'
     }
     source "$1" "$2"
     """
+    digest = "a" * 64
     result = subprocess.run(
         [
             "bash",
@@ -119,17 +128,28 @@ def test_history_fetch_publishes_only_complete_issue_histories(tmp_path: Path) -
             str(SCRIPTS / "airbyte_mcp_recheck_history.sh"),
             str(tmp_path),
         ],
-        env={**os.environ, "GITHUB_REPOSITORY": "example/test"},
-        input="123\n124\n125\n",
+        env={
+            **os.environ,
+            "GITHUB_REPOSITORY": "example/test",
+            "MOCK_MARKER": f"<!-- airbyte-mcp-recheck-entries: {digest} -->",
+        },
+        input="".join(f"{issue}\t{digest}\n" for issue in (123, 124, 125)),
         capture_output=True,
         text=True,
         check=True,
         timeout=10,
     )
     assert "Could not read recheck history for issue #123" in result.stdout
-    assert "Could not read recheck history for issue #124" in result.stdout
-    assert sorted(path.name for path in tmp_path.glob("*.json")) == ["125.json"]
-    assert json.loads((tmp_path / "125.json").read_text()) == [[]]
+    assert sorted(path.name for path in tmp_path.glob("*.json")) == [
+        "124.json",
+        "125.json",
+    ]
+    assert json.loads((tmp_path / "124.json").read_text()) == [[]]
+    ([[state]]) = json.loads((tmp_path / "125.json").read_text())
+    assert state["id"] == "123"
+    assert state["body"].endswith("<!-- airbyte-mcp-recheck: failed -->\n")
+    assert result.stderr.count("issue=124") == 10
+    assert result.stderr.count("issue=125") == 2
 
 
 @pytest.mark.parametrize(
@@ -141,14 +161,14 @@ def test_history_fetch_publishes_only_complete_issue_histories(tmp_path: Path) -
             "pass",
             "recover",
             True,
-            [("pr", "list"), ("pr", "comment"), ("issue", "comment")],
+            [("gh", "api"), ("pr", "comment"), ("issue", "comment")],
         ),
-        ("fail", "propose-removal", True, [("pr", "list")]),
+        ("fail", "propose-removal", True, [("gh", "api")]),
         (
             "fail",
             "propose-removal",
             False,
-            [("pr", "list"), ("pr", "create"), ("issue", "comment")],
+            [("gh", "api"), ("pr", "create"), ("issue", "comment")],
         ),
     ],
 )
@@ -166,19 +186,28 @@ def test_report_actions(
 
     def gh(*args: str, body: str | None = None) -> str:
         gh_calls.append(args)
-        if args[:2] == ("pr", "list"):
-            return json.dumps(
-                [{"url": "https://github.example/removal", "isCrossRepository": False}]
-                if open_pr
-                else []
-            )
         if args[:2] == ("pr", "create"):
             assert "--draft" in args
         if args[:2] == ("issue", "comment"):
             assert body is not None and "airbyte-mcp-recheck-entries:" in body
         return "https://github.example/removal"
 
+    def run(*args: str) -> str:
+        gh_calls.append(args)
+        return json.dumps(
+            [
+                {
+                    "head": {"repo": {"full_name": "example/test"}},
+                    "html_url": "https://github.example/removal",
+                }
+            ]
+            if open_pr
+            else []
+        )
+
+    monkeypatch.setenv("GITHUB_REPOSITORY", "example/test")
     monkeypatch.setattr(reporter, "_gh", gh)
+    monkeypatch.setattr(reporter, "_run", run)
     monkeypatch.setattr(reporter, "_git", lambda *args: git_calls.append(args))
     row = reporter._Result(
         issue=123,
@@ -192,8 +221,12 @@ def test_report_actions(
     reporter._report(row, tmp_path, "release-candidate/v1")
 
     assert [call[:2] for call in gh_calls] == expected
-    if expected and expected[0] == ("pr", "list"):
-        assert gh_calls[0][gh_calls[0].index("--limit") + 1] == "30"
+    if expected and expected[0] == ("gh", "api"):
+        assert "repos/example/test/pulls" in gh_calls[0]
+        assert "head=example:airbyte-mcp-domain-removal/123" in gh_calls[0]
+        assert "base=release-candidate/v1" in gh_calls[0]
+        assert "state=open" in gh_calls[0]
+        assert "per_page=30" in gh_calls[0]
     if action == "propose-removal" and not open_pr:
         assert git_calls[0][-3:] == (
             "push",
@@ -209,11 +242,12 @@ def test_report_stops_when_pull_request_lookup_is_incomplete(
 ) -> None:
     calls: list[tuple[str, ...]] = []
 
-    def gh(*args: str, body: str | None = None) -> str:
+    def run(*args: str) -> str:
         calls.append(args)
-        return json.dumps([{"url": "", "isCrossRepository": True}] * 30)
+        return json.dumps([{"head": {"repo": {"full_name": "example/fork"}}}] * 30)
 
-    monkeypatch.setattr(reporter, "_gh", gh)
+    monkeypatch.setenv("GITHUB_REPOSITORY", "example/test")
+    monkeypatch.setattr(reporter, "_run", run)
     row = reporter._Result(
         issue=123,
         status="fail",
@@ -228,7 +262,7 @@ def test_report_stops_when_pull_request_lookup_is_incomplete(
     ):
         reporter._report(row, tmp_path, "release-candidate/v1")
 
-    assert [call[:2] for call in calls] == [("pr", "list")]
+    assert [call[:2] for call in calls] == [("gh", "api")]
 
 
 def test_changed_list_rejects_result_before_action(tmp_path: Path) -> None:

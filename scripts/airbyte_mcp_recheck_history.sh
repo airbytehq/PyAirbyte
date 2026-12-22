@@ -1,30 +1,38 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+source "$(dirname "${BASH_SOURCE[0]}")/airbyte_mcp_comment_page.sh"
+
 comments_dir=$1
 mkdir -p "$comments_dir"
 
 fetch_history() {
-  local issue=$1 page comments size
-  local partial="$comments_dir/$issue.jsonl"
-  : > "$partial" || return 1
+  local issue=$1 fingerprint=$2 page comments state before=null
+  local partial="$comments_dir/$issue.tmp"
   for (( page = 1; page <= 10; page++ )); do
-    comments=$(timeout --foreground --kill-after=1s 5s gh api \
-      "repos/$GITHUB_REPOSITORY/issues/$issue/comments?per_page=100&page=$page") || return 1
-    size=$(jq -er 'select(type == "array") | length' <<< "$comments") || return 1
-    jq -c '[.[] | select(.user.login == "github-actions[bot]" and .user.type == "Bot")]' \
-      <<< "$comments" >> "$partial" || return 1
-    if (( size < 100 )); then
-      jq -s . "$partial" > "$partial.tmp" &&
-        mv -- "$partial.tmp" "$comments_dir/$issue.json"
-      return $?
+    comments=$(comment_page "$issue" "$before") || return 1
+    state=$(jq -c --arg fingerprint "$fingerprint" 'first(
+      .nodes | reverse[] |
+      select(.author.__typename == "Bot" and
+        (.author.login == "github-actions" or .author.login == "github-actions[bot]")) |
+      select(.body | sub("\\s+$"; "") | split("\n") |
+        .[-2] == "<!-- airbyte-mcp-recheck-entries: \($fingerprint) -->" and
+        (.[-1] == "<!-- airbyte-mcp-recheck: failed -->" or
+         .[-1] == "<!-- airbyte-mcp-recheck: passed -->")) |
+      {user: {login: "github-actions[bot]", type: "Bot"}, body, created_at: .createdAt, id: .fullDatabaseId}
+    ) // empty' <<< "$comments") || return 1
+    if [[ -n "$state" || $(jq -r '.pageInfo.hasPreviousPage' <<< "$comments") == false ]]; then
+      break
     fi
+    before=$(jq -r '.pageInfo.startCursor' <<< "$comments")
   done
-  return 1
+  # No marker in the scanned window is not evidence of a prior failure.
+  printf '[[%s]]\n' "$state" > "$partial" &&
+    mv -- "$partial" "$comments_dir/$issue.json"
 }
 
-while IFS= read -r issue; do
-  if ! fetch_history "$issue"; then
+while IFS=$'\t' read -r issue fingerprint; do
+  if ! fetch_history "$issue" "$fingerprint"; then
     echo "::warning::Could not read recheck history for issue #$issue."
   fi
 done

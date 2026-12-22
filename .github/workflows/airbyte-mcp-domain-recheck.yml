@@ -95,6 +95,7 @@ jobs:
       - name: Find request issues in the trusted list
         run: |
           if ! "$SCRIPT" list-issues --list-file "rc/$LIST_FILE" \
+            --with-fingerprints \
             --previous-results-file "$RUNNER_TEMP/previous-recheck/recheck-results.json" \
             > "$RUNNER_TEMP/recheck-issues.txt"; then
             {

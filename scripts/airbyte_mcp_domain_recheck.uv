@@ -138,6 +138,35 @@ def _bullets(errors: list[str]) -> str:
     return "\n".join(f"- {error}" for error in errors)
 
 
+def _open_removal_pr(base: str, branch: str) -> str:
+    repo = os.environ["GITHUB_REPOSITORY"]
+    owner = repo.split("/", 1)[0]
+    limit = 30
+    pulls = json.loads(
+        _run(
+            "gh",
+            "api",
+            "--method",
+            "GET",
+            f"repos/{repo}/pulls",
+            "-f",
+            "state=open",
+            "-f",
+            f"base={base}",
+            "-f",
+            f"head={owner}:{branch}",
+            "-F",
+            f"per_page={limit}",
+        )
+    )
+    for pull in pulls:
+        if (pull["head"]["repo"] or {}).get("full_name") == repo:
+            return pull["html_url"]
+    if len(pulls) >= limit:
+        raise ValueError("Could not confirm whether a removal pull request is already open.")
+    return ""
+
+
 def _report(row: _Result, stages: Path, base: str) -> None:
     if row.action == "none":
         return
@@ -150,26 +179,7 @@ def _report(row: _Result, stages: Path, base: str) -> None:
             "If verification fails again next week, Airbyte will propose removing these URLs."
         )
     else:
-        limit = 30
-        pulls = json.loads(
-            _gh(
-                "pr",
-                "list",
-                "--base",
-                base,
-                "--head",
-                branch,
-                "--state",
-                "open",
-                "--limit",
-                str(limit),
-                "--json",
-                "url,isCrossRepository",
-            )
-        )
-        pr = next((item["url"] for item in pulls if not item["isCrossRepository"]), "")
-        if not pr and len(pulls) >= limit:
-            raise ValueError("Could not confirm whether a removal pull request is already open.")
+        pr = _open_removal_pr(base, branch)
         if row.action == "recover":
             message = "The weekly domain verification check passes again."
             if pr:
