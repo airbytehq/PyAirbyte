@@ -160,6 +160,9 @@ def test_redirect_uri_feedback_is_bounded() -> None:
         ("https://app.example.com/cb%2fx", "only letters"),
         ("https://app.example.com/./cb", "segments"),
         ("https://app.example.com/cb/..", "segments"),
+        ("https://app.example.com/cb/...", "segments"),
+        ("https://app.example.com/cb//next", "segments"),
+        ("https://app.example.com/cb/", "segments"),
         ("https://app.example.com/" + "x" * 2048, "2048 characters"),
     ],
 )
@@ -168,7 +171,7 @@ def test_uri_rejections(uri: str, message: str) -> None:
         verification.canonical_uri(uri, "example.com")
 
 
-@pytest.mark.parametrize("path", ["/cb", "/cb/", "/CB", "/a-_.~/cb"])
+@pytest.mark.parametrize("path", ["/cb", "/CB", "/a-_.~/cb"])
 def test_exact_uri_preserves_path(path: str) -> None:
     assert (
         verification.canonical_uri(f"https://APP.Example.COM{path}", "example.com")

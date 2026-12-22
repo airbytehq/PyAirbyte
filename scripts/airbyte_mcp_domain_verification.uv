@@ -36,6 +36,7 @@ MAX_URIS = 10
 MAX_DISPLAYED_URI_ERRORS = 20
 MAX_HOSTS = 5
 MAX_URI_LENGTH = 2048
+ISSUE_NUMBER_LIMIT = 10_000_000
 MAX_HOST_LENGTH = 253
 PUBLIC_RESOLVERS = ("1.1.1.1", "8.8.8.8")
 MAX_NAMESERVERS = 8
@@ -175,17 +176,22 @@ def canonical_uri(uri: str, domain: str) -> str:
     host = authority.lower()
     if ":" in host:
         raise ValueError("Omit the explicit port; HTTPS uses port 443.")
-    if not authority.isascii() or not _is_hostname(host) or not _in_domain(host, domain):
+    if (
+        not authority.isascii()
+        or not _is_hostname(host)
+        or not _is_hostname(domain)
+        or not _in_domain(host, domain)
+    ):
         raise ValueError(
             "Use the domain to verify or one of its subdomains as the hostname, not an IP address."
         )
     path = slash + tail
     if not path or path == "/":
         raise ValueError("Include a callback path other than `/`.")
-    if not URI_PATH.fullmatch(path) or {".", ".."}.intersection(path.split("/")):
-        raise ValueError(
-            "Use only letters, digits, and `/ - . _ ~` in the path, with no `.` or `..` segments."
-        )
+    if not URI_PATH.fullmatch(path):
+        raise ValueError("Use only letters, digits, and `/ - . _ ~` in the path.")
+    if any(not segment or set(segment) == {"."} for segment in path[1:].split("/")):
+        raise ValueError("Remove empty or dot-only path segments.")
     return f"https://{host}{path}"
 
 
@@ -500,7 +506,7 @@ def _verified_comment(request: Request, body_hash: str) -> str:
         f"Verified domain: `{request.domain}`\n\n"
         f"Checked issue body SHA-256: `{body_hash}`\n\n"
         f"Reviewer: assess whether `{request.domain}` belongs to the company or app. "
-        "If approved, append these objects to the trusted redirect list's `entries` array:\n\n"
+        "If approved, append these objects to the trusted redirect list's `verified` array:\n\n"
         f"```json\n{entries}\n```\n\n"
         "Leave the TXT record in place while the URLs are listed. Airbyte rechecks it weekly.\n"
     )
@@ -515,8 +521,8 @@ def _not_verified_comment(errors: list[str]) -> str:
 
 
 def _positive_issue(value: str) -> int:
-    if not re.fullmatch(r"[1-9][0-9]*", value):
-        raise argparse.ArgumentTypeError("Use a positive issue number.")
+    if not re.fullmatch(r"[1-9][0-9]*", value) or len(value) >= len(str(ISSUE_NUMBER_LIMIT)):
+        raise argparse.ArgumentTypeError("Use an issue number from 1 to 9,999,999.")
     return int(value)
 
 
