@@ -415,10 +415,9 @@ def test_verified_redirect_uri_rejects_non_canonical_callbacks(
         {"uri": "https://App.Example.com/cb"},
         {"verified_domain": "Example.com"},
         {"verified_domain": "com"},
-        {"verified_domain": "example.x"},
         {"verified_domain": "127.0.0.1"},
     ],
-    ids=["upper-host", "upper-domain", "bare-tld", "single-letter-tld", "ip-domain"],
+    ids=["upper-host", "upper-domain", "bare-tld", "ip-domain"],
 )
 def test_verified_redirect_uri_requires_canonical_dns_names(
     tmp_path: Path, overrides: dict[str, str]
@@ -436,7 +435,9 @@ def test_verified_redirect_uri_requires_canonical_dns_names(
     not _REQUEST_SCRIPT.is_file(), reason="Verification script is on a separate branch"
 )
 def test_verified_redirect_uri_matches_request_script_contract(tmp_path: Path) -> None:
-    canonical_uri = runpy.run_path(str(_REQUEST_SCRIPT))["canonical_uri"]
+    with pytest.MonkeyPatch.context() as import_path:
+        import_path.syspath_prepend(str(_REQUEST_SCRIPT.parent))
+        canonical_uri = runpy.run_path(str(_REQUEST_SCRIPT))["canonical_uri"]
     uri = canonical_uri("https://App.Example.com/oauth/callback", "example.com")
     resource = tmp_path / _RESOURCE_NAME
     resource.write_text(

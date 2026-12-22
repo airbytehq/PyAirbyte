@@ -183,6 +183,12 @@
       ]
     },
     {
+      "id": "bare-hex-ipv4-final-label",
+      "verified": [
+        {"uri": "https://127.0x/cb", "verified_domain": "127.0x", "issue_number": 1234}
+      ]
+    },
+    {
       "id": "ip-domain",
       "verified": [
         {"uri": "https://app.example.com/cb", "verified_domain": "192.0.2.1", "issue_number": 1234}

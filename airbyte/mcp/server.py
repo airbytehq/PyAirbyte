@@ -265,8 +265,8 @@ _MAX_VERIFIED_REDIRECT_HOSTS_PER_ISSUE = 5
 _MAX_VERIFIED_REDIRECT_URIS_PER_ISSUE = 10
 _MAX_DNS_HOST_LENGTH = 253
 _MIN_DNS_LABELS = 2
-_MIN_DNS_TLD_LENGTH = 2
 _DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+_NUMERIC_OR_HEX_LABEL = re.compile(r"(?:[0-9]+|0x[0-9a-f]*)")
 _VERIFIED_REDIRECT_PATH = re.compile(r"/[a-zA-Z0-9/._~-]+")
 _URI_CONTROL_CHARACTERS = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
@@ -277,8 +277,7 @@ def _is_verified_redirect_hostname(value: str) -> bool:
         return False
     if not all(_DNS_LABEL.fullmatch(label) for label in labels):
         return False
-    tld = labels[-1]
-    if len(tld) < _MIN_DNS_TLD_LENGTH or not tld[0].isalpha():
+    if _NUMERIC_OR_HEX_LABEL.fullmatch(labels[-1]):
         return False
     try:
         ip_address(value)
