@@ -65,7 +65,6 @@ FORM_FIELDS = (
     "Redirect URIs",
     "Public documentation link",
 )
-OPTIONAL_FORM_FIELDS = ("Company links",)
 HOST_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 URI_PATH = re.compile(r"/[a-zA-Z0-9/._~-]*")
 CONTROL = r"\x00-\x1f\x7f-\x9f"
@@ -130,8 +129,8 @@ def _parse_fields(body: str) -> tuple[dict[str, str], list[str]]:
     for line in body.replace("\r\n", "\n").split("\n"):
         if line.startswith("### "):
             heading = line[4:]
-            if heading not in FORM_FIELDS + OPTIONAL_FORM_FIELDS:
-                return {}, ["Keep only the five headings from the request form."]
+            if heading not in FORM_FIELDS:
+                return {}, ["Keep only the headings from the request form."]
             current = []
             sections.setdefault(heading, []).append(current)
         elif current is not None:
@@ -141,7 +140,7 @@ def _parse_fields(body: str) -> tuple[dict[str, str], list[str]]:
 
     fields = {}
     errors = []
-    for heading in FORM_FIELDS + OPTIONAL_FORM_FIELDS:
+    for heading in FORM_FIELDS:
         matches = sections.get(heading, [])
         if len(matches) > 1:
             errors.append(f"**{heading}:** Keep exactly one section with this heading.")
@@ -150,8 +149,7 @@ def _parse_fields(body: str) -> tuple[dict[str, str], list[str]]:
             or (not (value := "\n".join(matches[0]).strip("\n")).strip())
             or (value.strip() == "_No response_")
         ):
-            if heading in FORM_FIELDS:
-                errors.append(f"**{heading}:** Fill in this required field.")
+            errors.append(f"**{heading}:** Fill in this required field.")
         else:
             fields[heading] = value
     return fields, errors
@@ -248,11 +246,6 @@ def check(body: str, issue: int) -> tuple[Request | None, list[str]]:
     docs_link = fields.get("Public documentation link")
     if docs_link is not None and not _valid_https_link(docs_link):
         errors.append("**Public documentation link:** Enter a valid HTTPS URL.")
-    company_links = fields.get("Company links")
-    if company_links is not None and not any(
-        _valid_https_link(link) for link in company_links.split()
-    ):
-        errors.append("**Company links:** Include at least one valid HTTPS URL.")
     return (None, errors) if errors else (Request(issue, domain, uris), [])
 
 
