@@ -85,21 +85,58 @@ def test_body_edits_have_a_separate_concurrency_group_from_verify_comments() -> 
 def test_unassociated_non_authors_cannot_enqueue_verification() -> None:
     workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
     group = workflow["concurrency"]["group"]
-    authorization = workflow["jobs"]["prepare"]["if"]
-    for condition in (group, authorization):
-        assert (
-            "github.event.comment.user.login == github.event.issue.user.login"
-            in condition
-        )
-        assert (
-            """contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)"""
-            in condition
-        )
-    assert "&& 'request' || github.run_id" in group
-    assert any(
-        "airbyte_mcp_verify_attempt.sh" in step.get("run", "")
-        for step in workflow["jobs"]["prepare"]["steps"]
+    assert "github.event.comment.user.login == github.event.issue.user.login" in group
+    assert (
+        """contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)"""
+        in group
     )
+    assert "&& 'request' || github.run_id" in group
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux" or shutil.which("jq") is None,
+    reason="Requires Linux and jq",
+)
+@pytest.mark.parametrize(
+    ("permission", "allowed"), [("write", "allowed=true\n"), ("read", "")]
+)
+def test_unassociated_commenters_reach_repository_permission_lookup(
+    tmp_path: Path, permission: str, allowed: str
+) -> None:
+    workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    prepare = workflow["jobs"]["prepare"]
+    assert "author_association" not in prepare["if"]
+    assert "github.event.comment.user.login" not in prepare["if"]
+    assert "github.event.comment.body == '/verify'" in prepare["if"]
+    authorize = next(step for step in prepare["steps"] if step.get("id") == "attempts")
+    assert authorize["if"] == (
+        "steps.issue.outputs.body-hash != '' && steps.event.outputs.command == 'verify'"
+    )
+    (tmp_path / "request.json").write_text('{"user":{"login":"author"}}')
+    output = tmp_path / "output"
+    output.touch()
+    mock_api = r"""
+    timeout() {
+      [[ "${*: -3:1}" == "repos/example/test/collaborators/private-member/permission" ]] || return 1
+      printf '%s\n' "$MOCK_PERMISSION"
+    }
+    export -f timeout
+    """
+    subprocess.run(
+        ["bash", "-eo", "pipefail", "-c", mock_api + authorize["run"]],
+        cwd=WORKFLOW.parents[2],
+        env={
+            **os.environ,
+            "COMMENTER": "private-member",
+            "MOCK_PERMISSION": permission,
+            "RUNNER_TEMP": str(tmp_path),
+            "GITHUB_OUTPUT": str(output),
+            "GITHUB_REPOSITORY": "example/test",
+        },
+        check=True,
+        timeout=10,
+    )
+    assert output.read_text() == allowed
 
 
 def test_invalidation_can_report_when_the_offline_check_is_skipped() -> None:
@@ -116,7 +153,7 @@ def test_invalidation_can_report_when_the_offline_check_is_skipped() -> None:
         in report["if"]
     )
     current = report["steps"][0]["run"]
-    assert 'if [[ "$EVENT_ACTION" == reopened ]]; then' in current
+    assert '[[ "$EVENT_ACTION" != reopened ]] || after=$(latest_reopen_time)' in current
     removal = next(
         step for step in report["steps"] if step["name"] == "Remove verification label"
     )
@@ -157,6 +194,8 @@ def test_edit_uses_latest_verified_comment_before_removing_label_or_posting() ->
         "verify-passed",
         "reopen-before",
         "reopen-after",
+        "reopen-no-event",
+        "reopen-bad-time",
     ],
 )
 def test_edit_report_handles_bounded_history(tmp_path: Path, history: str) -> None:
@@ -164,9 +203,18 @@ def test_edit_report_handles_bounded_history(tmp_path: Path, history: str) -> No
     script = workflow["jobs"]["report"]["steps"][0]["run"]
     output = tmp_path / "output"
     calls = tmp_path / "calls"
+    calls.touch()
     mock_api = r"""
     timeout() {
       case "${*: -1}" in
+        issue=1)
+          [[ "$*" == *'timelineItems(last: 1, itemTypes: [REOPENED_EVENT])'* ]] || return 1
+          jq -nc --arg scenario "$MOCK_HISTORY" '{data: {repository: {issue: {timelineItems: {
+            nodes: (if $scenario == "reopen-no-event" then []
+              elif $scenario == "reopen-bad-time" then [{createdAt: "not-a-time"}]
+              else [{createdAt: "2026-12-21T11:00:00Z"}] end)
+          }}}}}'
+          ;;
         before=*)
           printf '%s\n' "${*: -1}" >> "$MOCK_CALLS"
           if [[ "$MOCK_HISTORY" == timeout ]]; then
@@ -208,7 +256,6 @@ def test_edit_report_handles_bounded_history(tmp_path: Path, history: str) -> No
                 if history.startswith("reopen-")
                 else "edited"
             ),
-            "REOPENED_AT": "2026-12-21T11:00:00Z",
             "COMMAND": "verify" if history.startswith("verify-") else "check",
             "CHECK_RESULT": "verified" if history == "verify-passed" else "failed",
             "CHECKED_HASH": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
@@ -235,6 +282,8 @@ def test_edit_report_handles_bounded_history(tmp_path: Path, history: str) -> No
             "current": 2,
             "reopen-before": 10,
             "reopen-after": 2,
+            "reopen-no-event": 0,
+            "reopen-bad-time": 0,
         }[history]
     )
     if history in {"current", "reopen-after"}:
