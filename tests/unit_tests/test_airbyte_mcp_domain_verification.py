@@ -7,6 +7,7 @@ import hashlib
 import importlib.machinery
 import importlib.util
 import json
+import runpy
 import ssl
 import sys
 import time
@@ -45,6 +46,7 @@ sys.modules[SPEC.name] = verification
 with pytest.MonkeyPatch.context() as import_path:
     import_path.syspath_prepend(str(SCRIPT_FILE.parent))
     LOADER.exec_module(verification)
+    trusted_list = importlib.import_module("airbyte_mcp_trusted_list")
 
 VALID_FORM = {
     "Company or app name": "Example App",
@@ -182,6 +184,13 @@ def test_exact_uri_preserves_path(path: str) -> None:
     )
 
 
+def test_request_script_exports_canonical_uri_through_runpy() -> None:
+    canonical_uri = runpy.run_path(str(SCRIPT_FILE))["canonical_uri"]
+    assert canonical_uri("https://App.Example.com/cb", "example.com") == (
+        "https://app.example.com/cb"
+    )
+
+
 @pytest.mark.parametrize(
     ("uri", "domain", "valid"),
     [
@@ -208,14 +217,14 @@ def test_request_and_trusted_reader_share_callback_rules(
     if valid:
         assert verification.canonical_uri(uri, domain) == uri
         assert (
-            verification.TrustedList.read(path).groups()[9_999_999][0].model_dump()
+            trusted_list.TrustedList.read(path).groups()[9_999_999][0].model_dump()
             == entry
         )
     else:
         with pytest.raises(ValueError):
             verification.canonical_uri(uri, domain)
         with pytest.raises(ValueError):
-            verification.TrustedList.read(path)
+            trusted_list.TrustedList.read(path)
 
 
 @pytest.mark.parametrize(
@@ -380,7 +389,7 @@ def test_verify_comment_binds_json_entry_to_checked_body(
             json.dumps({"legacy": [], "verified": json.loads(entries)}, indent=2) + "\n"
         ).encode()
     )
-    assert verification.TrustedList.read(trusted_file).groups()[123][0].uri == (
+    assert trusted_list.TrustedList.read(trusted_file).groups()[123][0].uri == (
         "https://app.example.com/oauth/Callback"
     )
 
@@ -668,8 +677,8 @@ def test_recheck_checks_each_listed_issue_and_retries_failures(
         verification.RECHECK_FAILED,
         now - timedelta(days=7),
         1,
-        digest=verification.fingerprint(
-            verification.TrustedList.read(trusted_file).groups()[123]
+        digest=trusted_list.fingerprint(
+            trusted_list.TrustedList.read(trusted_file).groups()[123]
         ),
     )
     (comments_dir / "123.json").write_text(
@@ -719,7 +728,7 @@ def test_recheck_checks_each_listed_issue_and_retries_failures(
         "good.example.com",
         "bad.example.com",
     ]
-    groups = verification.TrustedList.read(trusted_file).groups()
+    groups = trusted_list.TrustedList.read(trusted_file).groups()
     outcomes.sort(key=lambda result: result["issue"])
     assert outcomes == [
         {
@@ -728,7 +737,7 @@ def test_recheck_checks_each_listed_issue_and_retries_failures(
             "action": "propose-removal",
             "errors": ["TLS failed"],
             "previous_errors": ["Prior DNS failure"],
-            "fingerprint": verification.fingerprint(groups[123]),
+            "fingerprint": trusted_list.fingerprint(groups[123]),
         },
         {
             "issue": 124,
@@ -736,7 +745,7 @@ def test_recheck_checks_each_listed_issue_and_retries_failures(
             "action": "none",
             "errors": [],
             "previous_errors": [],
-            "fingerprint": verification.fingerprint(groups[124]),
+            "fingerprint": trusted_list.fingerprint(groups[124]),
         },
     ]
 
@@ -821,7 +830,7 @@ def test_remove_deletes_only_target_issue_lines(
     trusted_file = tmp_path / "trusted.json"
     trusted_file.write_bytes(SAMPLE_LIST.encode())
     assert (
-        verification.TrustedList.read(trusted_file).without_issue(999)
+        trusted_list.TrustedList.read(trusted_file).without_issue(999)
         == SAMPLE_LIST.encode()
     )
     monkeypatch.setattr(

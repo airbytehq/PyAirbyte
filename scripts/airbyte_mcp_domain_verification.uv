@@ -21,6 +21,7 @@ import time
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 import dns.exception
@@ -32,7 +33,10 @@ import dns.rcode
 import dns.rdataclass
 import dns.rdatatype
 import dns.resolver
-from airbyte_mcp_trusted_list import TrustedList, VerifiedEntry, fingerprint
+
+
+if TYPE_CHECKING:
+    from airbyte_mcp_trusted_list import VerifiedEntry
 
 
 MAX_URIS = 10
@@ -626,6 +630,8 @@ def _recheck_action(
 
 
 def _recheck_list(list_file: Path, comments_dir: Path | None, results_file: Path) -> None:
+    from airbyte_mcp_trusted_list import TrustedList, fingerprint  # noqa: PLC0415
+
     trusted = TrustedList.read(list_file)
     results: dict[int, _RecheckResult] = {}
     pending: list[tuple[Request, str, _RecheckState | None, float]] = []
@@ -729,9 +735,13 @@ def main() -> None:
         if args.command == "recheck":
             _recheck_list(args.list_file, args.comments_dir, args.results_file)
         elif args.command == "list-issues":
+            from airbyte_mcp_trusted_list import TrustedList  # noqa: PLC0415
+
             for issue in TrustedList.read(args.list_file).groups():
                 sys.stdout.write(f"{issue}\n")
         elif args.command == "remove":
+            from airbyte_mcp_trusted_list import TrustedList  # noqa: PLC0415
+
             args.list_file.write_bytes(TrustedList.read(args.list_file).without_issue(args.issue))
         else:
             _run_request(args)
