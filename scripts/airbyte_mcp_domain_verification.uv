@@ -580,12 +580,20 @@ def _listed_request(issue: int, entries: list[VerifiedEntry]) -> Request:
     return request
 
 
+def _prior_failure(
+    previous: RecheckResult | None, digest: str
+) -> tuple[datetime | None, list[str]]:
+    if previous is None or previous.fingerprint != digest or previous.first_failure_at is None:
+        return None, []
+    return previous.first_failure_at, (
+        previous.errors if previous.status == "fail" else previous.previous_errors
+    )
+
+
 def _recheck_action(
     issue: int, digest: str, errors: list[str], previous: RecheckResult | None, now: datetime
 ) -> RecheckResult:
-    first_failure = (
-        previous.first_failure_at if previous and previous.fingerprint == digest else None
-    )
+    first_failure, prior_errors = _prior_failure(previous, digest)
     if not errors:
         return RecheckResult(
             issue=issue,
@@ -607,7 +615,7 @@ def _recheck_action(
         status="fail",
         action=action,
         errors=errors,
-        previous_errors=previous.errors if previous and action == "propose-removal" else [],
+        previous_errors=prior_errors if action == "propose-removal" else [],
         fingerprint=digest,
         first_failure_at=first_failure or now,
     )
@@ -651,22 +659,27 @@ def _recheck_list(
         results[result.issue] = result
         _save_recheck_results(results_file, trusted.digest, results, history)
 
-    _save_recheck_results(results_file, trusted.digest, results, history)
     groups = trusted.groups()
+    fingerprints = {issue: fingerprint(entries) for issue, entries in groups.items()}
+    for issue, digest in fingerprints.items():
+        results[issue] = _recheck_error(
+            issue, digest, previous_results.get(issue), "Recheck did not finish."
+        )
+    _save_recheck_results(results_file, trusted.digest, results, history)
     for issue in _ordered_issues(list(groups), previous_results, now):
         entries = groups[issue]
-        digest = fingerprint(entries)
+        digest = fingerprints[issue]
+        previous = previous_results.get(issue)
         try:
             request = _listed_request(issue, entries)
         except ValueError as error:
-            save(_recheck_error(issue, digest, str(error)))
+            save(_recheck_error(issue, digest, previous, str(error)))
             continue
-        previous = previous_results.get(issue)
         try:
             _remaining(deadline, RECHECK_TIMEOUT)
             errors = _recheck_failures(request, deadline)
         except Exception:
-            save(_recheck_error(issue, digest))
+            save(_recheck_error(issue, digest, previous))
             continue
         if errors:
             pending.append((request, digest, previous, time.monotonic() + RECHECK_RETRY_DELAY))
@@ -676,28 +689,33 @@ def _recheck_list(
     for request, digest, previous, retry_at in pending:
         delay = max(0.0, retry_at - time.monotonic())
         if time.monotonic() + delay >= deadline:
-            save(_recheck_error(request.issue, digest))
+            save(_recheck_error(request.issue, digest, previous))
             continue
         if delay:
             time.sleep(delay)
         try:
             errors = _recheck_failures(request, deadline)
         except Exception:
-            save(_recheck_error(request.issue, digest))
+            save(_recheck_error(request.issue, digest, previous))
         else:
             save(_recheck_action(request.issue, digest, errors, previous, now))
 
 
 def _recheck_error(
-    issue: int, digest: str, reason: str = "Recheck could not complete."
+    issue: int,
+    digest: str,
+    previous: RecheckResult | None = None,
+    reason: str = "Recheck could not complete.",
 ) -> RecheckResult:
+    first_failure, prior_errors = _prior_failure(previous, digest)
     return RecheckResult(
         issue=issue,
         status="error",
         action="none",
         errors=[reason],
-        previous_errors=[],
+        previous_errors=prior_errors,
         fingerprint=digest,
+        first_failure_at=first_failure,
     )
 
 

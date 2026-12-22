@@ -109,10 +109,14 @@ def test_history_fetch_skips_ineligible_runs_and_never_uses_stale_artifacts(
     fetch = steps["Fetch results from the previous scheduled recheck"]
     assert "github.event.repository.default_branch" in fetch["if"]
     assert "-f event=schedule" in fetch["run"]
-    assert "-f status=success" in fetch["run"]
+    assert "-f status=completed" in fetch["run"]
     assert "/actions/workflows/airbyte-mcp-domain-recheck.yml/runs" in fetch["run"]
     assert "Fetch request issue comments" not in steps
     assert "inputs.dry-run != true" in steps["Upload recheck results"]["if"]
+    assert "always()" in steps["Upload recheck results"]["if"]
+    assert list(steps).index("Upload recheck results") < list(steps).index(
+        "Flag incomplete rechecks"
+    )
     assert steps["Upload recheck results"]["with"]["retention-days"] == 90
     assert (
         "github.event_name == 'schedule'"
@@ -125,10 +129,12 @@ def test_history_fetch_skips_ineligible_runs_and_never_uses_stale_artifacts(
             "run_attempt": 2,
             "head_branch": branch,
             "event": event,
+            "status": "completed" if conclusion else "in_progress",
             "conclusion": conclusion,
         }
         for run, branch, event, conclusion in [
-            (12, "main", "schedule", "success"),
+            (13, "main", "schedule", "success"),
+            (12, "main", "schedule", None),
             (11, "feature", "schedule", "success"),
             (10, "main", "workflow_dispatch", "success"),
             (9, "main", "schedule", "failure"),
@@ -160,7 +166,7 @@ def test_history_fetch_skips_ineligible_runs_and_never_uses_stale_artifacts(
         env={
             **os.environ,
             "GITHUB_REPOSITORY": "example/test",
-            "GITHUB_RUN_NUMBER": "12",
+            "GITHUB_RUN_NUMBER": "13",
             "DEFAULT_BRANCH": "main",
             "RUNNER_TEMP": str(tmp_path),
             "SCRIPT": "mock-verifier",
@@ -172,12 +178,12 @@ def test_history_fetch_skips_ineligible_runs_and_never_uses_stale_artifacts(
         check=True,
         timeout=10,
     )
-    assert result.stderr.splitlines() == ["download:8"] + (
-        [] if artifact == "missing" else ["validate:8:2"]
+    assert result.stderr.splitlines() == ["download:9"] + (
+        [] if artifact == "missing" else ["validate:9:2"]
     )
     selected = tmp_path / "previous-recheck-results.json"
     if artifact == "valid":
-        assert selected.read_text() == "8\n"
+        assert selected.read_text() == "9\n"
     else:
         assert not selected.exists()
         assert "Failure warnings start a new interval" in result.stdout

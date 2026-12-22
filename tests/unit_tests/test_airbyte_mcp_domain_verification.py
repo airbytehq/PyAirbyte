@@ -972,10 +972,54 @@ def test_recheck_request_timeouts_advance_failure_history(
     second = json.loads(output.read_bytes())["results"][0]
     assert (second["status"], second["action"]) == ("fail", "propose-removal")
     assert second["first_failure_at"] == first["first_failure_at"]
-    monkeypatch.setattr(verification, "RECHECK_TIMEOUT", 1)
-    verification._recheck_list(path, output, previous, _history_origin(23))
+    days[0] = 14
+    with monkeypatch.context() as budget:
+        budget.setattr(verification, "RECHECK_TIMEOUT", 1)
+        verification._recheck_list(path, output, previous, _history_origin(23))
     exhausted = json.loads(output.read_bytes())["results"][0]
     assert (exhausted["status"], exhausted["action"]) == ("error", "none")
+    assert exhausted["first_failure_at"] == first["first_failure_at"]
+    assert exhausted["fingerprint"] == first["fingerprint"]
+    assert exhausted["previous_errors"] == first["errors"]
+    exhausted_history = output.rename(tmp_path / "exhausted.json")
+    days[0] = 21
+    verification._recheck_list(path, output, exhausted_history, _history_origin(24))
+    retried = json.loads(output.read_bytes())["results"][0]
+    assert (retried["status"], retried["action"]) == ("fail", "propose-removal")
+    assert retried["first_failure_at"] == first["first_failure_at"]
+    assert retried["previous_errors"] == first["errors"]
+
+
+@pytest.mark.parametrize("changed_fingerprint", [False, True])
+def test_interrupted_recheck_checkpoints_unchecked_issue_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changed_fingerprint: bool
+) -> None:
+    trusted = tmp_path / "trusted.json"
+    trusted.write_text(json.dumps({"legacy": [], "verified": SAMPLE_VERIFIED[:1]}))
+    previous = tmp_path / "previous.json"
+    output = tmp_path / "results.json"
+    monkeypatch.setattr(verification, "RECHECK_RETRY_DELAY", 0)
+    errors = ["Missing DNS proof"]
+    monkeypatch.setattr(verification, "_verify_before", lambda *_: errors)
+    verification._recheck_list(trusted, previous, history=_history_origin(1))
+    [first] = json.loads(previous.read_bytes())["results"]
+    if changed_fingerprint:
+        trusted.write_text(json.dumps({"legacy": [], "verified": SAMPLE_VERIFIED[:2]}))
+
+    def interrupted(*_: object) -> list[str]:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(verification, "_verify_before", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        verification._recheck_list(trusted, output, previous, _history_origin(2))
+    [unfinished] = json.loads(output.read_bytes())["results"]
+    assert (unfinished["status"], unfinished["action"]) == ("error", "none")
+    if changed_fingerprint:
+        assert "first_failure_at" not in unfinished
+        assert unfinished["previous_errors"] == []
+    else:
+        assert unfinished["first_failure_at"] == first["first_failure_at"]
+        assert unfinished["previous_errors"] == errors
 
 
 @pytest.mark.parametrize(

@@ -45,7 +45,8 @@ class RecheckResult(BaseModel):
         }
         if self.action not in expected[self.status] or bool(self.errors) == (self.status == "pass"):
             raise ValueError("Inconsistent recheck result.")
-        if bool(self.previous_errors) != (self.action == "propose-removal"):
+        carries_failure = self.status == "error" and self.first_failure_at is not None
+        if bool(self.previous_errors) != (self.action == "propose-removal" or carries_failure):
             raise ValueError("Inconsistent previous recheck failures.")
         return self
 
@@ -72,8 +73,9 @@ def read_history(
     if len({row.issue for row in snapshot.results}) != len(snapshot.results):
         raise ValueError("Recheck history contains duplicate issues.")
     for row in snapshot.results:
-        if (row.status == "fail") != (row.first_failure_at is not None) or (
-            row.first_failure_at is not None and row.first_failure_at > now
+        if (row.status == "fail" and row.first_failure_at is None) or (
+            row.first_failure_at is not None
+            and (row.status == "pass" or row.first_failure_at > now)
         ):
             raise ValueError("Recheck history has an invalid first-failure timestamp.")
     return snapshot
