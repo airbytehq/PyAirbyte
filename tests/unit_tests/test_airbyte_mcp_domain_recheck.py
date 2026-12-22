@@ -221,8 +221,8 @@ def test_history_fetch_skips_ineligible_runs_and_never_uses_stale_artifacts(
 @pytest.mark.parametrize(
     ("status", "action", "open_pr", "expected"),
     [
-        ("pass", "none", False, []),
-        ("fail", "warn", False, [("issue", "comment")]),
+        ("pass", "none", False, [("gh", "api")]),
+        ("fail", "warn", False, [("gh", "api"), ("issue", "comment")]),
         (
             "pass",
             "recover",
@@ -255,6 +255,7 @@ def test_report_actions(
         if args[:2] == ("pr", "create"):
             assert "--draft" in args
             assert body is not None
+            assert reporter._fingerprint_marker("a" * 64) in body
             assert "- `app.example.com : DNS proof missing.`" in body
             assert "- `noisy i HTML i someone Caf link`" in body
             assert "- `" + "x" * 400 + "`" in body
@@ -274,6 +275,7 @@ def test_report_actions(
                 {
                     "head": {"repo": {"full_name": "example/test"}},
                     "html_url": "https://github.example/removal",
+                    "body": reporter._fingerprint_marker("a" * 64),
                 }
             ]
             if open_pr
@@ -318,6 +320,54 @@ def test_report_actions(
         )
     else:
         assert not git_calls
+
+
+@pytest.mark.parametrize(
+    "body", [None, "<!-- airbyte-mcp-recheck-fingerprint: " + "b" * 64 + " -->"]
+)
+@pytest.mark.parametrize("action", ["warn", "propose-removal", "none"])
+def test_report_closes_stale_removal_pr_without_refreshing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, action: str, body: str | None
+) -> None:
+    calls = []
+    url = "https://github.example/removal"
+
+    def gh(*args: str, body: str | None = None) -> str:
+        calls.append(args)
+        return ""
+
+    monkeypatch.setenv("GITHUB_REPOSITORY", "example/test")
+    monkeypatch.setattr(reporter, "_gh", gh)
+    monkeypatch.setattr(
+        reporter,
+        "_run",
+        lambda *args: json.dumps([
+            {
+                "head": {"repo": {"full_name": "example/test"}},
+                "html_url": url,
+                "body": body,
+            }
+        ]),
+    )
+    reporter._report(
+        reporter._Result(
+            issue=1,
+            status="fail",
+            action=action,
+            fingerprint="a" * 64,
+            errors=["DNS check failed."],
+            previous_errors=["DNS check failed."]
+            if action == "propose-removal"
+            else [],
+        ),
+        tmp_path,
+        "release-candidate/v1",
+    )
+    assert calls[0][:4] == ("pr", "close", url, "--comment")
+    assert "current list" in calls[0][4]
+    assert [call[:2] for call in calls[1:]] == (
+        [("issue", "comment")] if action == "warn" else []
+    )
 
 
 def test_contract_failure_holds_removals_but_posts_warnings(

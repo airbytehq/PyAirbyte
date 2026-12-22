@@ -109,7 +109,7 @@ def _bullets(errors: list[str]) -> str:
     return "\n".join(f"- `{line}`" for line in lines if line)
 
 
-def _open_removal_pr(base: str, branch: str) -> str:
+def _open_removal_pr(base: str, branch: str) -> tuple[str, str] | None:
     repo = os.environ["GITHUB_REPOSITORY"]
     owner = repo.split("/", 1)[0]
     limit = 30
@@ -132,35 +132,53 @@ def _open_removal_pr(base: str, branch: str) -> str:
     )
     for pull in pulls:
         if (pull["head"]["repo"] or {}).get("full_name") == repo:
-            return pull["html_url"]
+            return pull["html_url"], pull["body"] or ""
     if len(pulls) >= limit:
         raise ValueError("Could not confirm whether a removal pull request is already open.")
-    return ""
+    return None
+
+
+def _fingerprint_marker(value: str) -> str:
+    return f"<!-- airbyte-mcp-recheck-fingerprint: {value} -->"
 
 
 def _report(row: _Result, stages: Path, base: str, *, hold_removals: bool = False) -> None:
-    if row.action == "none" or (hold_removals and row.action == "propose-removal"):
+    if hold_removals and row.action not in {"warn", "recover"}:
         return
     issue = str(row.issue)
     branch = f"airbyte-mcp-domain-removal/{issue}"
+    existing = None if hold_removals else _open_removal_pr(base, branch)
+    if existing and _fingerprint_marker(row.fingerprint) not in existing[1].splitlines():
+        _gh(
+            "pr",
+            "close",
+            existing[0],
+            "--comment",
+            "Closing this draft because its trusted redirect entries no longer match "
+            "the current list, or the draft did not record their fingerprint.",
+        )
+        if row.action == "propose-removal":
+            return
+        existing = None
+    if row.action == "none":
+        return
     if row.action == "warn":
         message = (
             f"### Weekly domain verification failed\n\n{_bullets(row.errors)}\n\n"
             "If verification fails again next week, Airbyte will propose removing these URLs."
         )
     else:
-        pr = _open_removal_pr(base, branch)
         if row.action == "recover":
             message = "The weekly domain verification check passes again."
-            if pr:
+            if existing:
                 _gh(
                     "pr",
                     "comment",
-                    pr,
+                    existing[0],
                     "--body",
                     f"{message} Review whether this removal pull request is still needed.",
                 )
-        elif pr:
+        elif existing:
             return
         else:
             pr = _propose(row, stages / f"{issue}.commit", base, branch)
@@ -191,6 +209,7 @@ def _propose(row: _Result, staged: Path, base: str, branch: str) -> str:
     )
     description = (
         f"Proposes removing the Airbyte MCP redirect URLs from #{row.issue}.\n\n"
+        f"{_fingerprint_marker(row.fingerprint)}\n\n"
         f"### Previous failure\n{_bullets(row.previous_errors)}\n\n"
         f"### Current failure\n{_bullets(row.errors)}"
     )
