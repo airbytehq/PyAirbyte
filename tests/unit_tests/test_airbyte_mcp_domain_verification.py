@@ -61,7 +61,7 @@ def test_shared_redirect_contract_fixture_hash() -> None:
     assert hashlib.sha256(
         _SHARED_CASES_PATH.read_bytes().replace(b"\r\n", b"\n")
     ).hexdigest() == (
-        "0922489918de9303c0b3ed54c13794b926c36e2891d19816f5a70793fa2fc933"
+        "97b87609d8913d97b9b44272a7c13b0f80a32affce6312ae1ee0b08a19c2209c"
     )
 
 
