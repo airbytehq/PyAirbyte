@@ -122,7 +122,7 @@ def _prepare_removal(
 
 def _run(*command: str, body: str | None = None, env: dict[str, str] | None = None) -> str:
     return subprocess.run(
-        command, input=body, text=True, capture_output=True, check=True, env=env
+        command, input=body, text=True, capture_output=True, check=True, env=env, timeout=30
     ).stdout.strip()
 
 
@@ -150,19 +150,26 @@ def _report(row: _Result, stages: Path, base: str) -> None:
             "If verification fails again next week, Airbyte will propose removing these URLs."
         )
     else:
-        pulls = _gh(
-            "pr",
-            "list",
-            "--base",
-            base,
-            "--head",
-            branch,
-            "--state",
-            "open",
-            "--json",
-            "url,isCrossRepository",
+        limit = 30
+        pulls = json.loads(
+            _gh(
+                "pr",
+                "list",
+                "--base",
+                base,
+                "--head",
+                branch,
+                "--state",
+                "open",
+                "--limit",
+                str(limit),
+                "--json",
+                "url,isCrossRepository",
+            )
         )
-        pr = next((item["url"] for item in json.loads(pulls) if not item["isCrossRepository"]), "")
+        pr = next((item["url"] for item in pulls if not item["isCrossRepository"]), "")
+        if not pr and len(pulls) >= limit:
+            raise ValueError("Could not confirm whether a removal pull request is already open.")
         if row.action == "recover":
             message = "The weekly domain verification check passes again."
             if pr:

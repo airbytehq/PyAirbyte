@@ -797,6 +797,7 @@ def main() -> None:
         "list-issues", help="Print the issue numbers in the trusted list."
     )
     list_issues.add_argument("--list-file", required=True, type=Path)
+    list_issues.add_argument("--previous-results-file", type=Path)
     remove = commands.add_parser("remove", help="Remove only the entries for one issue.")
     remove.add_argument("--list-file", required=True, type=Path)
     remove.add_argument("--issue", required=True, type=_positive_issue)
@@ -812,7 +813,10 @@ def main() -> None:
         elif args.command == "list-issues":
             from airbyte_mcp_trusted_list import TrustedList  # noqa: PLC0415
 
-            for issue in TrustedList.read(args.list_file).groups():
+            issues = list(TrustedList.read(args.list_file).groups())
+            for issue in _ordered_issues(
+                issues, args.previous_results_file, datetime.now(tz=timezone.utc)
+            ):
                 sys.stdout.write(f"{issue}\n")
         elif args.command == "remove":
             from airbyte_mcp_trusted_list import TrustedList  # noqa: PLC0415

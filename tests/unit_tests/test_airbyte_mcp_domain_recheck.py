@@ -6,6 +6,8 @@ from __future__ import annotations
 import importlib.machinery
 import importlib.util
 import json
+import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -90,6 +92,46 @@ def test_workflow_flags_fixture_mismatch_after_saving_rechecks() -> None:
     assert workflow[True]["workflow_dispatch"]["inputs"]["dry-run"]["default"] is True
 
 
+@pytest.mark.skipif(
+    sys.platform != "linux" or shutil.which("jq") is None,
+    reason="Requires Linux and jq",
+)
+def test_history_fetch_publishes_only_complete_issue_histories(tmp_path: Path) -> None:
+    mock_api = """
+    timeout() {
+      case "${*: -1}" in
+        */123/comments*'&page=1'|*/124/comments*)
+          jq -nc '[range(100) | {user: {login: "github-actions[bot]", type: "Bot"}}]'
+          ;;
+        */123/comments*) return 124 ;;
+        */125/comments*) printf '[]\n' ;;
+        *) return 1 ;;
+      esac
+    }
+    source "$1" "$2"
+    """
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            mock_api,
+            "test",
+            str(SCRIPTS / "airbyte_mcp_recheck_history.sh"),
+            str(tmp_path),
+        ],
+        env={**os.environ, "GITHUB_REPOSITORY": "example/test"},
+        input="123\n124\n125\n",
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=10,
+    )
+    assert "Could not read recheck history for issue #123" in result.stdout
+    assert "Could not read recheck history for issue #124" in result.stdout
+    assert sorted(path.name for path in tmp_path.glob("*.json")) == ["125.json"]
+    assert json.loads((tmp_path / "125.json").read_text()) == [[]]
+
+
 @pytest.mark.parametrize(
     ("status", "action", "open_pr", "expected"),
     [
@@ -150,6 +192,8 @@ def test_report_actions(
     reporter._report(row, tmp_path, "release-candidate/v1")
 
     assert [call[:2] for call in gh_calls] == expected
+    if expected and expected[0] == ("pr", "list"):
+        assert gh_calls[0][gh_calls[0].index("--limit") + 1] == "30"
     if action == "propose-removal" and not open_pr:
         assert git_calls[0][-3:] == (
             "push",
@@ -158,6 +202,33 @@ def test_report_actions(
         )
     else:
         assert not git_calls
+
+
+def test_report_stops_when_pull_request_lookup_is_incomplete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[tuple[str, ...]] = []
+
+    def gh(*args: str, body: str | None = None) -> str:
+        calls.append(args)
+        return json.dumps([{"url": "", "isCrossRepository": True}] * 30)
+
+    monkeypatch.setattr(reporter, "_gh", gh)
+    row = reporter._Result(
+        issue=123,
+        status="fail",
+        action="propose-removal",
+        fingerprint="a" * 64,
+        errors=["DNS proof missing"],
+        previous_errors=["DNS proof missing"],
+    )
+
+    with pytest.raises(
+        ValueError, match="Could not confirm whether a removal pull request"
+    ):
+        reporter._report(row, tmp_path, "release-candidate/v1")
+
+    assert [call[:2] for call in calls] == [("pr", "list")]
 
 
 def test_changed_list_rejects_result_before_action(tmp_path: Path) -> None:
