@@ -82,6 +82,26 @@ def test_body_edits_have_a_separate_concurrency_group_from_verify_comments() -> 
     )
 
 
+def test_unassociated_non_authors_cannot_enqueue_verification() -> None:
+    workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    group = workflow["concurrency"]["group"]
+    authorization = workflow["jobs"]["prepare"]["if"]
+    for condition in (group, authorization):
+        assert (
+            "github.event.comment.user.login == github.event.issue.user.login"
+            in condition
+        )
+        assert (
+            """contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)"""
+            in condition
+        )
+    assert "&& 'request' || github.run_id" in group
+    assert any(
+        "airbyte_mcp_verify_attempt.sh" in step.get("run", "")
+        for step in workflow["jobs"]["prepare"]["steps"]
+    )
+
+
 def test_invalidation_can_report_when_the_offline_check_is_skipped() -> None:
     workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
     jobs = workflow["jobs"]
