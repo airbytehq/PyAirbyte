@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -104,7 +105,8 @@ def _git(*args: str, env: dict[str, str] | None = None) -> str:
 
 
 def _bullets(errors: list[str]) -> str:
-    return "\n".join(f"- {error}" for error in errors)
+    lines = (" ".join(re.sub(r"[^A-Za-z0-9 .:'-]", " ", error[:400]).split()) for error in errors)
+    return "\n".join(f"- `{line}`" for line in lines if line)
 
 
 def _open_removal_pr(base: str, branch: str) -> str:

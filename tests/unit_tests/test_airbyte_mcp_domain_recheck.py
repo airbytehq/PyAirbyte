@@ -246,8 +246,17 @@ def test_report_actions(
         gh_calls.append(args)
         if args[:2] == ("pr", "create"):
             assert "--draft" in args
+            assert body is not None
+            assert "- `app.example.com : DNS proof missing.`" in body
+            assert "- `noisy i HTML i someone Caf link`" in body
+            assert "- `" + "x" * 400 + "`" in body
+            assert "x" * 401 not in body
         if args[:2] == ("issue", "comment"):
             assert body is not None and "airbyte-mcp-recheck-entries:" not in body
+            if action in {"warn", "propose-removal"}:
+                assert "- `noisy i HTML i someone Caf link`" in body
+        if body is not None:
+            assert not any(char in body for char in ("@", "<", "é", "\x00", "\t", "\r"))
         return "https://github.example/removal"
 
     def run(*args: str) -> str:
@@ -272,8 +281,16 @@ def test_report_actions(
         status=status,
         action=action,
         fingerprint="a" * 64,
-        errors=[] if status == "pass" else ["DNS proof missing"],
-        previous_errors=["DNS proof missing"] if action == "propose-removal" else [],
+        errors=(
+            []
+            if status == "pass"
+            else ["**noisy** <i>HTML</i> @someone\x00\t Café\r\n[link]()", "x" * 500]
+        ),
+        previous_errors=(
+            ["`app.example.com`: DNS proof missing."]
+            if action == "propose-removal"
+            else []
+        ),
     )
 
     reporter._report(row, tmp_path, "release-candidate/v1")
