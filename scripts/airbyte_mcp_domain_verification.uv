@@ -33,10 +33,10 @@ import dns.rcode
 import dns.rdataclass
 import dns.rdatatype
 import dns.resolver
-from airbyte_mcp_recheck_results import HistoryOrigin, RecheckResult, RecheckResults, read_history
 
 
 if TYPE_CHECKING:
+    from airbyte_mcp_recheck_results import HistoryOrigin, RecheckResult
     from airbyte_mcp_trusted_list import VerifiedEntry
 
 
@@ -593,6 +593,8 @@ def _prior_failure(
 def _recheck_action(
     issue: int, digest: str, errors: list[str], previous: RecheckResult | None, now: datetime
 ) -> RecheckResult:
+    from airbyte_mcp_recheck_results import RecheckResult  # noqa: PLC0415
+
     first_failure, prior_errors = _prior_failure(previous, digest)
     if not errors:
         return RecheckResult(
@@ -638,6 +640,8 @@ def _load_previous_rechecks(
     if path is None or run_created_at is None:
         return {}
     try:
+        from airbyte_mcp_recheck_results import read_history  # noqa: PLC0415
+
         snapshot = read_history(path, now, run_created_at=run_created_at)
     except (OSError, ValueError):
         print(
@@ -721,6 +725,8 @@ def _recheck_error(
     previous: RecheckResult | None = None,
     reason: str = "Recheck could not complete.",
 ) -> RecheckResult:
+    from airbyte_mcp_recheck_results import RecheckResult  # noqa: PLC0415
+
     first_failure, prior_errors = _prior_failure(previous, digest)
     return RecheckResult(
         issue=issue,
@@ -736,6 +742,8 @@ def _recheck_error(
 def _save_recheck_results(
     path: Path, digest: str, results: dict[int, RecheckResult], history: HistoryOrigin | None
 ) -> None:
+    from airbyte_mcp_recheck_results import RecheckResults  # noqa: PLC0415
+
     payload = RecheckResults(list_sha256=digest, results=list(results.values()), history=history)
     temporary = path.with_suffix(".tmp")
     temporary.write_text(
@@ -829,6 +837,8 @@ def main() -> None:
 
     try:
         if args.command == "recheck":
+            from airbyte_mcp_recheck_results import HistoryOrigin  # noqa: PLC0415
+
             history = None
             if args.record_history:
                 history = HistoryOrigin(
@@ -844,6 +854,8 @@ def main() -> None:
                 previous_run_created_at=args.previous_run_created_at,
             )
         elif args.command == "validate-recheck-history":
+            from airbyte_mcp_recheck_results import HistoryOrigin, read_history  # noqa: PLC0415
+
             read_history(
                 args.results_file,
                 datetime.now(tz=timezone.utc),

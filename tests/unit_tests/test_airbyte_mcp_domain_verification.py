@@ -8,8 +8,8 @@ import hashlib
 import importlib.machinery
 import importlib.util
 import json
-import runpy
 import ssl
+import subprocess
 import sys
 import time
 from datetime import datetime, timedelta, timezone, tzinfo
@@ -48,6 +48,7 @@ with pytest.MonkeyPatch.context() as import_path:
     import_path.syspath_prepend(str(SCRIPT_FILE.parent))
     LOADER.exec_module(verification)
     trusted_list = importlib.import_module("airbyte_mcp_trusted_list")
+    recheck_results = importlib.import_module("airbyte_mcp_recheck_results")
 
 VALID_FORM = {
     "Company or app name": "Example App",
@@ -240,10 +241,21 @@ def test_exact_uri_preserves_path(path: str) -> None:
     )
 
 
-def test_request_script_exports_canonical_uri_through_runpy() -> None:
-    canonical_uri = runpy.run_path(str(SCRIPT_FILE))["canonical_uri"]
-    assert canonical_uri("https://App.Example.com/cb", "example.com") == (
-        "https://app.example.com/cb"
+def test_request_script_exports_canonical_uri_through_runpy(tmp_path: Path) -> None:
+    subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            "import runpy, sys; "
+            "canonical_uri = runpy.run_path(sys.argv[1])['canonical_uri']; "
+            "assert canonical_uri('https://App.Example.com/cb', 'example.com') "
+            "== 'https://app.example.com/cb'",
+            str(SCRIPT_FILE),
+        ],
+        cwd=tmp_path,
+        check=True,
+        timeout=10,
     )
 
 
@@ -721,8 +733,8 @@ SAMPLE_LIST = (
 )
 
 
-def _history_origin(run_id: int) -> verification.HistoryOrigin:
-    return verification.HistoryOrigin(run_id=run_id, run_attempt=1, dry_run=False)
+def _history_origin(run_id: int) -> recheck_results.HistoryOrigin:
+    return recheck_results.HistoryOrigin(run_id=run_id, run_attempt=1, dry_run=False)
 
 
 def test_recheck_checks_each_listed_issue_and_retries_failures(
