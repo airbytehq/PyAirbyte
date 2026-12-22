@@ -323,7 +323,7 @@ def test_report_actions(
 
 
 @pytest.mark.parametrize(
-    "body", [None, "<!-- airbyte-mcp-recheck-fingerprint: " + "b" * 64 + " -->"]
+    "body", [None, "Checked entries fingerprint: `" + "b" * 64 + "`"]
 )
 @pytest.mark.parametrize("action", ["warn", "propose-removal", "none"])
 def test_report_closes_stale_removal_pr_without_refreshing(

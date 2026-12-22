@@ -139,7 +139,7 @@ def _open_removal_pr(base: str, branch: str) -> tuple[str, str] | None:
 
 
 def _fingerprint_marker(value: str) -> str:
-    return f"<!-- airbyte-mcp-recheck-fingerprint: {value} -->"
+    return f"Checked entries fingerprint: `{value}`"
 
 
 def _report(row: _Result, stages: Path, base: str, *, hold_removals: bool = False) -> None:
