@@ -2,7 +2,7 @@
 set -euo pipefail
 
 [[ "$COMMENTER" =~ ^[a-zA-Z0-9][a-zA-Z0-9-]*(\[bot\])?$ ]] || exit 1
-if permission=$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$COMMENTER/permission" \
+if permission=$(timeout --kill-after=1s 15s gh api "repos/$GITHUB_REPOSITORY/collaborators/$COMMENTER/permission" \
   --jq '.permission' 2> "$RUNNER_TEMP/permission-error"); then
   if [[ "$permission" == write || "$permission" == admin ]]; then
     echo "allowed=true" | tee -a "$GITHUB_OUTPUT"
@@ -17,7 +17,7 @@ if [[ "$COMMENTER" != "$(jq -r '.user.login' "$RUNNER_TEMP/request.json")" ]]; t
 fi
 count=0
 for (( page = 1; page <= 10; page++ )); do
-  comments=$(gh api "repos/$GITHUB_REPOSITORY/issues/$ISSUE_NUMBER/comments?per_page=100&page=$page")
+  comments=$(timeout --kill-after=1s 5s gh api "repos/$GITHUB_REPOSITORY/issues/$ISSUE_NUMBER/comments?per_page=100&page=$page")
   found=$(jq --arg marker "$ATTEMPT_MARKER" \
     '[.[] | select(.user.login == "github-actions[bot]" and .user.type == "Bot") |
       select(.body | split("\n") | index($marker))] | length' <<< "$comments")
