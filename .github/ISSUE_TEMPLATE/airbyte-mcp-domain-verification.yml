@@ -43,8 +43,3 @@ body:
       description: Link to your documentation for this MCP client or Airbyte integration.
     validations:
       required: true
-  - type: textarea
-    id: company-links
-    attributes:
-      label: Company links
-      description: Optionally include HTTPS URLs that help explain the relationship between your company and the app.

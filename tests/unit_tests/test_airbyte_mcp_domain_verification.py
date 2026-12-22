@@ -48,7 +48,6 @@ VALID_FORM = {
     "Domain to verify": "example.com",
     "Redirect URIs": "https://APP.Example.com/oauth/Callback\nhttps://app.example.com/oauth/Callback",
     "Public documentation link": "https://docs.example.com/mcp",
-    "Company links": "https://example.com\nhttps://example.com/about",
 }
 
 
@@ -110,25 +109,11 @@ def test_blank_issue() -> None:
     assert len(errors) == len(verification.FORM_FIELDS)
 
 
-@pytest.mark.parametrize("company_links", [None, "", "_No response_"])
-def test_company_links_are_optional(company_links: str | None) -> None:
-    fields = {
-        label: value for label, value in VALID_FORM.items() if label != "Company links"
-    }
-    if company_links is not None:
-        fields["Company links"] = company_links
-
-    request, errors = verification.check(_body(fields), 123)
-
-    assert request is not None
-    assert not errors
-
-
 @pytest.mark.parametrize(
     ("body", "message"),
     [
         ("Introduction\n" + _body(VALID_FORM), "Remove text before the first heading"),
-        (_body(VALID_FORM) + "\n### Other\n\nText", "Keep only the five headings"),
+        (_body(VALID_FORM) + "\n### Other\n\nText", "Keep only the headings"),
         (_body(VALID_FORM) + "\n<!-- text -->", "Remove HTML"),
         (_body(VALID_FORM) + "\n<div>text</div>", "Remove HTML"),
     ],
@@ -264,14 +249,14 @@ def test_idn_domain_uses_ascii_form() -> None:
     assert request.domain == "xn--bcher-kva.example"
 
 
-@pytest.mark.parametrize("field", ["Public documentation link", "Company links"])
-def test_links_require_https(field: str) -> None:
+def test_documentation_link_requires_https() -> None:
     request, errors = verification.check(
-        _body({**VALID_FORM, field: "http://example.com/mcp"}), 123
+        _body({**VALID_FORM, "Public documentation link": "http://example.com/mcp"}),
+        123,
     )
 
     assert request is None
-    assert errors[0].startswith(f"**{field}:**")
+    assert errors[0].startswith("**Public documentation link:**")
 
 
 def test_check_writes_file_and_github_output(
