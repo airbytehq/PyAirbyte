@@ -9,20 +9,13 @@ body:
         Listed redirect URLs no longer show the unverified destination warning on the Airbyte MCP login page.
         Being unlisted never blocks login.
 
-        This issue is public, including the contact email you submit. After submitting, you'll receive
+        This issue is public. After submitting, you'll receive
         instructions to add a DNS TXT record and request verification. An Airbyte maintainer reviews
         verified requests before adding the URLs to the trusted list.
   - type: input
     id: app-name
     attributes:
       label: Company or app name
-    validations:
-      required: true
-  - type: input
-    id: contact-email
-    attributes:
-      label: Contact email
-      description: Use an address on the domain you're verifying or one of its subdomains.
     validations:
       required: true
   - type: input

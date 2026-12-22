@@ -1,0 +1,208 @@
+name: Airbyte MCP domain verification
+
+on:
+  issues:
+    types: [opened, edited, reopened]
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: airbyte-mcp-domain-verification-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
+env:
+  ISSUE_NUMBER: ${{ github.event.issue.number }}
+  REQUEST_LABEL: airbyte-mcp-domain-verification
+  VERIFIED_LABEL: domain-verified
+  ATTEMPT_MARKER: "<!-- airbyte-mcp-domain-verification: attempt -->"
+  ATTEMPT_LIMIT: 10
+
+jobs:
+  check:
+    name: Check request
+    if: >-
+      github.event.issue.state == 'open' &&
+      !github.event.issue.pull_request &&
+      contains(github.event.issue.labels.*.name, 'airbyte-mcp-domain-verification') &&
+      (github.event.action == 'opened' || github.event.action == 'reopened' ||
+      (github.event.action == 'edited' && github.event.changes.body) ||
+      github.event_name == 'issue_comment')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: read
+    outputs:
+      result: ${{ steps.check.outputs.result }}
+      body-hash: ${{ steps.issue.outputs.body-hash }}
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - name: Identify request event
+        id: event
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [[ "$EVENT_NAME" != issue_comment ]]; then
+            echo "command=check" | tee -a "$GITHUB_OUTPUT"
+          elif jq -e '(.comment.body | split("\n")[0] | sub("\r$"; "")) == "/verify"' \
+            "$GITHUB_EVENT_PATH" > /dev/null; then
+            echo "command=verify" | tee -a "$GITHUB_OUTPUT"
+          fi
+
+      - name: Fetch current request
+        id: issue
+        if: steps.event.outputs.command != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/issues/$ISSUE_NUMBER" > "$RUNNER_TEMP/request.json"
+          if ! jq -e --arg label "$REQUEST_LABEL" \
+            '.state == "open" and (has("pull_request") | not) and any(.labels[]; .name == $label)' \
+            "$RUNNER_TEMP/request.json" > /dev/null; then
+            exit 0
+          fi
+          jq -jr '.body // ""' "$RUNNER_TEMP/request.json" > "$RUNNER_TEMP/request-body.md"
+          body_hash=$(sha256sum < "$RUNNER_TEMP/request-body.md" | cut -d' ' -f1)
+          printf 'body-hash=%s\n' "$body_hash" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Check verification attempt allowance
+        id: attempts
+        if: steps.issue.outputs.body-hash != '' && steps.event.outputs.command == 'verify'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMENTER: ${{ github.event.comment.user.login }}
+        run: |
+          [[ "$COMMENTER" =~ ^[a-zA-Z0-9][a-zA-Z0-9-]*(\[bot\])?$ ]] || exit 1
+          if permission=$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$COMMENTER/permission" \
+            --jq '.permission' 2> "$RUNNER_TEMP/permission-error"); then
+            if [[ "$permission" == write || "$permission" == admin ]]; then
+              echo "allowed=true" | tee -a "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          elif [[ $(<"$RUNNER_TEMP/permission-error") != *"(HTTP 404)"* ]]; then
+            echo "::error::Could not look up the commenter's repository permission."
+            exit 1
+          fi
+          count=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$ISSUE_NUMBER/comments?per_page=100" |
+            jq -s --arg marker "$ATTEMPT_MARKER" \
+              '[.[][] | select(.user.login == "github-actions[bot]" and .user.type == "Bot") |
+                select(.body | split("\n") | index($marker))] | length')
+          if (( count < ATTEMPT_LIMIT )); then
+            echo "allowed=true" | tee -a "$GITHUB_OUTPUT"
+            echo "counted=true" | tee -a "$GITHUB_OUTPUT"
+            if (( count + 1 == ATTEMPT_LIMIT )); then
+              echo "last=true" | tee -a "$GITHUB_OUTPUT"
+            fi
+          fi
+
+      - name: Check out default branch
+        id: checkout
+        if: >-
+          steps.issue.outputs.body-hash != '' &&
+          (steps.event.outputs.command == 'check' || steps.attempts.outputs.allowed == 'true')
+        uses: actions/checkout@v6.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Set up uv
+        if: steps.checkout.outcome == 'success'
+        uses: astral-sh/setup-uv@v7.2.0
+        with:
+          version: latest
+          enable-cache: false
+
+      - name: Run request check
+        id: check
+        if: steps.checkout.outcome == 'success'
+        env:
+          COMMAND: ${{ steps.event.outputs.command }}
+          EVENT_ACTION: ${{ github.event.action }}
+          COUNTED_ATTEMPT: ${{ steps.attempts.outputs.counted }}
+          LAST_ATTEMPT: ${{ steps.attempts.outputs.last }}
+        run: |
+          comment_file="$RUNNER_TEMP/domain-verification-comment.md"
+          ./scripts/airbyte_mcp_domain_verification.uv "$COMMAND" \
+            --issue-number "$ISSUE_NUMBER" --body-file "$RUNNER_TEMP/request-body.md" \
+            --comment-file "$comment_file"
+          if [[ "$EVENT_ACTION" == edited ]]; then
+            printf '\nThe request body changed. Earlier verification results no longer apply.\n' >> "$comment_file"
+          fi
+          if [[ "$LAST_ATTEMPT" == true ]]; then
+            printf '\nThis request has reached the %s-attempt limit. An Airbyte maintainer can still run /verify.\n' \
+              "$ATTEMPT_LIMIT" >> "$comment_file"
+          fi
+          if [[ "$COUNTED_ATTEMPT" == true ]]; then
+            printf '\n%s\n' "$ATTEMPT_MARKER" >> "$comment_file"
+          fi
+
+      - name: Upload comment
+        id: upload
+        if: steps.check.outputs.result != ''
+        uses: actions/upload-artifact@v6.0.0
+        with:
+          name: domain-verification-comment-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/domain-verification-comment.md
+          if-no-files-found: error
+          retention-days: 1
+
+  report:
+    name: Report result
+    needs: check
+    if: needs.check.outputs.result != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Download comment
+        uses: actions/download-artifact@v6.0.0
+        with:
+          artifact-ids: ${{ needs.check.outputs.artifact-id }}
+          path: ${{ runner.temp }}
+
+      - name: Confirm issue still matches the checked request
+        id: current
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHECKED_HASH: ${{ needs.check.outputs.body-hash }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/issues/$ISSUE_NUMBER" > "$RUNNER_TEMP/current-request.json"
+          current_hash=$(jq -jr '.body // ""' "$RUNNER_TEMP/current-request.json" | sha256sum | cut -d' ' -f1)
+          if [[ "$current_hash" != "$CHECKED_HASH" ]] || ! jq -e --arg label "$REQUEST_LABEL" \
+            '.state == "open" and any(.labels[]; .name == $label)' \
+            "$RUNNER_TEMP/current-request.json" > /dev/null; then
+            echo "The request changed during the check. No label or comment was updated." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "matches=true" | tee -a "$GITHUB_OUTPUT"
+          if jq -e --arg label "$VERIFIED_LABEL" \
+            'any(.labels[]; .name == $label)' "$RUNNER_TEMP/current-request.json" > /dev/null; then
+            echo "labeled=true" | tee -a "$GITHUB_OUTPUT"
+          fi
+
+      - name: Remove verification label
+        if: >-
+          steps.current.outputs.matches == 'true' && steps.current.outputs.labeled == 'true' &&
+          needs.check.outputs.result != 'verified'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh issue edit "$ISSUE_NUMBER" --repo "$GITHUB_REPOSITORY" --remove-label "$VERIFIED_LABEL"
+
+      - name: Add verification label
+        if: >-
+          steps.current.outputs.matches == 'true' && steps.current.outputs.labeled != 'true' &&
+          needs.check.outputs.result == 'verified'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh issue edit "$ISSUE_NUMBER" --repo "$GITHUB_REPOSITORY" --add-label "$VERIFIED_LABEL"
+
+      - name: Post verification comment
+        if: steps.current.outputs.matches == 'true'
+        uses: peter-evans/create-or-update-comment@v5.0.0
+        with:
+          issue-number: ${{ github.event.issue.number }}
+          body-path: ${{ runner.temp }}/domain-verification-comment.md

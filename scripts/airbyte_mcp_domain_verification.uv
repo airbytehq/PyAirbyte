@@ -12,21 +12,43 @@ import argparse
 import ipaddress
 import os
 import re
+import socket
+import ssl
+import time
 from dataclasses import dataclass
-from email.errors import HeaderParseError
-from email.headerregistry import Address
 from pathlib import Path
 from urllib.parse import urlsplit
+
+import dns.exception
+import dns.flags
+import dns.message
+import dns.name
+import dns.query
+import dns.rcode
+import dns.rdataclass
+import dns.rdatatype
+import dns.resolver
 
 
 MAX_URIS = 10
 MAX_HOSTS = 5
 MAX_URI_LENGTH = 2048
 MAX_HOST_LENGTH = 253
+PUBLIC_RESOLVERS = ("1.1.1.1", "8.8.8.8")
+MAX_NAMESERVERS = 8
+MAX_NAMESERVER_IPV4 = 2
+MAX_HOST_ADDRESSES = 8
+MAX_TLS_ADDRESSES = 4
+DNS_TIMEOUT = 3
+DNS_ATTEMPTS = 2
+TLS_TIMEOUT = 5
+HTTPS_PORT = 443
+REQUEST_TIMEOUT = 90
+CERTIFICATE_EXPIRED = 10
+CERTIFICATE_HOSTNAME_MISMATCH = 62
 
 FORM_FIELDS = (
     "Company or app name",
-    "Contact email",
     "Domain to verify",
     "Redirect URIs",
     "Public documentation link",
@@ -35,7 +57,6 @@ FORM_FIELDS = (
 HOST_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 URI_PATH = re.compile(r"/[a-zA-Z0-9/._~-]*")
 CONTROL = r"\x00-\x1f\x7f-\x9f"
-CONTROL_CHARACTERS = re.compile(f"[{CONTROL}]")
 LINK_FORBIDDEN = re.compile(rf"[\s\\{CONTROL}]")
 URI_FORBIDDEN = re.compile(rf"[\s\\*?#\[\]@{CONTROL}]")
 
@@ -57,6 +78,11 @@ class Request:
     def record_value(self) -> str:
         """Return the challenge associated with this issue."""
         return f"https://github.com/airbytehq/PyAirbyte/issues/{self.issue}"
+
+    @property
+    def hosts(self) -> tuple[str, ...]:
+        """Return the distinct hostnames whose TLS certificates must be verified."""
+        return tuple(dict.fromkeys(urlsplit(uri).netloc for uri in self.uris))
 
 
 def _is_ip_address(value: str) -> bool:
@@ -109,21 +135,6 @@ def _parse_fields(body: str) -> tuple[dict[str, str], list[str]]:
         else:
             fields[heading] = value
     return fields, errors
-
-
-def _valid_contact_email(value: str, domain: str) -> bool:
-    if CONTROL_CHARACTERS.search(value):
-        return False
-    try:
-        address = Address(addr_spec=value)
-    except (ValueError, HeaderParseError, IndexError):
-        return False
-    return bool(
-        address.username
-        and address.domain
-        and _is_hostname(address.domain.lower())
-        and _in_domain(address.domain.lower(), domain)
-    )
 
 
 def _valid_https_link(value: str) -> bool:
@@ -199,11 +210,6 @@ def check(body: str, issue: int) -> tuple[Request | None, list[str]]:
             "**Domain to verify:** Use a lowercase hostname with at least two labels, "
             "not an IP address."
         )
-    email = fields.get("Contact email")
-    if email is not None and valid_domain and not _valid_contact_email(email, domain):
-        errors.append(
-            "**Contact email:** Use a valid email address on the domain to verify or a subdomain."
-        )
     uris: tuple[str, ...] = ()
     redirect_uris = fields.get("Redirect URIs")
     if redirect_uris is not None and valid_domain:
@@ -244,6 +250,248 @@ def invalid_comment(errors: list[str]) -> str:
     )
 
 
+class _DeadlineExceededError(TimeoutError):
+    """The request's network deadline expired."""
+
+
+def _remaining(deadline: float, limit: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise _DeadlineExceededError
+    return min(limit, remaining)
+
+
+class _PublicResolver(dns.resolver.Resolver):
+    def __init__(self, deadline: float) -> None:
+        super().__init__(configure=False)
+        self.deadline = deadline
+        self.timeout = DNS_TIMEOUT
+        self.next_server = 0
+
+    def resolve(
+        self,
+        qname: dns.name.Name | str,
+        rdtype: dns.rdatatype.RdataType | str = dns.rdatatype.A,
+        rdclass: dns.rdataclass.RdataClass | str = dns.rdataclass.IN,
+        tcp: bool = False,  # noqa: FBT001, FBT002 - dnspython passes tcp positionally.
+        *,
+        lifetime: float | None = None,
+    ) -> dns.resolver.Answer:
+        """Resolve through fixed public IPv4 resolvers with one retry."""
+        deadline = (
+            self.deadline if lifetime is None else min(self.deadline, time.monotonic() + lifetime)
+        )
+        for attempt in range(DNS_ATTEMPTS):
+            self.nameservers = [PUBLIC_RESOLVERS[self.next_server]]
+            self.next_server = (self.next_server + 1) % len(PUBLIC_RESOLVERS)
+            try:
+                return super().resolve(
+                    qname,
+                    rdtype,
+                    rdclass,
+                    tcp=tcp,
+                    lifetime=_remaining(deadline, DNS_TIMEOUT),
+                    search=False,
+                )
+            except (dns.exception.Timeout, dns.resolver.NoNameservers):
+                if attempt == DNS_ATTEMPTS - 1:
+                    raise
+        raise AssertionError("DNS resolution requires at least one attempt.")
+
+
+def _nameservers(record_name: str, resolver: _PublicResolver, deadline: float) -> tuple[str, ...]:
+    name = dns.name.from_text(record_name, dns.name.root)
+    zone = dns.resolver.zone_for_name(
+        name, resolver=resolver, lifetime=_remaining(deadline, REQUEST_TIMEOUT)
+    )
+    answers = resolver.resolve(zone, "NS")
+    return tuple(sorted({answer.target.to_text().lower() for answer in answers}))[:MAX_NAMESERVERS]
+
+
+def _addresses(host: str, record_type: str, resolver: _PublicResolver) -> tuple[str, ...]:
+    try:
+        answers = resolver.resolve(host, record_type)
+    except dns.resolver.NoAnswer:
+        return ()
+    return tuple(sorted({answer.address for answer in answers}))
+
+
+def _is_public(address: str) -> bool:
+    ip = ipaddress.ip_address(address)
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip.is_global and not ip.is_multicast
+
+
+def _authoritative_txt(record_name: str, address: str, deadline: float) -> tuple[bytes, ...]:
+    query = dns.message.make_query(record_name, "TXT", flags=0)
+    for attempt in range(DNS_ATTEMPTS):
+        try:
+            response = _txt_response(query, address, deadline)
+        except _DeadlineExceededError:
+            raise
+        except (OSError, dns.exception.DNSException):
+            if attempt == DNS_ATTEMPTS - 1:
+                raise
+            continue
+        if response.rcode() != dns.rcode.NOERROR or not response.flags & dns.flags.AA:
+            return ()
+        name = query.question[0].name
+        answers = [
+            rrset
+            for rrset in response.answer
+            if rrset.name == name and rrset.rdclass == dns.rdataclass.IN
+        ]
+        if any(rrset.rdtype == dns.rdatatype.CNAME for rrset in answers):
+            return ()
+        return tuple(
+            b"".join(record.strings)
+            for rrset in answers
+            if rrset.rdtype == dns.rdatatype.TXT
+            for record in rrset
+        )
+    raise AssertionError("DNS resolution requires at least one attempt.")
+
+
+def _txt_response(query: dns.message.Message, address: str, deadline: float) -> dns.message.Message:
+    try:
+        return dns.query.udp(
+            query, address, timeout=_remaining(deadline, DNS_TIMEOUT), raise_on_truncation=True
+        )
+    except dns.message.Truncated:
+        return dns.query.tcp(query, address, timeout=_remaining(deadline, DNS_TIMEOUT))
+
+
+def _tls_handshake(host: str, address: str, deadline: float) -> None:
+    context = ssl.create_default_context()
+    connect_deadline = time.monotonic() + _remaining(deadline, TLS_TIMEOUT)
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as connection:
+        connection.settimeout(_remaining(connect_deadline, TLS_TIMEOUT))
+        connection.connect((address, HTTPS_PORT))
+        with context.wrap_socket(
+            connection, server_hostname=host, do_handshake_on_connect=False
+        ) as tls:
+            tls.settimeout(_remaining(connect_deadline, TLS_TIMEOUT))
+            tls.do_handshake()
+
+
+def _txt_error(
+    request: Request, server: str, resolver: _PublicResolver, deadline: float
+) -> str | None:
+    hostname = server.removesuffix(".")
+    if not _is_hostname(hostname, minimum_labels=1):
+        return "An authoritative nameserver has an invalid hostname."
+    try:
+        addresses = _addresses(server, "A", resolver)
+    except dns.exception.DNSException:
+        return f"`{hostname}`: Could not resolve an IPv4 address for this nameserver."
+    if not addresses:
+        return f"`{hostname}`: No IPv4 address found for this nameserver."
+    if not all(_is_public(address) for address in addresses):
+        return f"`{hostname}`: This nameserver has a non-public IPv4 address."
+
+    expected = request.record_value.encode()
+    for address in addresses[:MAX_NAMESERVER_IPV4]:
+        try:
+            values = _authoritative_txt(request.record_name, address, deadline)
+        except _DeadlineExceededError:
+            raise
+        except (OSError, dns.exception.DNSException):
+            continue
+        if expected in values:
+            return None
+    return f"`{hostname}`: The expected TXT value could not be confirmed on this nameserver."
+
+
+def _txt_errors(request: Request, resolver: _PublicResolver, deadline: float) -> list[str]:
+    try:
+        servers = _nameservers(request.record_name, resolver, deadline)
+    except dns.exception.DNSException:
+        return ["Could not look up the authoritative nameservers for the TXT record."]
+    if not servers:
+        return ["No authoritative nameservers were found for the TXT record."]
+    return [
+        error
+        for server in servers
+        if (error := _txt_error(request, server, resolver, deadline)) is not None
+    ]
+
+
+def _host_addresses_error(ipv4: tuple[str, ...], ipv6: tuple[str, ...]) -> str | None:
+    if not ipv4:
+        return "No IPv4 address found. Publish a public A record."
+    if not all(_is_public(address) for address in (*ipv4, *ipv6)):
+        return "Remove non-public addresses from the host's DNS records."
+    if len(ipv4) + len(ipv6) > MAX_HOST_ADDRESSES:
+        return f"Publish at most {MAX_HOST_ADDRESSES} addresses in total."
+    if len(ipv4) > MAX_TLS_ADDRESSES:
+        return f"Publish at most {MAX_TLS_ADDRESSES} IPv4 addresses for TLS verification."
+    return None
+
+
+def _certificate_error(error: ssl.SSLCertVerificationError) -> str:
+    if error.verify_code == CERTIFICATE_EXPIRED:
+        return "The TLS certificate has expired. Renew the certificate."
+    if error.verify_code == CERTIFICATE_HOSTNAME_MISMATCH:
+        return "The TLS certificate does not match this hostname."
+    return "The TLS certificate could not be validated."
+
+
+def _host_error(host: str, resolver: _PublicResolver, deadline: float) -> str | None:
+    try:
+        ipv4 = _addresses(host, "A", resolver)
+        ipv6 = _addresses(host, "AAAA", resolver)
+    except dns.exception.DNSException:
+        return f"`{host}`: Could not resolve the host's public addresses."
+    if error := _host_addresses_error(ipv4, ipv6):
+        return f"`{host}`: {error}"
+    for address in ipv4:
+        try:
+            _tls_handshake(host, address, deadline)
+        except _DeadlineExceededError:
+            raise
+        except ssl.SSLCertVerificationError as error:
+            return f"`{host}`: {_certificate_error(error)}"
+        except OSError:
+            return f"`{host}`: The TLS handshake failed. Check that port 443 accepts HTTPS."
+    return None
+
+
+def verify(request: Request) -> list[str]:
+    """Return verification failures, checking the TXT record before any TLS connections."""
+    deadline = time.monotonic() + REQUEST_TIMEOUT
+    resolver = _PublicResolver(deadline)
+    try:
+        if errors := _txt_errors(request, resolver, deadline):
+            return errors
+        return [
+            error
+            for host in request.hosts
+            if (error := _host_error(host, resolver, deadline)) is not None
+        ]
+    except _DeadlineExceededError:
+        return [f"Verification did not finish within {REQUEST_TIMEOUT} seconds."]
+
+
+def _verified_comment(request: Request) -> str:
+    entries = "\n".join(f"{uri} {request.domain} {request.issue}" for uri in request.uris)
+    return (
+        "### Domain verified\n\n"
+        "An Airbyte maintainer will review this request. If approved, add these lines to the "
+        "trusted redirect URLs list:\n\n"
+        f"```text\n{entries}\n```\n\n"
+        "Leave the TXT record in place while the URLs are listed. Airbyte rechecks it weekly.\n"
+    )
+
+
+def _not_verified_comment(errors: list[str]) -> str:
+    failures = "\n".join(f"- {error}" for error in errors)
+    return (
+        f"### Domain not verified yet\n\n{failures}\n\n"
+        "Comment `/verify` again after the DNS and TLS checks can pass.\n"
+    )
+
+
 def _positive_issue(value: str) -> int:
     if not re.fullmatch(r"[1-9][0-9]*", value):
         raise argparse.ArgumentTypeError("Use a positive issue number.")
@@ -261,20 +509,26 @@ def main() -> None:
     """Handle the command-line request."""
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    check_parser = commands.add_parser(
-        "check", help="Validate a request without contacting the network."
-    )
-    check_parser.add_argument("--issue-number", required=True, type=_positive_issue)
-    check_parser.add_argument("--body-file", required=True, type=Path)
-    check_parser.add_argument("--comment-file", required=True, type=Path)
+    for command, help_text in (
+        ("check", "Validate a request without contacting the network."),
+        ("verify", "Verify DNS domain control and redirect host TLS certificates."),
+    ):
+        request_parser = commands.add_parser(command, help=help_text)
+        request_parser.add_argument("--issue-number", required=True, type=_positive_issue)
+        request_parser.add_argument("--body-file", required=True, type=Path)
+        request_parser.add_argument("--comment-file", required=True, type=Path)
     args = parser.parse_args()
 
     with args.body_file.open(encoding="utf-8", newline="") as body_file:
         request, errors = check(body_file.read(), args.issue_number)
     if request is None:
         _write_result("invalid", invalid_comment(errors), args.comment_file)
-    else:
+    elif args.command == "check":
         _write_result("pending", pending_comment(request), args.comment_file)
+    elif failures := verify(request):
+        _write_result("not-verified", _not_verified_comment(failures), args.comment_file)
+    else:
+        _write_result("verified", _verified_comment(request), args.comment_file)
 
 
 if __name__ == "__main__":

@@ -5,9 +5,17 @@ from __future__ import annotations
 
 import importlib.machinery
 import importlib.util
+import ssl
 import sys
+import time
 from pathlib import Path
+from types import SimpleNamespace
 
+import dns.exception
+import dns.flags
+import dns.message
+import dns.name
+import dns.rrset
 import pytest
 
 SCRIPT_FILE = (
@@ -26,7 +34,6 @@ LOADER.exec_module(verification)
 
 VALID_FORM = {
     "Company or app name": "Example App",
-    "Contact email": "owner@contact.example.com",
     "Domain to verify": "example.com",
     "Redirect URIs": "https://APP.Example.com/oauth/Callback\nhttps://app.example.com/oauth/Callback",
     "Public documentation link": "https://docs.example.com/mcp",
@@ -48,7 +55,6 @@ def test_complete_form() -> None:
     assert "_airbyte-mcp.example.com" in comment
     assert "https://github.com/airbytehq/PyAirbyte/issues/123" in comment
     assert "Comment `/verify` when the record is live" in comment
-    assert "owner@contact.example.com" not in comment
 
 
 def test_missing_section() -> None:
@@ -182,7 +188,6 @@ def test_idn_domain_uses_ascii_form() -> None:
             {
                 **VALID_FORM,
                 "Domain to verify": "xn--bcher-kva.example",
-                "Contact email": "owner@xn--bcher-kva.example",
                 "Redirect URIs": "https://xn--bcher-kva.example/cb",
             },
         ),
@@ -192,35 +197,6 @@ def test_idn_domain_uses_ascii_form() -> None:
     assert not errors
     assert request is not None
     assert request.domain == "xn--bcher-kva.example"
-
-
-@pytest.mark.parametrize("email", ["owner@example.com", "owner@CONTACT.EXAMPLE.COM"])
-def test_valid_email(email: str) -> None:
-    request, errors = verification.check(
-        _body({**VALID_FORM, "Contact email": email}), 123
-    )
-
-    assert not errors
-    assert request is not None
-
-
-@pytest.mark.parametrize(
-    "email",
-    [
-        "example.com",
-        "@example.com",
-        "a..b@example.com",
-        "a@notexample.com",
-        "a@example.com.evil.test",
-    ],
-)
-def test_invalid_email(email: str) -> None:
-    request, errors = verification.check(
-        _body({**VALID_FORM, "Contact email": email}), 123
-    )
-
-    assert request is None
-    assert errors[0].startswith("**Contact email:**")
 
 
 @pytest.mark.parametrize("field", ["Public documentation link", "Company links"])
@@ -260,3 +236,228 @@ def test_check_writes_file_and_github_output(
 
     assert "Add a DNS record" in comment_file.read_text(encoding="utf-8")
     assert output_file.read_text(encoding="utf-8") == "result=pending\n"
+
+
+@pytest.fixture
+def request_data() -> verification.Request:
+    return verification.Request(123, "example.com", ("https://app.example.com/cb",))
+
+
+@pytest.mark.parametrize(
+    ("outcome", "passes"),
+    [
+        ("all match", True),
+        ("missing", False),
+        ("timeout", False),
+        ("split strings", True),
+        ("multiple records", True),
+        ("wrong issue", False),
+        ("cname", False),
+        ("not authoritative", False),
+        ("non-public server", False),
+        ("tcp fallback", True),
+    ],
+)
+def test_authoritative_txt(
+    monkeypatch: pytest.MonkeyPatch,
+    request_data: verification.Request,
+    outcome: str,
+    passes: bool,
+) -> None:
+    calls: list[str] = []
+    servers = ("ns1.example.com.", "ns2.example.com.")
+    addresses = {
+        servers[0]: ("1.1.1.1",),
+        servers[1]: ("127.0.0.1", "8.8.8.8")
+        if outcome == "non-public server"
+        else ("8.8.8.8",),
+    }
+    monkeypatch.setattr(verification, "_nameservers", lambda *_: servers)
+    monkeypatch.setattr(verification, "_addresses", lambda host, *_: addresses[host])
+
+    def txt_answer(query: dns.message.Message, address: str) -> dns.message.Message:
+        response = dns.message.make_response(query)
+        response.flags |= dns.flags.AA
+        name = query.question[0].name
+        value = [f'"{request_data.record_value}"']
+        if address == "8.8.8.8":
+            if outcome == "missing":
+                return response
+            if outcome == "timeout":
+                raise dns.exception.Timeout
+            if outcome == "split strings":
+                value = ['"https://github.com/airbytehq/PyAirbyte/issues/" "123"']
+            if outcome == "multiple records":
+                value += ['"another record"']
+            if outcome == "wrong issue":
+                value = ['"https://github.com/airbytehq/PyAirbyte/issues/124"']
+            if outcome == "cname":
+                response.answer.append(
+                    dns.rrset.from_text(name, 60, "IN", "CNAME", "proof.test.")
+                )
+                name = dns.name.from_text("proof.test.")
+            if outcome == "not authoritative":
+                response.flags &= ~dns.flags.AA
+        response.answer.append(dns.rrset.from_text(name, 60, "IN", "TXT", *value))
+        return response
+
+    def udp(
+        query: dns.message.Message,
+        address: str,
+        *,
+        timeout: float,
+        raise_on_truncation: bool,
+    ) -> dns.message.Message:
+        assert query.flags & dns.flags.RD == 0
+        assert 0 < timeout <= verification.DNS_TIMEOUT
+        assert raise_on_truncation
+        calls.append(address)
+        if address == "8.8.8.8" and outcome == "tcp fallback":
+            raise dns.message.Truncated
+        return txt_answer(query, address)
+
+    def tcp(
+        query: dns.message.Message, address: str, *, timeout: float
+    ) -> dns.message.Message:
+        assert outcome == "tcp fallback"
+        assert address == "8.8.8.8"
+        assert 0 < timeout <= verification.DNS_TIMEOUT
+        return txt_answer(query, address)
+
+    monkeypatch.setattr(verification.dns.query, "udp", udp)
+    monkeypatch.setattr(verification.dns.query, "tcp", tcp)
+    deadline = time.monotonic() + verification.REQUEST_TIMEOUT
+    errors = verification._txt_errors(
+        request_data, verification._PublicResolver(deadline), deadline
+    )
+
+    assert (not errors) is passes
+    if errors:
+        assert "ns2.example.com" in errors[0]
+    if outcome == "timeout":
+        assert calls.count("8.8.8.8") == verification.DNS_ATTEMPTS
+    if outcome == "non-public server":
+        assert calls == ["1.1.1.1"]
+
+
+def test_nameserver_limits(
+    monkeypatch: pytest.MonkeyPatch, request_data: verification.Request
+) -> None:
+    checked_names: list[str] = []
+    checked_addresses: list[str] = []
+    deadline = time.monotonic() + verification.REQUEST_TIMEOUT
+    resolver = verification._PublicResolver(deadline)
+    names = [f"ns{index:02d}.example.com." for index in reversed(range(10))]
+    zone = dns.name.from_text("example.com.")
+
+    def resolve(qname: dns.name.Name, rdtype: str) -> list[SimpleNamespace]:
+        assert qname == zone
+        assert rdtype == "NS"
+        return [SimpleNamespace(target=dns.name.from_text(name)) for name in names]
+
+    def addresses(
+        host: str, _kind: str, _resolver: verification._PublicResolver
+    ) -> tuple[str, ...]:
+        checked_names.append(host)
+        return ("1.1.1.1", "8.8.4.4", "8.8.8.8")
+
+    def txt(_name: str, address: str, _deadline: float) -> tuple[bytes, ...]:
+        checked_addresses.append(address)
+        return ()
+
+    monkeypatch.setattr(
+        verification.dns.resolver, "zone_for_name", lambda *_, **__: zone
+    )
+    monkeypatch.setattr(resolver, "resolve", resolve)
+    monkeypatch.setattr(verification, "_addresses", addresses)
+    monkeypatch.setattr(verification, "_authoritative_txt", txt)
+
+    assert len(verification._txt_errors(request_data, resolver, deadline)) == 8
+    assert checked_names == sorted(names)[:8]
+    assert checked_addresses == ["1.1.1.1", "8.8.4.4"] * 8
+
+
+@pytest.mark.parametrize(
+    ("ipv4", "ipv6", "tls_error", "reason"),
+    [
+        (("8.8.8.8", "1.1.1.1"), ("2001:4860:4860::8888",), None, None),
+        (("10.0.0.1",), (), None, "non-public"),
+        (("8.8.8.8", "169.254.169.254"), (), None, "non-public"),
+        (("8.8.8.8",), ("::1",), None, "non-public"),
+        (("224.0.0.1",), (), None, "non-public"),
+        ((), ("2001:4860:4860::8888",), None, "No IPv4 address"),
+        (
+            ("8.8.8.8",),
+            tuple(f"2600::{index}" for index in range(8)),
+            None,
+            "8 addresses",
+        ),
+        (
+            tuple(f"8.8.8.{index}" for index in range(1, 6)),
+            (),
+            None,
+            "4 IPv4 addresses",
+        ),
+        (("8.8.8.8",), (), "connection", "handshake failed"),
+        (("8.8.8.8",), (), "mismatch", "does not match"),
+        (("8.8.8.8",), (), "expired", "has expired"),
+    ],
+)
+def test_hosts(
+    monkeypatch: pytest.MonkeyPatch,
+    request_data: verification.Request,
+    ipv4: tuple[str, ...],
+    ipv6: tuple[str, ...],
+    tls_error: str | None,
+    reason: str | None,
+) -> None:
+    calls: list[tuple[str, str]] = []
+    monkeypatch.setattr(verification, "_txt_errors", lambda *_: [])
+    monkeypatch.setattr(
+        verification,
+        "_addresses",
+        lambda _host, kind, _resolver: ipv4 if kind == "A" else ipv6,
+    )
+
+    def handshake(host: str, address: str, _deadline: float) -> None:
+        calls.append((host, address))
+        if tls_error == "connection":
+            raise ConnectionError
+        if tls_error:
+            error = ssl.SSLCertVerificationError()
+            error.verify_code = 10 if tls_error == "expired" else 62
+            raise error
+
+    monkeypatch.setattr(verification, "_tls_handshake", handshake)
+    errors = verification.verify(request_data)
+
+    if reason is None:
+        assert errors == []
+        assert calls == [("app.example.com", address) for address in ipv4]
+    else:
+        assert reason in errors[0]
+        assert bool(calls) is bool(tls_error)
+
+
+@pytest.mark.parametrize("deadline_exceeded", [False, True])
+def test_verify_stops_before_host_lookup_on_txt_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    request_data: verification.Request,
+    deadline_exceeded: bool,
+) -> None:
+    def txt_failure(*_args: object) -> list[str]:
+        if deadline_exceeded:
+            raise verification._DeadlineExceededError
+        return ["TXT record not found"]
+
+    def unexpected(*_args: object) -> None:
+        pytest.fail("Must not look up redirect hosts when DNS proof failed")
+
+    monkeypatch.setattr(verification, "_txt_errors", txt_failure)
+    monkeypatch.setattr(verification, "_host_error", unexpected)
+    expected = (
+        "Verification did not finish within 90 seconds."
+        if deadline_exceeded
+        else "TXT record not found"
+    )
+    assert verification.verify(request_data) == [expected]
