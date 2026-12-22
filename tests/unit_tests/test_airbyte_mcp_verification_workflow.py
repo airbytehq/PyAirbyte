@@ -17,6 +17,50 @@ WORKFLOW = (
 )
 
 
+@pytest.mark.skipif(
+    sys.platform != "linux" or shutil.which("jq") is None,
+    reason="Requires Linux and jq",
+)
+def test_failure_comment_is_rendered_from_plain_bounded_lines(tmp_path: Path) -> None:
+    workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    steps = workflow["jobs"]["report"]["steps"]
+    render = next(
+        step
+        for step in steps
+        if step["name"] == "Render verification failure for posting"
+    )
+    post = next(step for step in steps if step.get("id") == "post")
+    assert steps.index(render) < steps.index(post)
+    assert "needs.check.outputs.result == 'not-verified'" in render["if"]
+    artifact = tmp_path / "domain-verification-comment.md"
+    artifact.write_text(
+        "### Domain not verified yet\n\n"
+        "- `app.example.com`: The host's TLS check failed.\n"
+        "- **bold** <b>HTML</b> @someone\x00\t Café [link](example)\r\n"
+        "## Extra section\n" + "- " + "x" * 500 + "\n" + "- Extra item.\n" * 8,
+        encoding="utf-8",
+    )
+    subprocess.run(
+        ["bash", "-eo", "pipefail", "-c", render["run"]],
+        env={**os.environ, "RUNNER_TEMP": str(tmp_path)},
+        check=True,
+        timeout=10,
+    )
+    lines = artifact.read_text(encoding="utf-8").splitlines()
+    assert lines[:4] == [
+        "### Domain not verified yet",
+        "",
+        "- `app.example.com : The host's TLS check failed.`",
+        "- `bold b HTML b someone Caf link example`",
+    ]
+    assert lines[4] == "- `" + "x" * 400 + "`"
+    assert lines[5:10] == ["- `Extra item.`"] * 5
+    assert lines[10:] == [
+        "",
+        "Comment `/verify` again after the DNS and TLS checks can pass.",
+    ]
+
+
 def test_body_edits_have_a_separate_concurrency_group_from_verify_comments() -> None:
     with WORKFLOW.open(encoding="utf-8") as source:
         workflow = yaml.safe_load(source)

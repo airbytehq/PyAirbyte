@@ -328,6 +328,27 @@ jobs:
           artifact-ids: ${{ needs.check.outputs.artifact-id }}
           path: ${{ runner.temp }}
 
+      - name: Render verification failure for posting
+        if: steps.current.outputs.matches == 'true' && needs.check.outputs.result == 'not-verified' && needs.check.outputs.artifact-id != ''
+        shell: bash
+        run: |
+          comment_file="$RUNNER_TEMP/domain-verification-comment.md"
+          jq -eRrs '
+            split("\n") |
+            if .[0] != "### Domain not verified yet" then error("Unexpected failure report.") else
+              [limit(8; .[] | select(startswith("- ")) | .[2:402] |
+                gsub("[^A-Za-z0-9 .:\u0027-]"; " ") | gsub(" +"; " ") |
+                sub("^ "; "") | sub(" $"; "") |
+                select(length > 0) | "- \u0060" + . + "\u0060")] |
+              if length == 0 then error("No verification failures to report.") else
+                ["### Domain not verified yet", ""] + . +
+                ["", "Comment \u0060/verify\u0060 again after the DNS and TLS checks can pass."] |
+                join("\n")
+              end
+            end
+          ' "$comment_file" > "$comment_file.filtered"
+          mv -- "$comment_file.filtered" "$comment_file"
+
       - name: Post verification comment
         id: post
         if: >-
