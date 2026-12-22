@@ -167,25 +167,24 @@ def _report(row: _Result, stages: Path, base: str, *, hold_removals: bool = Fals
             f"### Weekly domain verification failed\n\n{_bullets(row.errors)}\n\n"
             "If verification fails again next week, Airbyte will propose removing these URLs."
         )
-    else:
-        if row.action == "recover":
-            message = "The weekly domain verification check passes again."
-            if existing:
-                _gh(
-                    "pr",
-                    "comment",
-                    existing[0],
-                    "--body",
-                    f"{message} Review whether this removal pull request is still needed.",
-                )
-        elif existing:
-            return
-        else:
-            pr = _propose(row, stages / f"{issue}.commit", base, branch)
-            message = (
-                f"Weekly domain verification still fails. Proposed removal: {pr}\n\n"
-                f"{_bullets(row.errors)}"
+    elif row.action == "recover":
+        message = "The weekly domain verification check passes again."
+        if existing:
+            _gh(
+                "pr",
+                "comment",
+                existing[0],
+                "--body",
+                f"{message} Review whether this removal pull request is still needed.",
             )
+    elif existing:
+        return
+    else:
+        pr = _propose(row, stages / f"{issue}.commit", base, branch)
+        message = (
+            f"Weekly domain verification still fails. Proposed removal: {pr}\n\n"
+            f"{_bullets(row.errors)}"
+        )
     _gh(
         "issue",
         "comment",
