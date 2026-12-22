@@ -632,28 +632,38 @@ def _ordered_issues(
     return sorted(rotated, key=completed.__contains__)
 
 
+def _load_previous_rechecks(
+    path: Path | None, run_created_at: datetime | None, now: datetime
+) -> dict[int, RecheckResult]:
+    if path is None or run_created_at is None:
+        return {}
+    try:
+        snapshot = read_history(path, now, run_created_at=run_created_at)
+    except (OSError, ValueError):
+        print(
+            "No readable prior recheck history; failure warnings start a new interval.",
+            file=sys.stderr,
+        )
+        return {}
+    return {row.issue: row for row in snapshot.results}
+
+
 def _recheck_list(
     list_file: Path,
     results_file: Path,
     previous_file: Path | None = None,
     history: HistoryOrigin | None = None,
+    *,
+    previous_run_created_at: datetime | None = None,
 ) -> None:
     from airbyte_mcp_trusted_list import TrustedList, fingerprint  # noqa: PLC0415
 
     trusted = TrustedList.read(list_file)
     results: dict[int, RecheckResult] = {}
-    pending: list[tuple[Request, str, RecheckResult | None, float]] = []
+    pending: list[tuple[Request, str, RecheckResult | None, list[str], float]] = []
     deadline = time.monotonic() + RECHECK_TIMEOUT
     now = datetime.now(tz=timezone.utc)
-    previous_results: dict[int, RecheckResult] = {}
-    if previous_file is not None:
-        try:
-            previous_results = {row.issue: row for row in read_history(previous_file, now).results}
-        except (OSError, ValueError):
-            print(
-                "No readable prior recheck history; failure warnings start a new interval.",
-                file=sys.stderr,
-            )
+    previous_results = _load_previous_rechecks(previous_file, previous_run_created_at, now)
 
     def save(result: RecheckResult) -> None:
         results[result.issue] = result
@@ -682,19 +692,23 @@ def _recheck_list(
             save(_recheck_error(issue, digest, previous))
             continue
         if errors:
-            pending.append((request, digest, previous, time.monotonic() + RECHECK_RETRY_DELAY))
+            pending.append(
+                (request, digest, previous, errors, time.monotonic() + RECHECK_RETRY_DELAY)
+            )
         else:
             save(_recheck_action(issue, digest, errors, previous, now))
 
-    for request, digest, previous, retry_at in pending:
+    for request, digest, previous, first_errors, retry_at in pending:
         delay = max(0.0, retry_at - time.monotonic())
         if time.monotonic() + delay >= deadline:
-            save(_recheck_error(request.issue, digest, previous))
+            save(_recheck_action(request.issue, digest, first_errors, previous, now))
             continue
         if delay:
             time.sleep(delay)
         try:
             errors = _recheck_failures(request, deadline)
+        except _DeadlineExceededError:
+            save(_recheck_action(request.issue, digest, first_errors, previous, now))
         except Exception:
             save(_recheck_error(request.issue, digest, previous))
         else:
@@ -774,6 +788,10 @@ def _run_request(args: argparse.Namespace) -> None:
         )
 
 
+def _run_creation_time(value: str) -> datetime:
+    return datetime.strptime(value, "%Y-%m-%dT%H:%M:%S%z")
+
+
 def main() -> None:
     """Handle the command-line request."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -791,11 +809,13 @@ def main() -> None:
     recheck.add_argument("--list-file", required=True, type=Path)
     recheck.add_argument("--results-file", required=True, type=Path)
     recheck.add_argument("--previous-results-file", type=Path)
+    recheck.add_argument("--previous-run-created-at", type=_run_creation_time)
     recheck.add_argument("--record-history", action="store_true")
     validate_history = commands.add_parser("validate-recheck-history")
     validate_history.add_argument("--results-file", required=True, type=Path)
     validate_history.add_argument("--run-id", required=True, type=int)
     validate_history.add_argument("--run-attempt", required=True, type=int)
+    validate_history.add_argument("--run-created-at", required=True, type=_run_creation_time)
     contract = commands.add_parser("check-contract", help="Check shared redirect validation cases.")
     contract.add_argument("--fixture", required=True, type=Path)
     list_issues = commands.add_parser(
@@ -816,11 +836,18 @@ def main() -> None:
                     run_attempt=int(os.environ["GITHUB_RUN_ATTEMPT"]),
                     dry_run=False,
                 )
-            _recheck_list(args.list_file, args.results_file, args.previous_results_file, history)
+            _recheck_list(
+                args.list_file,
+                args.results_file,
+                args.previous_results_file,
+                history,
+                previous_run_created_at=args.previous_run_created_at,
+            )
         elif args.command == "validate-recheck-history":
             read_history(
                 args.results_file,
                 datetime.now(tz=timezone.utc),
+                run_created_at=args.run_created_at,
                 origin=HistoryOrigin(
                     run_id=args.run_id, run_attempt=args.run_attempt, dry_run=False
                 ),

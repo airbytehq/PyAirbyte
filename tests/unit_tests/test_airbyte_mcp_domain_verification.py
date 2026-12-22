@@ -771,6 +771,8 @@ def test_recheck_checks_each_listed_issue_and_retries_failures(
             str(trusted_file),
             "--previous-results-file",
             str(previous),
+            "--previous-run-created-at",
+            (now - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "--results-file",
             str(results_file),
         ],
@@ -824,7 +826,11 @@ def test_recheck_without_readable_history_starts_a_new_warning_interval(
     monkeypatch.setattr(verification, "RECHECK_RETRY_DELAY", 0)
 
     verification._recheck_list(
-        trusted_file, results_file, previous, _history_origin(13)
+        trusted_file,
+        results_file,
+        previous,
+        _history_origin(13),
+        previous_run_created_at=datetime.now(tz=timezone.utc),
     )
 
     results = json.loads(results_file.read_bytes())["results"]
@@ -968,14 +974,23 @@ def test_recheck_request_timeouts_advance_failure_history(
     previous = tmp_path / "previous.json"
     output.rename(previous)
     days[0] = 7
-    verification._recheck_list(path, output, previous, _history_origin(22))
+    verification._recheck_list(
+        path, output, previous, _history_origin(22), previous_run_created_at=now
+    )
     second = json.loads(output.read_bytes())["results"][0]
     assert (second["status"], second["action"]) == ("fail", "propose-removal")
     assert second["first_failure_at"] == first["first_failure_at"]
+    output.replace(previous)
     days[0] = 14
     with monkeypatch.context() as budget:
         budget.setattr(verification, "RECHECK_TIMEOUT", 1)
-        verification._recheck_list(path, output, previous, _history_origin(23))
+        verification._recheck_list(
+            path,
+            output,
+            previous,
+            _history_origin(23),
+            previous_run_created_at=now + timedelta(days=7),
+        )
     exhausted = json.loads(output.read_bytes())["results"][0]
     assert (exhausted["status"], exhausted["action"]) == ("error", "none")
     assert exhausted["first_failure_at"] == first["first_failure_at"]
@@ -983,11 +998,65 @@ def test_recheck_request_timeouts_advance_failure_history(
     assert exhausted["previous_errors"] == first["errors"]
     exhausted_history = output.rename(tmp_path / "exhausted.json")
     days[0] = 21
-    verification._recheck_list(path, output, exhausted_history, _history_origin(24))
+    verification._recheck_list(
+        path,
+        output,
+        exhausted_history,
+        _history_origin(24),
+        previous_run_created_at=now + timedelta(days=14),
+    )
     retried = json.loads(output.read_bytes())["results"][0]
     assert (retried["status"], retried["action"]) == ("fail", "propose-removal")
     assert retried["first_failure_at"] == first["first_failure_at"]
     assert retried["previous_errors"] == first["errors"]
+
+
+@pytest.mark.parametrize(("budget", "attempts"), [(100, 1), (130, 2)])
+def test_recheck_keeps_first_failure_when_budget_prevents_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, budget: int, attempts: int
+) -> None:
+    trusted = tmp_path / "trusted.json"
+    trusted.write_text(json.dumps({"legacy": [], "verified": SAMPLE_VERIFIED[:1]}))
+    clock = 0.0
+    deadlines: list[float] = []
+    start = datetime(2026, 12, 7, tzinfo=timezone.utc)
+    now = start
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> datetime:
+            return now
+
+    def verify(_request: verification.Request, deadline: float) -> list[str]:
+        nonlocal clock
+        deadlines.append(deadline)
+        clock = deadline
+        raise verification._DeadlineExceededError
+
+    def sleep(delay: float) -> None:
+        nonlocal clock
+        clock += delay
+
+    monkeypatch.setattr(verification, "datetime", Clock)
+    monkeypatch.setattr(verification, "RECHECK_TIMEOUT", budget)
+    monkeypatch.setattr(verification, "_verify_before", verify)
+    monkeypatch.setattr(verification.time, "monotonic", lambda: clock)
+    monkeypatch.setattr(verification.time, "sleep", sleep)
+    previous = tmp_path / "previous.json"
+    verification._recheck_list(trusted, previous, history=_history_origin(1))
+    [first] = json.loads(previous.read_bytes())["results"]
+    assert (first["status"], first["action"]) == ("fail", "warn")
+    assert len(deadlines) == attempts
+
+    for age, expected in [(5, "none"), (10, "propose-removal"), (11, "warn")]:
+        now = start + timedelta(days=age)
+        output = tmp_path / "results.json"
+        verification._recheck_list(
+            trusted, output, previous, previous_run_created_at=start
+        )
+        [result] = json.loads(output.read_bytes())["results"]
+        assert (result["status"], result["action"]) == ("fail", expected)
+        assert (result["first_failure_at"] == first["first_failure_at"]) == (age <= 10)
 
 
 @pytest.mark.parametrize("changed_fingerprint", [False, True])
@@ -1011,7 +1080,13 @@ def test_interrupted_recheck_checkpoints_unchecked_issue_history(
 
     monkeypatch.setattr(verification, "_verify_before", interrupted)
     with pytest.raises(KeyboardInterrupt):
-        verification._recheck_list(trusted, output, previous, _history_origin(2))
+        verification._recheck_list(
+            trusted,
+            output,
+            previous,
+            _history_origin(2),
+            previous_run_created_at=datetime.now(tz=timezone.utc),
+        )
     [unfinished] = json.loads(output.read_bytes())["results"]
     assert (unfinished["status"], unfinished["action"]) == ("error", "none")
     if changed_fingerprint:
@@ -1065,17 +1140,23 @@ def test_weekly_rechecks_carry_artifact_state_even_with_2000_new_comments(
     trusted = tmp_path / "trusted.json"
     trusted.write_text(json.dumps({"legacy": [], "verified": SAMPLE_VERIFIED[:1]}))
     history: Path | None = None
+    history_day = 0
     monkeypatch.setattr(verification, "datetime", Clock)
     monkeypatch.setattr(verification, "_verify_before", lambda *_: errors)
     monkeypatch.setattr(verification, "RECHECK_RETRY_DELAY", 0)
 
     def run(expected: str) -> dict[str, str]:
-        nonlocal history
+        nonlocal history, history_day
         results = tmp_path / f"results-{day}.json"
         verification._recheck_list(
-            trusted, results, history, _history_origin(100 + day)
+            trusted,
+            results,
+            history,
+            _history_origin(100 + day),
+            previous_run_created_at=start + timedelta(days=history_day),
         )
         history = results
+        history_day = day
         [row] = json.loads(results.read_bytes())["results"]
         assert row["action"] == expected
         return row
@@ -1135,6 +1216,8 @@ def test_history_validation_binds_artifact_to_non_dry_run(
             "1",
             "--run-attempt",
             "1",
+            "--run-created-at",
+            datetime.now(tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         ],
     )
     if origin == "valid":

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
 from typing import TYPE_CHECKING, Literal
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
@@ -62,9 +63,15 @@ class RecheckResults(BaseModel):
 
 
 def read_history(
-    path: Path, now: datetime, *, origin: HistoryOrigin | None = None
+    path: Path,
+    now: datetime,
+    *,
+    run_created_at: datetime,
+    origin: HistoryOrigin | None = None,
 ) -> RecheckResults:
     """Read a scheduled history snapshot; missing or invalid data cannot confirm a failure."""
+    if not timedelta(0) <= now - run_created_at <= timedelta(days=10):
+        raise ValueError("Recheck history must come from a run started within the past 10 days.")
     snapshot = RecheckResults.model_validate_json(path.read_bytes())
     if snapshot.history is None:
         raise ValueError("Recheck history has no scheduled run marker.")

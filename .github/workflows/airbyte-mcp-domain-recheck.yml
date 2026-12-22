@@ -75,6 +75,7 @@ jobs:
           fi
 
       - name: Fetch results from the previous scheduled recheck
+        id: previous
         if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
         shell: bash
         env:
@@ -87,15 +88,24 @@ jobs:
             jq -r --arg branch "$DEFAULT_BRANCH" --argjson current "$GITHUB_RUN_NUMBER" '
               .workflow_runs | map(select(.head_branch == $branch and .event == "schedule" and
                 .status == "completed" and .run_number < $current)) |
-              sort_by(.run_number) | last // empty | [.id, .run_attempt] | @tsv'); then
-            IFS=$'\t' read -r run_id attempt <<< "$previous"
-            if [[ "$run_id" =~ ^[1-9][0-9]*$ && "$attempt" =~ ^[1-9][0-9]*$ ]]; then
+              sort_by(.run_number) | last // empty | [.id, .run_attempt, .created_at] | @tsv'); then
+            IFS=$'\t' read -r run_id latest_attempt created_at <<< "$previous"
+            if [[ "$run_id" =~ ^[1-9][0-9]*$ && "$latest_attempt" =~ ^[1-9][0-9]*$ ]] &&
+              attempt=$(timeout --kill-after=1s 15s gh api --method GET \
+                "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/artifacts" -F per_page=100 |
+                jq -r --argjson latest "$latest_attempt" '
+                  select(.total_count == (.artifacts | length)) |
+                  [.artifacts[].name | capture("^domain-recheck-results-(?<attempt>[1-9][0-9]*)$") |
+                    .attempt | tonumber | select(. <= $latest)] | max // empty') &&
+              [[ "$attempt" =~ ^[1-9][0-9]*$ ]]; then
               candidate=$(mktemp -d "$RUNNER_TEMP/recheck-history.XXXXXXXX")
               if timeout --kill-after=1s 15s gh run download "$run_id" --repo "$GITHUB_REPOSITORY" \
                 --name "domain-recheck-results-$attempt" --dir "$candidate" &&
                 timeout --kill-after=1s 10s "$SCRIPT" validate-recheck-history \
-                  --results-file "$candidate/recheck-results.json" --run-id "$run_id" --run-attempt "$attempt"; then
+                  --results-file "$candidate/recheck-results.json" --run-id "$run_id" \
+                  --run-attempt "$attempt" --run-created-at "$created_at"; then
                 mv -- "$candidate/recheck-results.json" "$RUNNER_TEMP/previous-recheck-results.json"
+                printf 'run-created-at=%s\n' "$created_at" >> "$GITHUB_OUTPUT"
                 exit 0
               fi
             fi
@@ -107,14 +117,18 @@ jobs:
         shell: bash
         env:
           DRY_RUN: ${{ inputs.dry-run }}
+          PREVIOUS_RUN_CREATED_AT: ${{ steps.previous.outputs.run-created-at }}
           RECORD_HISTORY: ${{ github.event_name == 'schedule' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && inputs.dry-run != true }}
         run: |
           history=()
+          if [[ -n "$PREVIOUS_RUN_CREATED_AT" ]]; then
+            history+=(--previous-results-file "$RUNNER_TEMP/previous-recheck-results.json"
+              --previous-run-created-at "$PREVIOUS_RUN_CREATED_AT")
+          fi
           if [[ "$RECORD_HISTORY" == true ]]; then
             history+=(--record-history)
           fi
           "$SCRIPT" recheck --list-file "rc/$LIST_FILE" \
-            --previous-results-file "$RUNNER_TEMP/previous-recheck-results.json" \
             --results-file "$RUNNER_TEMP/recheck-results.json" "${history[@]}"
           {
             echo '### Domain recheck results'

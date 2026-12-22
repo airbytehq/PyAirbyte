@@ -96,7 +96,7 @@ def test_workflow_flags_fixture_mismatch_after_saving_rechecks() -> None:
     sys.platform != "linux" or shutil.which("jq") is None,
     reason="Requires Linux and jq",
 )
-@pytest.mark.parametrize("artifact", ["valid", "missing", "invalid"])
+@pytest.mark.parametrize("artifact", ["valid", "missing", "invalid", "earlier"])
 def test_history_fetch_skips_ineligible_runs_and_never_uses_stale_artifacts(
     tmp_path: Path, artifact: str
 ) -> None:
@@ -126,11 +126,12 @@ def test_history_fetch_skips_ineligible_runs_and_never_uses_stale_artifacts(
         {
             "id": run,
             "run_number": run,
-            "run_attempt": 2,
+            "run_attempt": 3,
             "head_branch": branch,
             "event": event,
             "status": "completed" if conclusion else "in_progress",
             "conclusion": conclusion,
+            "created_at": "2026-12-21T14:00:00Z",
         }
         for run, branch, event, conclusion in [
             (13, "main", "schedule", "success"),
@@ -147,43 +148,63 @@ def test_history_fetch_skips_ineligible_runs_and_never_uses_stale_artifacts(
     timeout() {
       shift 2
       case "$*" in
-        "gh api "*) printf '%s\n' "$MOCK_RUNS" ;;
+        "gh api "*"workflows/"*) printf '%s\n' "$MOCK_RUNS" ;;
+        "gh api "*"runs/9/artifacts "*)
+          printf '%s\n' "$MOCK_ARTIFACTS"
+          ;;
         "gh run download "*)
-          echo "download:$4" >&2
-          [[ "$MOCK_ARTIFACT" != missing ]] || return 1
-          printf '%s\n' "$4" > "${*: -1}/recheck-results.json"
+          echo "download:$4:$8" >&2
+          printf '%s\n' "$8" > "${*: -1}/recheck-results.json"
           ;;
         "mock-verifier validate-recheck-history "*)
-          echo "validate:$6:$8" >&2
-          [[ "$MOCK_ARTIFACT" == valid ]]
+          echo "validate:$6:$8:${10}" >&2
+          [[ "$MOCK_ARTIFACT" != invalid ]]
           ;;
         *) return 1 ;;
       esac
     }
     """
+    names = ["unrelated", "domain-recheck-results-99"]
+    if artifact != "missing":
+        names.extend(["domain-recheck-results-1", "domain-recheck-results-2"])
+    if artifact in {"valid", "invalid"}:
+        names.append("domain-recheck-results-3")
+    outputs = tmp_path / "outputs"
     result = subprocess.run(
         ["bash", "-eo", "pipefail", "-c", mock_api + fetch["run"]],
         env={
             **os.environ,
             "GITHUB_REPOSITORY": "example/test",
             "GITHUB_RUN_NUMBER": "13",
+            "GITHUB_OUTPUT": str(outputs),
             "DEFAULT_BRANCH": "main",
             "RUNNER_TEMP": str(tmp_path),
             "SCRIPT": "mock-verifier",
             "MOCK_RUNS": json.dumps({"workflow_runs": candidates}),
             "MOCK_ARTIFACT": artifact,
+            "MOCK_ARTIFACTS": json.dumps({
+                "total_count": len(names),
+                "artifacts": [{"name": name} for name in names],
+            }),
         },
         capture_output=True,
         text=True,
         check=True,
         timeout=10,
     )
-    assert result.stderr.splitlines() == ["download:9"] + (
-        [] if artifact == "missing" else ["validate:9:2"]
+    attempt = 2 if artifact == "earlier" else 3
+    assert result.stderr.splitlines() == (
+        []
+        if artifact == "missing"
+        else [
+            f"download:9:domain-recheck-results-{attempt}",
+            f"validate:9:{attempt}:2026-12-21T14:00:00Z",
+        ]
     )
     selected = tmp_path / "previous-recheck-results.json"
-    if artifact == "valid":
-        assert selected.read_text() == "9\n"
+    if artifact in {"valid", "earlier"}:
+        assert selected.read_text() == f"domain-recheck-results-{attempt}\n"
+        assert outputs.read_text() == "run-created-at=2026-12-21T14:00:00Z\n"
     else:
         assert not selected.exists()
         assert "Failure warnings start a new interval" in result.stdout
