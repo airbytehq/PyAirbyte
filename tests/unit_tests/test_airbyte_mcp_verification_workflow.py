@@ -1,8 +1,13 @@
 # Copyright (c) 2026 Airbyte, Inc., all rights reserved.
 """Regression checks for the request workflow's job and step dependencies."""
 
+import os
+import shutil
+import subprocess
+import sys
 from pathlib import Path
 
+import pytest
 import yaml
 
 
@@ -62,7 +67,9 @@ def test_edit_uses_latest_verified_comment_before_removing_label_or_posting() ->
     )
     assert 'startswith("### Domain verified\\n")' in current
     assert "Checked issue body SHA-256:" in current
-    assert "| tail -n 1); then" in current
+    assert "page <= 10" in current
+    assert "timeout --kill-after=1s 5s gh api" in current
+    assert "verified_hash=${page_hash:-$verified_hash}" in current
     still_verified = current.index('if [[ "$verified_hash" == "$current_hash" ]]; then')
     invalidate = current.index('echo "invalidate=true"')
     matches = current.index('echo "matches=true"')
@@ -70,6 +77,71 @@ def test_edit_uses_latest_verified_comment_before_removing_label_or_posting() ->
     assert "exit 0" in current[still_verified:invalidate]
     post = next(step for step in steps if step.get("id") == "post")
     assert "steps.current.outputs.matches == 'true'" in post["if"]
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux" or shutil.which("jq") is None,
+    reason="Requires Linux and jq",
+)
+@pytest.mark.parametrize("history", ["timeout", "oversized", "current"])
+def test_edit_report_handles_bounded_history(tmp_path: Path, history: str) -> None:
+    workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    script = workflow["jobs"]["report"]["steps"][0]["run"]
+    output = tmp_path / "output"
+    calls = tmp_path / "calls"
+    mock_api = """
+    timeout() {
+      case "${*: -1}" in
+        *comments*)
+          printf '%s\n' "${*: -1}" >> "$MOCK_CALLS"
+          if [[ "$MOCK_HISTORY" == timeout ]]; then
+            return 124
+          elif [[ "$MOCK_HISTORY" == oversized || "${*: -1}" == *'&page=1' ]]; then
+            jq -nc '[range(100) | {user: {login: "reader", type: "User"}}]'
+          else
+            jq -nc --arg hash "$CHECKED_HASH" '[{user: {login: "github-actions[bot]", type: "Bot"},
+                body: ("### Domain verified\n\nChecked issue body SHA-256: \u0060" + $hash + "\u0060\n")}]'
+          fi
+          ;;
+        *)
+          printf '%s\n' '{"state":"open","body":"","labels":[{"name":"verified"},{"name":"request"}]}'
+          ;;
+      esac
+    }
+    """
+    result = subprocess.run(
+        ["bash", "-eo", "pipefail", "-c", mock_api + script],
+        env={
+            **os.environ,
+            "MOCK_HISTORY": history,
+            "MOCK_CALLS": str(calls),
+            "RUNNER_TEMP": str(tmp_path),
+            "GITHUB_OUTPUT": str(output),
+            "GITHUB_REPOSITORY": "example/test",
+            "ISSUE_NUMBER": "1",
+            "REQUEST_LABEL": "request",
+            "VERIFIED_LABEL": "verified",
+            "EVENT_ACTION": "edited",
+            "CHECKED_HASH": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        },
+        text=True,
+        capture_output=True,
+        check=True,
+        timeout=10,
+    )
+    assert (
+        len(calls.read_text().splitlines())
+        == {"timeout": 1, "oversized": 10, "current": 2}[history]
+    )
+    if history == "current":
+        assert output.read_text().splitlines() == ["labeled=true"]
+    else:
+        assert "Could not read the latest verification result" in result.stdout
+        assert output.read_text().splitlines() == [
+            "labeled=true",
+            "invalidate=true",
+            "matches=true",
+        ]
 
 
 def test_verification_label_requires_posted_evidence() -> None:
@@ -86,6 +158,7 @@ def test_verification_label_requires_posted_evidence() -> None:
     assert "needs.check.outputs.artifact-id != ''" in post_step["if"]
     assert f"steps.{post_step['id']}.outcome == 'success'" in label_step["if"]
     stale = label_step["run"].split(
-        'if [[ "$fresh_hash" != "$CHECKED_HASH" ]]; then', 1
+        'if ! fresh_hash=$(current_hash) || [[ "$fresh_hash" != "$CHECKED_HASH" ]]; then',
+        1,
     )[1]
     assert stale.index("--remove-label") < stale.index("--add-label")
