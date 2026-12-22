@@ -36,6 +36,7 @@ jobs:
     outputs:
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
       source-revision: ${{ steps.source.outputs.commit }}
+      contract-outcome: ${{ steps.contract.outcome }}
     steps:
       - name: Check out verification script
         id: source
@@ -210,6 +211,7 @@ jobs:
 
       - name: Validate results and prepare removal files
         id: prepare
+        if: needs.recheck.outputs.contract-outcome == 'success'
         env:
           GIT_AUTHOR_NAME: "github-actions[bot]"
           GIT_AUTHOR_EMAIL: "41898282+github-actions[bot]@users.noreply.github.com"
@@ -220,9 +222,16 @@ jobs:
             --results "$RUNNER_TEMP/recheck-results.json" --stage-dir "$RUNNER_TEMP/removals"
 
       - name: Report results and open draft removal pull requests
-        if: "!cancelled() && (steps.prepare.outcome == 'success' || steps.prepare.outcome == 'failure')"
+        if: >-
+          !cancelled() && (needs.recheck.outputs.contract-outcome != 'success' ||
+          steps.prepare.outcome == 'success' || steps.prepare.outcome == 'failure')
         env:
           GH_TOKEN: ${{ github.token }}
+          CONTRACT_OUTCOME: ${{ needs.recheck.outputs.contract-outcome }}
         run: |
+          flags=()
+          if [[ "$CONTRACT_OUTCOME" != success ]]; then
+            flags+=(--hold-removals)
+          fi
           "$REPORT_SCRIPT" report --list-file "rc/$LIST_FILE" \
-            --results "$RUNNER_TEMP/recheck-results.json" --stage-dir "$RUNNER_TEMP/removals"
+            --results "$RUNNER_TEMP/recheck-results.json" --stage-dir "$RUNNER_TEMP/removals" "${flags[@]}"

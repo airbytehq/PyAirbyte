@@ -89,6 +89,14 @@ def test_workflow_flags_fixture_mismatch_after_saving_rechecks() -> None:
     assert jobs["report"]["steps"][-1]["if"].endswith(
         "steps.prepare.outcome == 'failure')"
     )
+    assert (
+        jobs["recheck"]["outputs"]["contract-outcome"]
+        == "${{ steps.contract.outcome }}"
+    )
+    prepare, report = jobs["report"]["steps"][-2:]
+    assert prepare["if"] == "needs.recheck.outputs.contract-outcome == 'success'"
+    assert "needs.recheck.outputs.contract-outcome != 'success'" in report["if"]
+    assert "flags+=(--hold-removals)" in report["run"]
     assert workflow[True]["workflow_dispatch"]["inputs"]["dry-run"]["default"] is True
 
 
@@ -310,6 +318,31 @@ def test_report_actions(
         )
     else:
         assert not git_calls
+
+
+def test_contract_failure_holds_removals_but_posts_warnings(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    calls = []
+
+    def gh(*args: str, body: str | None = None) -> str:
+        calls.append(args)
+        return ""
+
+    monkeypatch.setattr(reporter, "_gh", gh)
+    for action in ("propose-removal", "warn"):
+        result = reporter._Result(
+            issue=1,
+            status="fail",
+            action=action,
+            errors=["DNS check failed."],
+            previous_errors=["DNS check failed."]
+            if action == "propose-removal"
+            else [],
+            fingerprint="a" * 64,
+        )
+        reporter._report(result, tmp_path, "release-candidate/v1", hold_removals=True)
+    assert calls == [("issue", "comment", "1", "--body-file", "-")]
 
 
 def test_report_stops_when_pull_request_lookup_is_incomplete(

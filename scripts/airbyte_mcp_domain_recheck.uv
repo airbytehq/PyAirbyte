@@ -138,8 +138,8 @@ def _open_removal_pr(base: str, branch: str) -> str:
     return ""
 
 
-def _report(row: _Result, stages: Path, base: str) -> None:
-    if row.action == "none":
+def _report(row: _Result, stages: Path, base: str, *, hold_removals: bool = False) -> None:
+    if row.action == "none" or (hold_removals and row.action == "propose-removal"):
         return
     issue = str(row.issue)
     branch = f"airbyte-mcp-domain-removal/{issue}"
@@ -217,6 +217,7 @@ def main() -> None:
     parser.add_argument("--list-file", required=True, type=Path)
     parser.add_argument("--results", required=True, type=Path)
     parser.add_argument("--stage-dir", required=True, type=Path)
+    parser.add_argument("--hold-removals", action="store_true")
     args = parser.parse_args()
     trusted = TrustedList.read(args.list_file)
     results = _load_results(args.results, trusted)
@@ -229,7 +230,7 @@ def main() -> None:
     failed = False
     for row in results.results:
         try:
-            _report(row, args.stage_dir, base)
+            _report(row, args.stage_dir, base, hold_removals=args.hold_removals)
         except (OSError, ValueError, subprocess.SubprocessError):
             failed = True
             print(f"::error::Could not report recheck results for issue #{row.issue}.")
