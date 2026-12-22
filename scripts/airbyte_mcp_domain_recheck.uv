@@ -1,0 +1,237 @@
+#!/usr/bin/env -S uv run --locked --script --python 3.13
+# /// script
+# requires-python = ">=3.11,<3.14"
+# dependencies = ["pydantic>=2.0,<3.0"]
+# ///
+# Copyright (c) 2026 Airbyte, Inc., all rights reserved.
+"""Validate recheck results and report approved recheck actions."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+from pathlib import Path
+from typing import Literal
+
+from airbyte_mcp_trusted_list import TrustedList, fingerprint
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+
+class _Result(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    issue: int = Field(gt=0)
+    status: Literal["pass", "fail", "error"]
+    action: Literal["none", "warn", "recover", "propose-removal"]
+    errors: list[str] = Field(max_length=20)
+    previous_errors: list[str] = Field(max_length=20)
+    fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @model_validator(mode="after")
+    def _consistent(self) -> _Result:
+        expected = {
+            "pass": {"none", "recover"},
+            "fail": {"none", "warn", "propose-removal"},
+            "error": {"none"},
+        }
+        if self.action not in expected[self.status] or bool(self.errors) == (self.status == "pass"):
+            raise ValueError("Inconsistent recheck result.")
+        if bool(self.previous_errors) != (self.action == "propose-removal"):
+            raise ValueError("Inconsistent previous recheck failures.")
+        return self
+
+
+class _Results(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    list_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    results: list[_Result]
+
+
+def _load_results(path: Path, trusted: TrustedList) -> _Results:
+    results = _Results.model_validate_json(path.read_bytes())
+    if results.list_sha256 != trusted.digest:
+        raise ValueError("The trusted list changed during recheck; no actions were taken.")
+    groups = trusted.groups()
+    seen: set[int] = set()
+    for row in results.results:
+        if (
+            row.issue in seen
+            or row.issue not in groups
+            or row.fingerprint != fingerprint(groups[row.issue])
+        ):
+            raise ValueError("Recheck result does not match a unique issue in the checked list.")
+        seen.add(row.issue)
+    return results
+
+
+def _prepare(results: _Results, trusted: TrustedList, directory: Path) -> None:
+    directory.mkdir(exist_ok=True)
+    for row in results.results:
+        if row.action == "propose-removal":
+            replacement = trusted.without_issue(row.issue)
+            path = directory / f"{row.issue}.json"
+            path.write_bytes(replacement)
+            remaining = TrustedList.read(path).document.entries
+            expected = [
+                entry
+                for entry in trusted.document.entries
+                if getattr(entry, "issue_number", None) != row.issue
+            ]
+            if remaining != expected or replacement == trusted.snapshot:
+                raise ValueError("The removal would change entries outside the proposed issue.")
+
+
+def _prepare_commits(list_file: Path, directory: Path, base: str) -> None:
+    base_ref = f"refs/remotes/origin/{base}"
+    relative_path = str(list_file.relative_to("rc"))
+    for replacement in directory.glob("*.json"):
+        issue = replacement.stem
+        _git("switch", "--detach", base_ref)
+        remote_ref = f"refs/remotes/origin/airbyte-mcp-domain-removal/{issue}"
+        if _git("for-each-ref", "--format=%(refname)", remote_ref) == remote_ref:
+            _git("merge", "-s", "ours", "--no-edit", remote_ref)
+        list_file.write_bytes(replacement.read_bytes())
+        _git("add", "--", relative_path)
+        _git("commit", "-m", f"Remove trusted MCP redirect URLs for issue #{issue}")
+        commit = _git("rev-parse", "HEAD")
+        if _git("diff", "--name-only", base_ref, commit) != relative_path:
+            raise ValueError("The removal commit must change only the trusted list.")
+        replacement.with_suffix(".commit").write_text(commit, encoding="utf-8")
+    _git("switch", "--detach", base_ref)
+
+
+def _run(*command: str, body: str | None = None) -> str:
+    return subprocess.run(
+        command, input=body, text=True, capture_output=True, check=True
+    ).stdout.strip()
+
+
+def _gh(*args: str, body: str | None = None) -> str:
+    return _run("gh", *args, "--repo", os.environ["GITHUB_REPOSITORY"], body=body)
+
+
+def _git(*args: str) -> str:
+    return _run("git", "-C", "rc", *args)
+
+
+def _bullets(errors: list[str]) -> str:
+    return "\n".join(f"- {error}" for error in errors)
+
+
+def _report(row: _Result, stages: Path, base: str) -> None:
+    if row.action == "none":
+        return
+    issue = str(row.issue)
+    branch = f"airbyte-mcp-domain-removal/{issue}"
+    marker = f"<!-- airbyte-mcp-recheck-entries: {row.fingerprint} -->"
+    if row.action == "warn":
+        message = (
+            f"### Weekly domain verification failed\n\n{_bullets(row.errors)}\n\n"
+            "If verification fails again next week, Airbyte will propose removing these URLs."
+        )
+    else:
+        pulls = _gh(
+            "pr",
+            "list",
+            "--base",
+            base,
+            "--head",
+            branch,
+            "--state",
+            "open",
+            "--json",
+            "url,isCrossRepository",
+        )
+        pr = next((item["url"] for item in json.loads(pulls) if not item["isCrossRepository"]), "")
+        if row.action == "recover":
+            message = "The weekly domain verification check passes again."
+            if pr:
+                _gh(
+                    "pr",
+                    "comment",
+                    pr,
+                    "--body",
+                    f"{message} Review whether this removal pull request is still needed.",
+                )
+        elif pr:
+            return
+        else:
+            pr = _propose(row, stages / f"{issue}.commit", base, branch)
+            message = (
+                f"Weekly domain verification still fails. Proposed removal: {pr}\n\n"
+                f"{_bullets(row.errors)}"
+            )
+    state = "passed" if row.action == "recover" else "failed"
+    _gh(
+        "issue",
+        "comment",
+        issue,
+        "--body-file",
+        "-",
+        body=f"{message}\n\n{marker}\n<!-- airbyte-mcp-recheck: {state} -->\n",
+    )
+
+
+def _propose(row: _Result, staged: Path, base: str, branch: str) -> str:
+    commit = staged.read_text(encoding="utf-8")
+    _git(
+        "-c",
+        "credential.helper=",
+        "-c",
+        "credential.helper=!gh auth git-credential",
+        "push",
+        "origin",
+        f"{commit}:refs/heads/{branch}",
+    )
+    description = (
+        f"Proposes removing the Airbyte MCP redirect URLs from #{row.issue}.\n\n"
+        f"### Previous failure\n{_bullets(row.previous_errors)}\n\n"
+        f"### Current failure\n{_bullets(row.errors)}"
+    )
+    return _gh(
+        "pr",
+        "create",
+        "--base",
+        base,
+        "--head",
+        branch,
+        "--draft",
+        "--title",
+        f"chore: remove trusted MCP redirects for issue #{row.issue}",
+        "--body-file",
+        "-",
+        body=description,
+    )
+
+
+def main() -> None:
+    """Run tokenless preparation or apply validated actions."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=("prepare", "report"))
+    parser.add_argument("--list-file", required=True, type=Path)
+    parser.add_argument("--results", required=True, type=Path)
+    parser.add_argument("--stage-dir", required=True, type=Path)
+    args = parser.parse_args()
+    trusted = TrustedList.read(args.list_file)
+    results = _load_results(args.results, trusted)
+    base = os.environ["RELEASE_BRANCH"]
+    if args.command == "prepare":
+        _prepare(results, trusted, args.stage_dir)
+        _prepare_commits(args.list_file, args.stage_dir, base)
+        return
+    failed = False
+    for row in results.results:
+        try:
+            _report(row, args.stage_dir, base)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            failed = True
+            print(f"::error::Could not report recheck results for issue #{row.issue}.")
+    if failed:
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()

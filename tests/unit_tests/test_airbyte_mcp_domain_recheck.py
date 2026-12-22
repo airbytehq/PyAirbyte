@@ -1,0 +1,114 @@
+# Copyright (c) 2026 Airbyte, Inc., all rights reserved.
+"""Tests for weekly reporting and removal orchestration."""
+
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
+LOADER = importlib.machinery.SourceFileLoader(
+    "airbyte_mcp_domain_recheck", str(SCRIPTS / "airbyte_mcp_domain_recheck.uv")
+)
+SPEC = importlib.util.spec_from_file_location(
+    LOADER.name, SCRIPTS / "airbyte_mcp_domain_recheck.uv", loader=LOADER
+)
+assert SPEC is not None
+reporter = importlib.util.module_from_spec(SPEC)
+with pytest.MonkeyPatch.context() as import_path:
+    import_path.syspath_prepend(str(SCRIPTS))
+    import_path.setitem(sys.modules, SPEC.name, reporter)
+    LOADER.exec_module(reporter)
+
+
+@pytest.mark.parametrize(
+    ("status", "action", "open_pr", "expected"),
+    [
+        ("pass", "none", False, []),
+        ("fail", "warn", False, [("issue", "comment")]),
+        (
+            "pass",
+            "recover",
+            True,
+            [("pr", "list"), ("pr", "comment"), ("issue", "comment")],
+        ),
+        ("fail", "propose-removal", True, [("pr", "list")]),
+        (
+            "fail",
+            "propose-removal",
+            False,
+            [("pr", "list"), ("pr", "create"), ("issue", "comment")],
+        ),
+    ],
+)
+def test_report_actions(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    status: str,
+    action: str,
+    open_pr: bool,
+    expected: list[tuple[str, str]],
+) -> None:
+    gh_calls: list[tuple[str, ...]] = []
+    git_calls: list[tuple[str, ...]] = []
+    (tmp_path / "123.commit").write_text("abc", encoding="utf-8")
+
+    def gh(*args: str, body: str | None = None) -> str:
+        gh_calls.append(args)
+        if args[:2] == ("pr", "list"):
+            return json.dumps(
+                [{"url": "https://github.example/removal", "isCrossRepository": False}]
+                if open_pr
+                else []
+            )
+        if args[:2] == ("pr", "create"):
+            assert "--draft" in args
+        if args[:2] == ("issue", "comment"):
+            assert body is not None and "airbyte-mcp-recheck-entries:" in body
+        return "https://github.example/removal"
+
+    monkeypatch.setattr(reporter, "_gh", gh)
+    monkeypatch.setattr(reporter, "_git", lambda *args: git_calls.append(args))
+    row = reporter._Result(
+        issue=123,
+        status=status,
+        action=action,
+        fingerprint="a" * 64,
+        errors=[] if status == "pass" else ["DNS proof missing"],
+        previous_errors=["DNS proof missing"] if action == "propose-removal" else [],
+    )
+
+    reporter._report(row, tmp_path, "release-candidate/v1")
+
+    assert [call[:2] for call in gh_calls] == expected
+    if action == "propose-removal" and not open_pr:
+        assert git_calls[0][-3:] == (
+            "push",
+            "origin",
+            "abc:refs/heads/airbyte-mcp-domain-removal/123",
+        )
+    else:
+        assert not git_calls
+
+
+def test_changed_list_rejects_result_before_action(tmp_path: Path) -> None:
+    path = tmp_path / "list.json"
+    path.write_text(
+        json.dumps(
+            {"entries": [{"uri": "https://example.com", "legacy": True}]}, indent=2
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    results = tmp_path / "results.json"
+    results.write_text(
+        json.dumps({"list_sha256": "a" * 64, "results": []}), encoding="utf-8"
+    )
+
+    with pytest.raises(ValueError, match="trusted list changed"):
+        reporter._load_results(results, reporter.TrustedList.read(path))

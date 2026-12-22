@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run --locked --script --python 3.13
 # /// script
 # requires-python = ">=3.11,<3.14"
-# dependencies = ["dnspython>=2.9.2,<3.0"]
+# dependencies = ["dnspython>=2.9.2,<3.0", "pydantic>=2.0,<3.0"]
 # ///
 # Copyright (c) 2026 Airbyte, Inc., all rights reserved.
 """Check requests to list trusted Airbyte MCP redirect URLs."""
@@ -18,7 +18,7 @@ import socket
 import ssl
 import sys
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -32,6 +32,7 @@ import dns.rcode
 import dns.rdataclass
 import dns.rdatatype
 import dns.resolver
+from airbyte_mcp_trusted_list import TrustedList, VerifiedEntry, fingerprint
 
 
 MAX_URIS = 10
@@ -39,7 +40,6 @@ MAX_DISPLAYED_URI_ERRORS = 20
 MAX_HOSTS = 5
 MAX_URI_LENGTH = 2048
 MAX_HOST_LENGTH = 253
-LIST_ENTRY_FIELDS = 3
 PUBLIC_RESOLVERS = ("1.1.1.1", "8.8.8.8")
 MAX_NAMESERVERS = 8
 MAX_NAMESERVER_IPV4 = 2
@@ -51,6 +51,8 @@ TLS_TIMEOUT = 5
 HTTPS_PORT = 443
 REQUEST_TIMEOUT = 90
 RECHECK_RETRY_DELAY = 30
+RECHECK_TIMEOUT = 20 * 60
+RECHECK_MARKER_LINES = 2
 REMOVAL_DELAY = timedelta(days=6)
 RECHECK_FAILED = "<!-- airbyte-mcp-recheck: failed -->"
 RECHECK_PASSED = "<!-- airbyte-mcp-recheck: passed -->"
@@ -487,18 +489,27 @@ def _host_error(host: str, resolver: _PublicResolver, deadline: float) -> str | 
 
 def verify(request: Request) -> list[str]:
     """Return verification failures, checking the TXT record before any TLS connections."""
-    deadline = time.monotonic() + REQUEST_TIMEOUT
-    resolver = _PublicResolver(deadline)
     try:
-        if errors := _txt_errors(request, resolver, deadline):
-            return errors
-        return [
-            error
-            for host in request.hosts
-            if (error := _host_error(host, resolver, deadline)) is not None
-        ]
+        return _verify_before(request, time.monotonic() + REQUEST_TIMEOUT)
     except _DeadlineExceededError:
         return [f"Verification did not finish within {REQUEST_TIMEOUT} seconds."]
+
+
+def _verify_before(request: Request, deadline: float) -> list[str]:
+    resolver = _PublicResolver(deadline)
+    if errors := _txt_errors(request, resolver, deadline):
+        return errors
+    return [
+        error
+        for host in request.hosts
+        if (error := _host_error(host, resolver, deadline)) is not None
+    ]
+
+
+def _recheck_failures(request: Request, deadline: float) -> list[str]:
+    errors = _verify_before(request, min(deadline, time.monotonic() + REQUEST_TIMEOUT))
+    _remaining(deadline, RECHECK_TIMEOUT)
+    return errors
 
 
 def _verified_comment(request: Request, body_hash: str) -> str:
@@ -541,76 +552,17 @@ def _write_result(result: str, comment: str, comment_file: Path) -> None:
             output_file.write(f"result={result}\n")
 
 
-@dataclass(frozen=True)
-class _ListEntry:
-    pattern: str
-    domain: str | None = None
-    issue: int | None = None
-
-
-def _parse_list_entry(line: str, line_number: int) -> _ListEntry | None:
-    fields = line.split()
-    if not fields or fields[0].startswith("#"):
-        return None
-    if len(fields) == 1:
-        return _ListEntry(fields[0])
-    if len(fields) != LIST_ENTRY_FIELDS or not re.fullmatch(r"[1-9][0-9]*", fields[2]):
-        raise ValueError(
-            f"Trusted list line {line_number}: expected a URL, domain, and issue number."
-        )
-    uri, domain, issue = fields
-    if not _is_hostname(domain):
-        raise ValueError(f"Trusted list line {line_number}: invalid verification domain.")
-    try:
-        canonical = canonical_uri(uri, domain)
-    except ValueError as error:
-        raise ValueError(f"Trusted list line {line_number}: {error}") from error
-    return _ListEntry(canonical, domain, int(issue))
-
-
-@dataclass(frozen=True)
-class _TrustedList:
-    snapshot: bytes
-    lines: tuple[str, ...]
-    entries: tuple[_ListEntry | None, ...]
-
-    @classmethod
-    def read(cls, file: Path) -> _TrustedList:
-        snapshot = file.read_bytes()
-        lines = tuple(snapshot.decode().splitlines(keepends=True))
-        entries = tuple(
-            _parse_list_entry(line, number) for number, line in enumerate(lines, start=1)
-        )
-        return cls(snapshot, lines, entries)
-
-    def remove_issue(self, file: Path, issue: int) -> None:
-        remaining = [
-            line
-            for line, entry in zip(self.lines, self.entries, strict=True)
-            if entry is None or entry.issue != issue
-        ]
-        if len(remaining) != len(self.lines):
-            file.write_bytes("".join(remaining).encode())
-
-
-def _listed_requests(entries: tuple[_ListEntry | None, ...]) -> list[Request]:
-    groups: dict[int, Request] = {}
-    for entry in entries:
-        if entry is None or entry.domain is None or entry.issue is None:
-            continue
-        issue = entry.issue
-        previous = groups.get(issue, Request(issue, entry.domain, ()))
-        if previous.domain != entry.domain:
-            raise ValueError(f"Trusted list issue {issue}: each issue must use one domain.")
-        request = Request(
-            issue, entry.domain, tuple(dict.fromkeys((*previous.uris, entry.pattern)))
-        )
-        if len(request.uris) > MAX_URIS or len(request.hosts) > MAX_HOSTS:
-            raise ValueError(
-                f"Trusted list issue {issue}: this issue exceeds the URI or host limit."
-            )
-        groups[issue] = request
-    return list(groups.values())
+def _listed_request(issue: int, entries: list[VerifiedEntry]) -> Request:
+    domain = entries[0].verified_domain
+    if not _is_hostname(domain) or any(entry.verified_domain != domain for entry in entries):
+        raise ValueError("Each issue must use one valid verification domain.")
+    uris = tuple(entry.uri for entry in entries)
+    if any(canonical_uri(uri, domain) != uri for uri in uris):
+        raise ValueError("Verified redirect URLs must be canonical.")
+    request = Request(issue, domain, uris)
+    if len(uris) > MAX_URIS or len(request.hosts) > MAX_HOSTS:
+        raise ValueError("This issue exceeds the URI or host limit.")
+    return request
 
 
 @dataclass(frozen=True)
@@ -628,9 +580,10 @@ class _RecheckResult:
     action: str
     errors: list[str]
     previous_errors: tuple[str, ...] = ()
+    fingerprint: str = ""
 
 
-def _previous_recheck(comments_file: Path) -> _RecheckState | None:
+def _previous_recheck(comments_file: Path, digest: str) -> _RecheckState | None:
     newest = None
     pages = json.loads(comments_file.read_text(encoding="utf-8"))
     for page in pages:
@@ -639,7 +592,12 @@ def _previous_recheck(comments_file: Path) -> _RecheckState | None:
             if user["login"] != "github-actions[bot]" or user["type"] != "Bot":
                 continue
             lines = comment["body"].strip().splitlines()
-            if not lines or lines[-1] not in {RECHECK_FAILED, RECHECK_PASSED}:
+            if (
+                len(lines) < RECHECK_MARKER_LINES
+                or lines[-2] != f"<!-- airbyte-mcp-recheck-entries: {digest} -->"
+            ):
+                continue
+            if lines[-1] not in {RECHECK_FAILED, RECHECK_PASSED}:
                 continue
             state = _RecheckState(
                 failed=lines[-1] == RECHECK_FAILED,
@@ -669,19 +627,60 @@ def _recheck_action(
 
 
 def _recheck_list(list_file: Path, comments_dir: Path | None, results_file: Path) -> None:
-    trusted = _TrustedList.read(list_file)
-    results = []
+    trusted = TrustedList.read(list_file)
+    results: dict[int, _RecheckResult] = {}
+    pending: list[tuple[Request, str, _RecheckState | None, float]] = []
+    deadline = time.monotonic() + RECHECK_TIMEOUT
     now = datetime.now(tz=timezone.utc)
-    for request in _listed_requests(trusted.entries):
-        previous = (
-            _previous_recheck(comments_dir / f"{request.issue}.json") if comments_dir else None
-        )
-        if errors := verify(request):
-            time.sleep(RECHECK_RETRY_DELAY)
-            errors = verify(request)
-        results.append(asdict(_recheck_action(request.issue, errors, previous, now)))
-    payload = {"list_sha256": hashlib.sha256(trusted.snapshot).hexdigest(), "results": results}
-    results_file.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+    def save(result: _RecheckResult) -> None:
+        results[result.issue] = result
+        _save_recheck_results(results_file, trusted.digest, results)
+
+    _save_recheck_results(results_file, trusted.digest, results)
+    for issue, entries in trusted.groups().items():
+        digest = fingerprint(entries)
+        try:
+            request = _listed_request(issue, entries)
+            previous = (
+                _previous_recheck(comments_dir / f"{issue}.json", digest) if comments_dir else None
+            )
+            _remaining(deadline, RECHECK_TIMEOUT)
+            errors = _recheck_failures(request, deadline)
+        except Exception:
+            save(_recheck_error(issue, digest))
+            continue
+        if errors:
+            pending.append((request, digest, previous, time.monotonic() + RECHECK_RETRY_DELAY))
+        else:
+            save(replace(_recheck_action(issue, errors, previous, now), fingerprint=digest))
+
+    for request, digest, previous, retry_at in pending:
+        delay = max(0.0, retry_at - time.monotonic())
+        if time.monotonic() + delay >= deadline:
+            save(_recheck_error(request.issue, digest))
+            continue
+        if delay:
+            time.sleep(delay)
+        try:
+            errors = _recheck_failures(request, deadline)
+        except Exception:
+            save(_recheck_error(request.issue, digest))
+        else:
+            save(replace(_recheck_action(request.issue, errors, previous, now), fingerprint=digest))
+
+
+def _recheck_error(issue: int, digest: str) -> _RecheckResult:
+    return _RecheckResult(
+        issue, "error", "none", ["Recheck could not complete."], fingerprint=digest
+    )
+
+
+def _save_recheck_results(path: Path, digest: str, results: dict[int, _RecheckResult]) -> None:
+    payload = {"list_sha256": digest, "results": [asdict(result) for result in results.values()]}
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    temporary.replace(path)
 
 
 def _run_request(args: argparse.Namespace) -> None:
@@ -731,10 +730,10 @@ def main() -> None:
         if args.command == "recheck":
             _recheck_list(args.list_file, args.comments_dir, args.results_file)
         elif args.command == "list-issues":
-            for request in _listed_requests(_TrustedList.read(args.list_file).entries):
-                sys.stdout.write(f"{request.issue}\n")
+            for issue in TrustedList.read(args.list_file).groups():
+                sys.stdout.write(f"{issue}\n")
         elif args.command == "remove":
-            _TrustedList.read(args.list_file).remove_issue(args.list_file, args.issue)
+            args.list_file.write_bytes(TrustedList.read(args.list_file).without_issue(args.issue))
         else:
             _run_request(args)
     except ValueError as error:

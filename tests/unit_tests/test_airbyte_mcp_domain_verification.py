@@ -42,7 +42,9 @@ SPEC = importlib.util.spec_from_file_location(LOADER.name, SCRIPT_FILE, loader=L
 assert SPEC is not None
 verification = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = verification
-LOADER.exec_module(verification)
+with pytest.MonkeyPatch.context() as import_path:
+    import_path.syspath_prepend(str(SCRIPT_FILE.parent))
+    LOADER.exec_module(verification)
 
 VALID_FORM = {
     "Company or app name": "Example App",
@@ -348,6 +350,13 @@ def test_verify_comment_binds_json_entry_to_checked_body(
         ],
         indent=2,
     )
+    trusted_file = tmp_path / "entries.json"
+    trusted_file.write_text(
+        json.dumps({"entries": json.loads(entries)}, indent=2) + "\n", encoding="utf-8"
+    )
+    assert verification.TrustedList.read(trusted_file).groups()[123][0].uri == (
+        "https://app.example.com/oauth/Callback"
+    )
 
 
 def test_public_resolver_uses_tcp(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -584,15 +593,22 @@ def test_verify_stops_before_host_lookup_on_txt_failure(
     assert verification.verify(request_data) == [expected]
 
 
-SAMPLE_LIST = (
-    "# Existing entries\n"
-    "https://*.legacy.test/callback\n"
-    "\n"
-    "# Verified entries\n"
-    "https://good.example.com/cb example.com 123\n"
-    "https://bad.example.com/cb example.com 123\n"
-    "https://good.example.com/other example.com 124\n"
-)
+SAMPLE_ENTRIES = [
+    {"uri": "https://*.legacy.test/callback", "legacy": True},
+    *[
+        {
+            "uri": f"https://{host}.example.com/{path}",
+            "verified_domain": "example.com",
+            "issue_number": issue,
+        }
+        for host, path, issue in [
+            ("good", "cb", 123),
+            ("bad", "cb", 123),
+            ("good", "other", 124),
+        ]
+    ],
+]
+SAMPLE_LIST = json.dumps({"entries": SAMPLE_ENTRIES}, indent=2) + "\n"
 
 
 def _recheck_comment(
@@ -600,6 +616,7 @@ def _recheck_comment(
     created_at: datetime,
     comment_id: int,
     login: str = "github-actions[bot]",
+    digest: str = "test",
 ) -> dict[str, object]:
     return {
         "id": comment_id,
@@ -608,21 +625,26 @@ def _recheck_comment(
             "login": login,
             "type": "Bot" if login == "github-actions[bot]" else "User",
         },
-        "body": f"Latest check\n\n- Prior DNS failure\n\n{marker}",
+        "body": f"Latest check\n\n- Prior DNS failure\n\n<!-- airbyte-mcp-recheck-entries: {digest} -->\n{marker}",
     }
 
 
 def test_recheck_checks_each_listed_issue_and_retries_failures(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    trusted_file = tmp_path / "trusted.txt"
+    trusted_file = tmp_path / "trusted.json"
     trusted_file.write_text(SAMPLE_LIST, encoding="utf-8")
     results_file = tmp_path / "results.json"
     comments_dir = tmp_path / "comments"
     comments_dir.mkdir()
     now = datetime.now(tz=timezone.utc)
     prior_comment = _recheck_comment(
-        verification.RECHECK_FAILED, now - timedelta(days=7), 1
+        verification.RECHECK_FAILED,
+        now - timedelta(days=7),
+        1,
+        digest=verification.fingerprint(
+            verification.TrustedList.read(trusted_file).groups()[123]
+        ),
     )
     (comments_dir / "123.json").write_text(
         json.dumps([[prior_comment]]), encoding="utf-8"
@@ -631,7 +653,14 @@ def test_recheck_checks_each_listed_issue_and_retries_failures(
     checked: list[str] = []
     delays: list[int] = []
     monkeypatch.setattr(verification, "_txt_errors", lambda *_: [])
-    monkeypatch.setattr(verification.time, "sleep", delays.append)
+    clock = [0.0]
+    monkeypatch.setattr(verification.time, "monotonic", lambda: clock[0])
+
+    def sleep(delay: float) -> None:
+        delays.append(delay)
+        clock[0] += delay
+
+    monkeypatch.setattr(verification.time, "sleep", sleep)
 
     def host_error(host: str, *_args: object) -> str | None:
         checked.append(host)
@@ -661,9 +690,11 @@ def test_recheck_checks_each_listed_issue_and_retries_failures(
         "good.example.com",
         "bad.example.com",
         "good.example.com",
-        "bad.example.com",
         "good.example.com",
+        "bad.example.com",
     ]
+    groups = verification.TrustedList.read(trusted_file).groups()
+    outcomes.sort(key=lambda result: result["issue"])
     assert outcomes == [
         {
             "issue": 123,
@@ -671,6 +702,7 @@ def test_recheck_checks_each_listed_issue_and_retries_failures(
             "action": "propose-removal",
             "errors": ["TLS failed"],
             "previous_errors": ["Prior DNS failure"],
+            "fingerprint": verification.fingerprint(groups[123]),
         },
         {
             "issue": 124,
@@ -678,7 +710,26 @@ def test_recheck_checks_each_listed_issue_and_retries_failures(
             "action": "none",
             "errors": [],
             "previous_errors": [],
+            "fingerprint": verification.fingerprint(groups[124]),
         },
+    ]
+
+
+def test_recheck_isolates_missing_issue_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    trusted_file = tmp_path / "trusted.json"
+    trusted_file.write_text(SAMPLE_LIST, encoding="utf-8")
+    (tmp_path / "124.json").write_text("[[]]", encoding="utf-8")
+    results_file = tmp_path / "results.json"
+    monkeypatch.setattr(verification, "_verify_before", lambda *_: [])
+
+    verification._recheck_list(trusted_file, tmp_path, results_file)
+
+    results = json.loads(results_file.read_bytes())["results"]
+    assert [(row["issue"], row["status"], row["action"]) for row in results] == [
+        (123, "error", "none"),
+        (124, "pass", "none"),
     ]
 
 
@@ -726,7 +777,8 @@ def test_only_newest_bot_recheck_comment_controls_state(tmp_path: Path) -> None:
         json.dumps([[failure], [forged, recovery]]), encoding="utf-8"
     )
 
-    previous = verification._previous_recheck(comments_file)
+    assert verification._previous_recheck(comments_file, "different entries") is None
+    previous = verification._previous_recheck(comments_file, "test")
 
     assert previous is not None
     assert not previous.failed
@@ -740,9 +792,12 @@ def test_only_newest_bot_recheck_comment_controls_state(tmp_path: Path) -> None:
 def test_remove_deletes_only_target_issue_lines(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    trusted_file = tmp_path / "trusted.txt"
-    original = SAMPLE_LIST.rstrip("\n").replace("\n", "\r\n")
-    trusted_file.write_bytes(original.encode())
+    trusted_file = tmp_path / "trusted.json"
+    trusted_file.write_bytes(SAMPLE_LIST.encode())
+    assert (
+        verification.TrustedList.read(trusted_file).without_issue(999)
+        == SAMPLE_LIST.encode()
+    )
     monkeypatch.setattr(
         sys,
         "argv",
@@ -758,10 +813,9 @@ def test_remove_deletes_only_target_issue_lines(
 
     verification.main()
 
-    expected = "".join(
-        line
-        for line in original.splitlines(keepends=True)
-        if not line.endswith(" 123\r\n")
+    expected = (
+        json.dumps({"entries": [SAMPLE_ENTRIES[0], SAMPLE_ENTRIES[-1]]}, indent=2)
+        + "\n"
     )
     assert trusted_file.read_bytes() == expected.encode()
 
@@ -769,7 +823,7 @@ def test_remove_deletes_only_target_issue_lines(
 def test_list_issues_skips_legacy_entries_and_duplicates(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    trusted_file = tmp_path / "trusted.txt"
+    trusted_file = tmp_path / "trusted.json"
     trusted_file.write_text(SAMPLE_LIST, encoding="utf-8")
     monkeypatch.setattr(
         sys, "argv", [str(SCRIPT_FILE), "list-issues", "--list-file", str(trusted_file)]

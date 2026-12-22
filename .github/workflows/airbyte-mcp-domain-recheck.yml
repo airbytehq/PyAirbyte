@@ -20,10 +20,9 @@ concurrency:
 
 env:
   RELEASE_BRANCH: release-candidate/v1
-  LIST_FILE: airbyte/mcp/_data/trusted_client_redirect_uris.txt
+  LIST_FILE: airbyte/mcp/_data/trusted_client_redirect_uris.json
   SCRIPT: ./source/scripts/airbyte_mcp_domain_verification.uv
-  RECHECK_FAILED: "<!-- airbyte-mcp-recheck: failed -->"
-  RECHECK_PASSED: "<!-- airbyte-mcp-recheck: passed -->"
+  REPORT_SCRIPT: ./source/scripts/airbyte_mcp_domain_recheck.uv
 
 jobs:
   recheck:
@@ -35,7 +34,6 @@ jobs:
       issues: read
     outputs:
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
-      proposals: ${{ steps.check.outputs.proposals }}
     steps:
       - name: Check out verification script
         uses: actions/checkout@v6.0.1
@@ -56,7 +54,7 @@ jobs:
       - name: Set up uv
         uses: astral-sh/setup-uv@v7.2.0
         with:
-          version: latest
+          version: "0.14.0"
           enable-cache: false
 
       - name: Find request issues in the trusted list
@@ -70,26 +68,32 @@ jobs:
           comments="$RUNNER_TEMP/recheck-comments"
           mkdir -p "$comments"
           while IFS= read -r issue; do
-            gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/issues/$issue/comments?per_page=100" \
-              > "$comments/$issue.json"
+            if ! gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/issues/$issue/comments?per_page=100" \
+              > "$comments/$issue.json"; then
+              rm -f -- "$comments/$issue.json"
+            fi
           done < "$RUNNER_TEMP/recheck-issues.txt"
 
       - name: Recheck redirects and determine actions
         id: check
+        env:
+          DRY_RUN: ${{ inputs.dry-run }}
         run: |
           "$SCRIPT" recheck --list-file "rc/$LIST_FILE" \
             --comments-dir "$RUNNER_TEMP/recheck-comments" \
             --results-file "$RUNNER_TEMP/recheck-results.json"
-          proposals=$(jq 'any(.results[]; .action == "propose-removal")' "$RUNNER_TEMP/recheck-results.json")
-          printf 'proposals=%s\n' "$proposals" | tee -a "$GITHUB_OUTPUT"
           {
             echo '### Domain recheck results'
+            if [[ "$DRY_RUN" == true ]]; then
+              echo 'Dry run: no issues, branches, or pull requests were changed.'
+            fi
             jq -r '.results[] | "- #\(.issue): \(.status) (\(.action))" + (.errors | map("\n  - " + .) | join(""))' \
               "$RUNNER_TEMP/recheck-results.json"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload recheck results
         id: upload
+        if: inputs.dry-run != true
         uses: actions/upload-artifact@v6.0.0
         with:
           name: domain-recheck-results-${{ github.run_attempt }}
@@ -97,9 +101,17 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+      - name: Flag incomplete rechecks
+        run: |
+          if jq -e 'any(.results[]; .status == "error")' "$RUNNER_TEMP/recheck-results.json" > /dev/null; then
+            echo "::error::One or more domain rechecks could not complete."
+            exit 1
+          fi
+
   report:
     name: Report and propose removals
     needs: recheck
+    if: "!cancelled() && inputs.dry-run != true && needs.recheck.outputs.artifact-id != ''"
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -113,24 +125,14 @@ jobs:
           artifact-ids: ${{ needs.recheck.outputs.artifact-id }}
           path: ${{ runner.temp }}
 
-      - name: Summarize dry run
-        if: inputs.dry-run == true
-        run: |
-          {
-            echo '### Dry run: no issues, branches, or pull requests were changed'
-            jq -r '.results[] | "- #\(.issue): \(.status), action: \(.action)"' "$RUNNER_TEMP/recheck-results.json"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Check out removal script
-        if: inputs.dry-run != true && needs.recheck.outputs.proposals == 'true'
+      - name: Check out reporting scripts
         uses: actions/checkout@v6.0.1
         with:
-          ref: ${{ github.event.repository.default_branch }}
+          ref: ${{ github.sha }}
           path: source
           persist-credentials: false
 
       - name: Check out release branch
-        if: inputs.dry-run != true && needs.recheck.outputs.proposals == 'true'
         uses: actions/checkout@v6.0.1
         with:
           ref: ${{ env.RELEASE_BRANCH }}
@@ -139,112 +141,24 @@ jobs:
           persist-credentials: false
 
       - name: Set up uv
-        if: inputs.dry-run != true && needs.recheck.outputs.proposals == 'true'
         uses: astral-sh/setup-uv@v7.2.0
         with:
-          version: latest
+          version: "0.14.0"
           enable-cache: false
 
-      - name: Report results and open draft removal pull requests
-        if: inputs.dry-run != true
+      - name: Validate results and prepare removal files
         env:
-          GH_TOKEN: ${{ github.token }}
           GIT_AUTHOR_NAME: "github-actions[bot]"
           GIT_AUTHOR_EMAIL: "41898282+github-actions[bot]@users.noreply.github.com"
           GIT_COMMITTER_NAME: "github-actions[bot]"
           GIT_COMMITTER_EMAIL: "41898282+github-actions[bot]@users.noreply.github.com"
         run: |
-          results="$RUNNER_TEMP/recheck-results.json"
-          comment="$RUNNER_TEMP/recheck-comment.md"
-          description="$RUNNER_TEMP/removal-description.md"
-          git_release() { git -C rc "$@"; }
+          "$REPORT_SCRIPT" prepare --list-file "rc/$LIST_FILE" \
+            --results "$RUNNER_TEMP/recheck-results.json" --stage-dir "$RUNNER_TEMP/removals"
 
-          echo '### Recheck actions' >> "$GITHUB_STEP_SUMMARY"
-          jq -c '.results[]' "$results" > "$RUNNER_TEMP/recheck-rows.jsonl"
-          while IFS= read -r row; do
-            issue=$(jq -r '.issue' <<< "$row")
-            [[ "$issue" =~ ^[1-9][0-9]*$ ]] || exit 1
-            action=$(jq -r '.action' <<< "$row")
-            branch="airbyte-mcp-domain-removal/$issue"
-
-            if [[ "$action" == recover || "$action" == propose-removal ]]; then
-              pr=$(gh pr list --repo "$GITHUB_REPOSITORY" --base "$RELEASE_BRANCH" --head "$branch" \
-                --state open --json url,isCrossRepository \
-                --jq '[.[] | select(.isCrossRepository | not)][0].url // ""')
-            fi
-
-            case "$action" in
-              none)
-                printf -- '- #%s: no action.\n' "$issue" >> "$GITHUB_STEP_SUMMARY"
-                ;;
-              warn)
-                {
-                  echo '### Weekly domain verification failed'
-                  echo
-                  jq -r '.errors[] | "- " + .' <<< "$row"
-                  echo
-                  echo 'If verification fails again next week, Airbyte will propose removing these URLs.'
-                  printf '\n%s\n' "$RECHECK_FAILED"
-                } > "$comment"
-                gh issue comment "$issue" --repo "$GITHUB_REPOSITORY" --body-file "$comment"
-                printf -- '- #%s: posted the first failure notice.\n' "$issue" >> "$GITHUB_STEP_SUMMARY"
-                ;;
-              recover)
-                {
-                  echo 'The weekly domain verification check passes again.'
-                  printf '\n%s\n' "$RECHECK_PASSED"
-                } > "$comment"
-                if [[ -n "$pr" ]]; then
-                  gh pr comment "$pr" --repo "$GITHUB_REPOSITORY" \
-                    --body "The weekly domain verification check for #$issue passes again. Review whether this removal pull request is still needed."
-                fi
-                gh issue comment "$issue" --repo "$GITHUB_REPOSITORY" --body-file "$comment"
-                printf -- '- #%s: reported recovery.\n' "$issue" >> "$GITHUB_STEP_SUMMARY"
-                ;;
-              propose-removal)
-                if [[ -n "$pr" ]]; then
-                  printf -- '- #%s: removal pull request already open: %s.\n' "$issue" "$pr" >> "$GITHUB_STEP_SUMMARY"
-                  continue
-                fi
-
-                git_release switch --detach "refs/remotes/origin/$RELEASE_BRANCH"
-                current_hash=$(sha256sum < "rc/$LIST_FILE" | cut -d' ' -f1)
-                checked_hash=$(jq -r '.list_sha256' "$results")
-                if [[ "$current_hash" != "$checked_hash" ]]; then
-                  printf -- '- #%s: did not propose removal because the trusted list changed during the run.\n' \
-                    "$issue" >> "$GITHUB_STEP_SUMMARY"
-                  continue
-                fi
-                # Preserve the fixed branch's history if a prior draft was closed without merging.
-                if git_release show-ref --quiet --verify "refs/remotes/origin/$branch"; then
-                  git_release merge -s ours --no-edit "refs/remotes/origin/$branch"
-                fi
-                "$SCRIPT" remove --list-file "rc/$LIST_FILE" --issue "$issue"
-                git_release add -- "$LIST_FILE"
-                git_release commit -m "Remove trusted MCP redirect URLs for issue #$issue"
-                git_release -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
-                  push origin "HEAD:refs/heads/$branch"
-                {
-                  printf 'Proposes removing the Airbyte MCP redirect URLs from #%s.\n\n' "$issue"
-                  echo '### Previous failure'
-                  jq -r '.previous_errors[] | "- " + .' <<< "$row"
-                  printf '\n### Current failure\n'
-                  jq -r '.errors[] | "- " + .' <<< "$row"
-                } > "$description"
-                pr=$(gh pr create --repo "$GITHUB_REPOSITORY" --base "$RELEASE_BRANCH" \
-                  --head "$branch" --draft --title "chore: remove trusted MCP redirects for issue #$issue" \
-                  --body-file "$description")
-                {
-                  printf 'Weekly domain verification still fails. Proposed removal: %s\n\n' "$pr"
-                  jq -r '.errors[] | "- " + .' <<< "$row"
-                  printf '\n%s\n' "$RECHECK_FAILED"
-                } > "$comment"
-                gh issue comment "$issue" --repo "$GITHUB_REPOSITORY" --body-file "$comment"
-                printf -- '- #%s: opened draft removal pull request: %s.\n' "$issue" "$pr" >> "$GITHUB_STEP_SUMMARY"
-                ;;
-              *)
-                echo "::error::Unknown recheck action."
-                exit 1
-                ;;
-            esac
-          done < "$RUNNER_TEMP/recheck-rows.jsonl"
+      - name: Report results and open draft removal pull requests
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          "$REPORT_SCRIPT" report --list-file "rc/$LIST_FILE" \
+            --results "$RUNNER_TEMP/recheck-results.json" --stage-dir "$RUNNER_TEMP/removals"
