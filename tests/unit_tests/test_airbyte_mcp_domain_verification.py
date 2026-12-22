@@ -336,8 +336,8 @@ def test_verify_comment_binds_json_entry_to_checked_body(
         indent=2,
     )
     trusted_file = tmp_path / "entries.json"
-    trusted_file.write_text(
-        json.dumps({"entries": json.loads(entries)}, indent=2) + "\n", encoding="utf-8"
+    trusted_file.write_bytes(
+        (json.dumps({"entries": json.loads(entries)}, indent=2) + "\n").encode()
     )
     assert verification.TrustedList.read(trusted_file).groups()[123][0].uri == (
         "https://app.example.com/oauth/Callback"
@@ -618,7 +618,7 @@ def test_recheck_checks_each_listed_issue_and_retries_failures(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     trusted_file = tmp_path / "trusted.json"
-    trusted_file.write_text(SAMPLE_LIST, encoding="utf-8")
+    trusted_file.write_bytes(SAMPLE_LIST.encode())
     results_file = tmp_path / "results.json"
     comments_dir = tmp_path / "comments"
     comments_dir.mkdir()
@@ -704,7 +704,7 @@ def test_recheck_isolates_missing_issue_history(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     trusted_file = tmp_path / "trusted.json"
-    trusted_file.write_text(SAMPLE_LIST, encoding="utf-8")
+    trusted_file.write_bytes(SAMPLE_LIST.encode())
     (tmp_path / "124.json").write_text("[[]]", encoding="utf-8")
     results_file = tmp_path / "results.json"
     monkeypatch.setattr(verification, "_verify_before", lambda *_: [])
@@ -809,7 +809,7 @@ def test_list_issues_skips_legacy_entries_and_duplicates(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     trusted_file = tmp_path / "trusted.json"
-    trusted_file.write_text(SAMPLE_LIST, encoding="utf-8")
+    trusted_file.write_bytes(SAMPLE_LIST.encode())
     monkeypatch.setattr(
         sys, "argv", [str(SCRIPT_FILE), "list-issues", "--list-file", str(trusted_file)]
     )

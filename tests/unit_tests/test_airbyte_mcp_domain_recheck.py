@@ -98,12 +98,13 @@ def test_report_actions(
 
 def test_changed_list_rejects_result_before_action(tmp_path: Path) -> None:
     path = tmp_path / "list.json"
-    path.write_text(
-        json.dumps(
-            {"entries": [{"uri": "https://example.com", "legacy": True}]}, indent=2
-        )
-        + "\n",
-        encoding="utf-8",
+    path.write_bytes(
+        (
+            json.dumps(
+                {"entries": [{"uri": "https://example.com", "legacy": True}]}, indent=2
+            )
+            + "\n"
+        ).encode()
     )
     results = tmp_path / "results.json"
     results.write_text(
@@ -112,3 +113,30 @@ def test_changed_list_rejects_result_before_action(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="trusted list changed"):
         reporter._load_results(results, reporter.TrustedList.read(path))
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"uri": "https://App.example.com/callback"},
+        {"uri": "https://app.example.com:443/callback"},
+        {"uri": "https://app.example.com/callback?"},
+        {"uri": "https://app.example.com/../callback"},
+        {"verified_domain": "unrelated.example.com"},
+        {"issue_number": True},
+    ],
+)
+def test_trusted_list_rejects_invalid_verified_entries(
+    tmp_path: Path, overrides: dict[str, object]
+) -> None:
+    entry = {
+        "uri": "https://app.example.com/callback",
+        "verified_domain": "example.com",
+        "issue_number": 123,
+        **overrides,
+    }
+    path = tmp_path / "list.json"
+    path.write_bytes((json.dumps({"entries": [entry]}, indent=2) + "\n").encode())
+
+    with pytest.raises(ValueError):
+        reporter.TrustedList.read(path)
