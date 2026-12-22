@@ -57,6 +57,7 @@ import os
 import pkgutil
 import re
 import sys
+from collections import defaultdict
 from contextlib import asynccontextmanager
 from importlib.resources import files
 from ipaddress import ip_address
@@ -260,6 +261,8 @@ ALLOWED_CLIENT_REDIRECT_URIS_ENV = "AIRBYTE_MCP_ALLOWED_CLIENT_REDIRECT_URIS"
 
 
 _MAX_VERIFIED_REDIRECT_URI_LENGTH = 2048
+_MAX_VERIFIED_REDIRECT_HOSTS_PER_ISSUE = 5
+_MAX_VERIFIED_REDIRECT_URIS_PER_ISSUE = 10
 _MAX_DNS_HOST_LENGTH = 253
 _MIN_DNS_LABELS = 2
 _DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
@@ -344,6 +347,30 @@ class _TrustedRedirectUriList(BaseModel):
             raise ValueError("The trusted redirect list must contain at least one URI.")
         if len(set(patterns)) != len(patterns):
             raise ValueError("Duplicate redirect URI pattern.")
+        return self
+
+    @model_validator(mode="after")
+    def _validate_verified_issues(self) -> Self:
+        entries_by_issue: dict[int, list[_VerifiedTrustedRedirectUriEntry]] = defaultdict(list)
+        for entry in self.verified:
+            entries_by_issue[entry.issue_number].append(entry)
+
+        for issue_number, entries in entries_by_issue.items():
+            if len({entry.verified_domain for entry in entries}) > 1:
+                raise ValueError(f"Issue #{issue_number} must have exactly one verified domain.")
+            if len(entries) > _MAX_VERIFIED_REDIRECT_URIS_PER_ISSUE:
+                raise ValueError(
+                    f"Issue #{issue_number} must have at most "
+                    f"{_MAX_VERIFIED_REDIRECT_URIS_PER_ISSUE} verified redirect URIs."
+                )
+            if (
+                len({urlsplit(entry.uri).netloc for entry in entries})
+                > _MAX_VERIFIED_REDIRECT_HOSTS_PER_ISSUE
+            ):
+                raise ValueError(
+                    f"Issue #{issue_number} must have at most "
+                    f"{_MAX_VERIFIED_REDIRECT_HOSTS_PER_ISSUE} distinct redirect hosts."
+                )
         return self
 
 

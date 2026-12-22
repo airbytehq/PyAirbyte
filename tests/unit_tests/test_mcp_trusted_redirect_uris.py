@@ -26,6 +26,12 @@ _VERIFIED_ENTRY = {
 _REQUEST_SCRIPT = (
     Path(__file__).resolve().parents[2] / "scripts/airbyte_mcp_domain_verification.uv"
 )
+_SHARED_VALIDATION_CASES = json.loads(
+    Path(__file__)
+    .with_name("fixtures")
+    .joinpath("trusted_redirect_uri_validation_cases.json")
+    .read_text(encoding="utf-8")
+)
 
 
 def test_default_trusted_redirect_uris_loaded_from_resource() -> None:
@@ -39,6 +45,7 @@ def test_default_trusted_redirect_uris_loaded_from_resource() -> None:
 def test_packaged_legacy_redirect_uris_are_frozen() -> None:
     resource = files("airbyte.mcp").joinpath("_data", _RESOURCE_NAME)
     legacy = json.loads(resource.read_text(encoding="utf-8"))["legacy"]
+    # Deliberately duplicated so changes to the frozen legacy list require a visible test edit.
     assert legacy == [
         "https://claude.ai/api/mcp/auth_callback",
         "https://chatgpt.com/connector_platform_oauth_redirect",
@@ -439,6 +446,35 @@ def test_verified_redirect_uri_matches_request_script_contract(tmp_path: Path) -
     for rejected_uri, _reason in (case.values for case in _NON_CANONICAL_CALLBACKS):
         with pytest.raises(ValueError):
             canonical_uri(rejected_uri, "example.com")
+
+
+@pytest.mark.parametrize(
+    ("verified", "valid"),
+    [
+        pytest.param(case["verified"], valid, id=case["id"])
+        for group, valid in (
+            ("valid_verified_entries", True),
+            ("invalid_verified_entries", False),
+            ("valid_grouped_lists", True),
+            ("invalid_grouped_lists", False),
+        )
+        for case in _SHARED_VALIDATION_CASES[group]
+    ],
+)
+def test_shared_verified_redirect_validation_cases(
+    tmp_path: Path, verified: list[dict[str, object]], valid: bool
+) -> None:
+    resource = tmp_path / _RESOURCE_NAME
+    resource.write_text(
+        json.dumps({"legacy": [], "verified": verified}), encoding="utf-8"
+    )
+    if valid:
+        assert server._load_trusted_client_redirect_uris(resource) == [
+            entry["uri"] for entry in verified
+        ]
+    else:
+        with pytest.raises(ValueError, match=_ERROR_PREFIX):
+            server._load_trusted_client_redirect_uris(resource)
 
 
 def test_wheel_includes_trusted_redirect_uris(tmp_path: Path) -> None:
