@@ -12,15 +12,17 @@ permissions:
 concurrency:
   group: >-
     airbyte-mcp-domain-verification-${{ github.event.issue.number }}-${{
+    (!github.event.issue.pull_request &&
+    contains(github.event.issue.labels.*.name, 'airbyte-mcp-domain-verification') &&
+    (github.event.action == 'reopened' || (github.event.action == 'edited' && github.event.changes.body))) &&
+    'invalidate' ||
     (github.event.issue.state == 'open' && !github.event.issue.pull_request &&
     contains(github.event.issue.labels.*.name, 'airbyte-mcp-domain-verification') &&
-    (github.event.action == 'opened' || github.event.action == 'reopened' ||
-    (github.event.action == 'edited' && github.event.changes.body) ||
-    (github.event_name == 'issue_comment' &&
+    (github.event.action == 'opened' || (github.event_name == 'issue_comment' &&
     (github.event.comment.body == '/verify' ||
     startsWith(github.event.comment.body, fromJSON('"/verify\n"')) ||
     startsWith(github.event.comment.body, fromJSON('"/verify\r\n"'))))))
-    && (github.event.action == 'edited' && 'invalidate' || 'request') || github.run_id }}
+    && 'request' || github.run_id }}
   cancel-in-progress: false
 
 env:
@@ -34,15 +36,15 @@ jobs:
   prepare:
     name: Authorize request
     if: >-
-      github.event.issue.state == 'open' &&
       !github.event.issue.pull_request &&
       contains(github.event.issue.labels.*.name, 'airbyte-mcp-domain-verification') &&
-      (github.event.action == 'opened' || github.event.action == 'reopened' ||
+      (github.event.action == 'reopened' ||
       (github.event.action == 'edited' && github.event.changes.body) ||
-      (github.event_name == 'issue_comment' &&
+      (github.event.issue.state == 'open' &&
+      (github.event.action == 'opened' || (github.event_name == 'issue_comment' &&
       (github.event.comment.body == '/verify' ||
       startsWith(github.event.comment.body, fromJSON('"/verify\n"')) ||
-      startsWith(github.event.comment.body, fromJSON('"/verify\r\n"')))))
+      startsWith(github.event.comment.body, fromJSON('"/verify\r\n"')))))))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -72,10 +74,11 @@ jobs:
         if: steps.event.outputs.command != ''
         env:
           GH_TOKEN: ${{ github.token }}
+          COMMAND: ${{ steps.event.outputs.command }}
         run: |
           gh api "repos/$GITHUB_REPOSITORY/issues/$ISSUE_NUMBER" > "$RUNNER_TEMP/request.json"
-          if ! jq -e --arg label "$REQUEST_LABEL" \
-            '.state == "open" and (has("pull_request") | not) and any(.labels[]; .name == $label)' \
+          if ! jq -e --arg request_label "$REQUEST_LABEL" --arg command "$COMMAND" \
+            '($command != "verify" or .state == "open") and (has("pull_request") | not) and any(.labels[]; .name == $request_label)' \
             "$RUNNER_TEMP/request.json" > /dev/null; then
             exit 0
           fi
@@ -149,8 +152,8 @@ jobs:
           body_hash=$(sha256sum < "$RUNNER_TEMP/request-body.md" | cut -d' ' -f1)
           if [[ "$body_hash" != "$AUTHORIZED_HASH" ]]; then
             echo "result=stale" >> "$GITHUB_OUTPUT"
-          elif jq -e --arg label "$REQUEST_LABEL" \
-            '.state == "open" and any(.labels[]; .name == $label)' \
+          elif jq -e --arg request_label "$REQUEST_LABEL" \
+            '.state == "open" and any(.labels[]; .name == $request_label)' \
             "$RUNNER_TEMP/request.json" > /dev/null; then
             echo "result=ready" >> "$GITHUB_OUTPUT"
           fi
@@ -205,7 +208,8 @@ jobs:
     needs: [prepare, check]
     if: >-
       !cancelled() && (needs.check.outputs.result != '' ||
-      (needs.check.result == 'failure' && needs.prepare.outputs.body-hash != ''))
+      (needs.prepare.outputs.body-hash != '' &&
+      (needs.check.result == 'failure' || github.event.action == 'edited' || github.event.action == 'reopened')))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -213,25 +217,43 @@ jobs:
     steps:
       - name: Confirm issue still matches the checked request
         id: current
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           CHECKED_HASH: ${{ needs.prepare.outputs.body-hash }}
+          EVENT_ACTION: ${{ github.event.action }}
         run: |
           gh api "repos/$GITHUB_REPOSITORY/issues/$ISSUE_NUMBER" > "$RUNNER_TEMP/current-request.json"
           current_hash=$(jq -jr '.body // ""' "$RUNNER_TEMP/current-request.json" | sha256sum | cut -d' ' -f1)
-          if jq -e --arg label "$VERIFIED_LABEL" \
-            'any(.labels[]; .name == $label)' "$RUNNER_TEMP/current-request.json" > /dev/null; then
+          if jq -e --arg verified_label "$VERIFIED_LABEL" \
+            'any(.labels[]; .name == $verified_label)' "$RUNNER_TEMP/current-request.json" > /dev/null; then
             echo "labeled=true" | tee -a "$GITHUB_OUTPUT"
+          fi
+          if [[ "$EVENT_ACTION" == edited ]]; then
+            if ! verified_hash=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$ISSUE_NUMBER/comments?per_page=100" \
+              --jq '.[] | select(.user.login == "github-actions[bot]" and .user.type == "Bot") |
+                select(.body | startswith("### Domain verified\n")) |
+                .body | split("\n")[] |
+                capture("^Checked issue body SHA-256: \u0060(?<hash>[a-f0-9]{64})\u0060$").hash' | tail -n 1); then
+              echo "::warning::Could not read the latest verification result."
+              verified_hash=
+            fi
+            if [[ "$verified_hash" == "$current_hash" ]]; then
+              exit 0
+            fi
+            echo "invalidate=true" | tee -a "$GITHUB_OUTPUT"
+          elif [[ "$EVENT_ACTION" == reopened ]]; then
+            echo "invalidate=true" | tee -a "$GITHUB_OUTPUT"
           fi
           if [[ "$current_hash" != "$CHECKED_HASH" ]]; then
             echo "The request body changed during the check. The result was not posted." >> "$GITHUB_STEP_SUMMARY"
             echo "stale=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if ! jq -e --arg label "$REQUEST_LABEL" \
-            '.state == "open" and any(.labels[]; .name == $label)' \
+          if ! jq -e --arg request_label "$REQUEST_LABEL" \
+            '.state == "open" and any(.labels[]; .name == $request_label)' \
             "$RUNNER_TEMP/current-request.json" > /dev/null; then
-            echo "The request changed during the check. No label or comment was updated." >> "$GITHUB_STEP_SUMMARY"
+            echo "The request is no longer open with the request label. No result was posted." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           echo "matches=true" | tee -a "$GITHUB_OUTPUT"
@@ -239,9 +261,9 @@ jobs:
       - name: Remove verification label
         if: >-
           steps.current.outputs.labeled == 'true' &&
-          (steps.current.outputs.stale == 'true' ||
+          (steps.current.outputs.invalidate == 'true' || steps.current.outputs.stale == 'true' ||
           (steps.current.outputs.matches == 'true' &&
-          (github.event.action == 'edited' || needs.check.outputs.result != 'verified')))
+          needs.check.outputs.result != 'verified'))
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh issue edit "$ISSUE_NUMBER" --repo "$GITHUB_REPOSITORY" --remove-label "$VERIFIED_LABEL"
@@ -275,9 +297,11 @@ jobs:
               | jq -jr '.body // ""' | sha256sum | cut -d' ' -f1
           }
           fresh_hash=$(current_hash)
-          if [[ "$fresh_hash" == "$CHECKED_HASH" ]]; then
-            gh issue edit "$ISSUE_NUMBER" --repo "$GITHUB_REPOSITORY" --add-label "$VERIFIED_LABEL"
-            if ! fresh_hash=$(current_hash) || [[ "$fresh_hash" != "$CHECKED_HASH" ]]; then
-              gh issue edit "$ISSUE_NUMBER" --repo "$GITHUB_REPOSITORY" --remove-label "$VERIFIED_LABEL"
-            fi
+          if [[ "$fresh_hash" != "$CHECKED_HASH" ]]; then
+            gh issue edit "$ISSUE_NUMBER" --repo "$GITHUB_REPOSITORY" --remove-label "$VERIFIED_LABEL"
+            exit 0
+          fi
+          gh issue edit "$ISSUE_NUMBER" --repo "$GITHUB_REPOSITORY" --add-label "$VERIFIED_LABEL"
+          if ! fresh_hash=$(current_hash) || [[ "$fresh_hash" != "$CHECKED_HASH" ]]; then
+            gh issue edit "$ISSUE_NUMBER" --repo "$GITHUB_REPOSITORY" --remove-label "$VERIFIED_LABEL"
           fi

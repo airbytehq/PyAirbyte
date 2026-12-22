@@ -155,6 +155,8 @@ def _parse_fields(body: str) -> tuple[dict[str, str], list[str]]:
             or (value.strip() == "_No response_")
         ):
             errors.append(f"**{heading}:** Fill in this required field.")
+        elif heading != "Redirect URIs" and value.splitlines() != [value]:
+            errors.append(f"**{heading}:** Enter the value on one line.")
         else:
             fields[heading] = value
     return fields, errors
