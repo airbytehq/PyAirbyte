@@ -54,9 +54,12 @@ import functools
 import logging
 import os
 import pkgutil
+import re
 import sys
 from contextlib import asynccontextmanager
+from importlib.resources import files
 from typing import TYPE_CHECKING, ParamSpec, Protocol
+from urllib.parse import urlsplit
 
 from fastmcp_extensions import (
     JWTAuthConfig,
@@ -72,6 +75,7 @@ from starlette.responses import JSONResponse, PlainTextResponse
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
+    from importlib.resources.abc import Traversable
 
     from fastmcp import FastMCP
     from fastmcp.server.auth import AuthProvider
@@ -96,6 +100,7 @@ from airbyte.mcp._scope import CallScopeMiddleware, call_scope_properties
 from airbyte.mcp._sso_auth import (
     AirbyteOIDCProxy,
     SsoRealmConfig,
+    _redirect_uri_error,
     make_sso_proxy_factory,
 )
 from airbyte.mcp._telemetry import ServerConnectedTelemetryMiddleware, request_properties
@@ -242,28 +247,48 @@ OIDC_RSA_PRIVATE_KEY_ENV = "AIRBYTE_MCP_OIDC_RSA_PRIVATE_KEY"
 ALLOWED_CLIENT_REDIRECT_URIS_ENV = "AIRBYTE_MCP_ALLOWED_CLIENT_REDIRECT_URIS"
 """Redirect URI patterns treated as trusted on the interactive MCP login page."""
 
-DEFAULT_ALLOWED_CLIENT_REDIRECT_URIS = [
-    "https://claude.ai/api/mcp/auth_callback",
-    "https://chatgpt.com/connector_platform_oauth_redirect",
-    "https://chatgpt.com/connector/oauth/*",
-    "cursor://anysphere.cursor-mcp/oauth/callback",
-    "https://www.cursor.com/agents/mcp/oauth/callback",
-    "https://www.cursor.com/bot/mcp/oauth/callback",
-    "https://vscode.dev/redirect",
-    "https://insiders.vscode.dev/redirect",
-    "https://api.devin.ai/mcp/oauth/callback",
-    "https://www.perplexity.ai/rest/connections/oauth_callback",
-    "https://enterprise.perplexity.ai/rest/connections/oauth_callback",
-    "https://www.perplexity.com/rest/connections/oauth_callback",
-    "https://enterprise.perplexity.com/rest/connections/oauth_callback",
-    "https://callback.mistral.ai/v1/integrations_auth/oauth2_callback",
-    "https://antigravity.google/oauth-callback",
-    "https://antigravity.google.com/oauth/callback",
-    "https://vertexaisearch.cloud.google.com/oauth-redirect",
-    "http://localhost",
-    "http://127.0.0.1",
-    "http://[::1]",
-]
+
+def _load_trusted_client_redirect_uris(resource: Traversable) -> list[str]:
+    """Load the trusted patterns in file order, validating any request metadata."""
+    patterns: list[str] = []
+    seen: set[str] = set()
+    for line_number, raw_line in enumerate(
+        resource.read_text(encoding="utf-8").splitlines(), start=1
+    ):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        location = f"{resource.name}:{line_number}"
+        pattern, *metadata = line.split()
+        if len(metadata) not in {0, 2}:
+            raise ValueError(
+                f"{location}: Expected a pattern alone or a pattern, domain and issue number."
+            )
+        if pattern in seen:
+            raise ValueError(f"{location}: Duplicate redirect URI pattern.")
+        if error := _redirect_uri_error(pattern):
+            raise ValueError(f"{location}: {error}")
+        if metadata:
+            domain, issue_number = metadata
+            host = urlsplit(pattern).hostname
+            host_labels = host.lower().split(".") if host else []
+            domain_labels = domain.lower().split(".")
+            if not all(domain_labels) or host_labels[-len(domain_labels) :] != domain_labels:
+                raise ValueError(
+                    f"{location}: Verified domain must match the URL host or a parent domain."
+                )
+            if re.fullmatch(r"0*[1-9][0-9]*", issue_number) is None:
+                raise ValueError(f"{location}: Issue number must be a positive integer.")
+        patterns.append(pattern)
+        seen.add(pattern)
+    if not patterns:
+        raise ValueError(f"{resource.name}:1: Expected at least one redirect URI pattern.")
+    return patterns
+
+
+DEFAULT_ALLOWED_CLIENT_REDIRECT_URIS = _load_trusted_client_redirect_uris(
+    files("airbyte.mcp").joinpath("_data", "trusted_client_redirect_uris.txt"),
+)
 
 # Upstream authorize scopes requested for the interactive OIDC flow, also
 # advertised to clients via DCR/`.well-known` and enforced on the verified
