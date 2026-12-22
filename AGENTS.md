@@ -6,6 +6,11 @@
 > - **New features and enhancements:** branch from and target `release-candidate/v1`, not `main`. Only bug fixes and patches for the current release should target `main`.
 > - **Investigations and debugging:** check out `release-candidate/v1` to see the latest code. Changes merged to `main` are automatically synced into the release-candidate branch by the [RC Branch: Update from `main`](.github/workflows/rc-branch-update.yml) workflow.
 
+## Cloud MCP verified redirect URIs
+
+The validation rules live on both `main` (workflow scripts) and `release-candidate/v1` (`airbyte/mcp/server.py`).
+When changing a rule, update `tests/unit_tests/fixtures/trusted_redirect_uri_validation_cases.json` on both branches.
+
 ## MCP UI Development
 
 When adding or changing MCP tools that return UI elements, use the
