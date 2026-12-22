@@ -232,6 +232,7 @@ jobs:
           CHECK_RESULT: ${{ needs.check.outputs.result }}
           COMMAND: ${{ needs.prepare.outputs.command }}
           EVENT_ACTION: ${{ github.event.action }}
+          REOPENED_AT: ${{ github.event.issue.updated_at }}
         run: |
           latest_verified_hash() {
             local page comments verified_comment query before=null
@@ -240,7 +241,7 @@ jobs:
             repository(owner: $owner, name: $repo) {
               issue(number: $issue) {
                 comments(last: 100, before: $before) {
-                  nodes { body author { __typename login } }
+                  nodes { body createdAt author { __typename login } }
                   pageInfo { hasPreviousPage startCursor }
                 }
               }
@@ -254,9 +255,10 @@ jobs:
                 -F issue="$ISSUE_NUMBER" -F before="$before" |
                 jq -ce '.data.repository.issue.comments |
                   select((.nodes | type) == "array" and (.pageInfo.hasPreviousPage | type) == "boolean")') || return 1
-              verified_comment=$(jq -r 'first(.nodes | reverse[] |
+              verified_comment=$(jq -r --arg after "$1" 'first(.nodes | reverse[] |
                 select(.author.__typename == "Bot" and
                   (.author.login == "github-actions" or .author.login == "github-actions[bot]")) |
+                select($after == "" or (.createdAt != null and .createdAt > $after)) |
                 .body | select(startswith("### Domain verified\n")))' \
                 <<< "$comments") || return 1
               if [[ -n "$verified_comment" ]]; then
@@ -288,16 +290,18 @@ jobs:
             'any(.labels[]; .name == $verified_label)' "$RUNNER_TEMP/current-request.json" > /dev/null; then
             echo "labeled=true" | tee -a "$GITHUB_OUTPUT"
           fi
-          if [[ "$EVENT_ACTION" == edited ]]; then
-            if ! verified_hash=$(latest_verified_hash); then
+          if [[ "$EVENT_ACTION" == edited || "$EVENT_ACTION" == reopened ]]; then
+            after=
+            if [[ "$EVENT_ACTION" == reopened ]]; then
+              after="${REOPENED_AT:-9999}"
+            fi
+            if ! verified_hash=$(latest_verified_hash "$after"); then
               echo "::warning::Could not read the latest verification result."
               verified_hash=
             fi
             if [[ "$verified_hash" == "$current_hash" ]]; then
               exit 0
             fi
-            echo "invalidate=true" | tee -a "$GITHUB_OUTPUT"
-          elif [[ "$EVENT_ACTION" == reopened ]]; then
             echo "invalidate=true" | tee -a "$GITHUB_OUTPUT"
           elif [[ "$COMMAND" == verify && "$CHECK_RESULT" != verified ]]; then
             echo "invalidate=true" | tee -a "$GITHUB_OUTPUT"
