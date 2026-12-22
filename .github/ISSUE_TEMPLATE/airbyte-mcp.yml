@@ -1,7 +1,7 @@
 name: Airbyte MCP feedback
 description: Report a bug, request a feature, or share feedback about the Airbyte MCP server.
 title: "[Airbyte MCP]: "
-labels: [airbyte-mcp-beta]
+labels: [airbyte-mcp]
 body:
   - type: markdown
     attributes:
