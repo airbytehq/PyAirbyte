@@ -74,13 +74,15 @@ def _prepare(results: _Results, trusted: TrustedList, directory: Path) -> None:
             replacement = trusted.without_issue(row.issue)
             path = directory / f"{row.issue}.json"
             path.write_bytes(replacement)
-            remaining = TrustedList.read(path).document.entries
+            remaining = TrustedList.read(path).document
             expected = [
-                entry
-                for entry in trusted.document.entries
-                if getattr(entry, "issue_number", None) != row.issue
+                entry for entry in trusted.document.verified if entry.issue_number != row.issue
             ]
-            if remaining != expected or replacement == trusted.snapshot:
+            if (
+                remaining.legacy != trusted.document.legacy
+                or remaining.verified != expected
+                or replacement == trusted.snapshot
+            ):
                 raise ValueError("The removal would change entries outside the proposed issue.")
 
 

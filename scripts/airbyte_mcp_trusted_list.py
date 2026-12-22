@@ -8,7 +8,7 @@ import json
 import re
 from dataclasses import dataclass
 from ipaddress import ip_address
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -41,42 +41,28 @@ def _is_hostname(value: str) -> bool:
     return False
 
 
-class _Entry(BaseModel):
+def _validate_uri(uri: str) -> str:
+    if not uri or any(char.isspace() for char in uri) or "#" in uri:
+        raise ValueError("Redirect URI must be non-empty and contain no whitespace or fragment.")
+    parsed = urlsplit(uri)
+    if parsed.scheme in {"http", "https"} and "@" in parsed.netloc:
+        raise ValueError("HTTP(S) redirect URIs must not contain user info.")
+    return uri
+
+
+class VerifiedEntry(BaseModel):
+    """A redirect URI with verification metadata."""
+
     model_config = ConfigDict(extra="forbid", strict=True)
 
     uri: str
+    verified_domain: str
+    issue_number: int = Field(gt=0, lt=10_000_000)
 
     @field_validator("uri")
     @classmethod
-    def _validate_uri(cls, uri: str) -> str:
-        if not uri or any(char.isspace() for char in uri) or "#" in uri:
-            raise ValueError(
-                "Redirect URI must be non-empty and contain no whitespace or fragment."
-            )
-        parsed = urlsplit(uri)
-        if parsed.scheme in {"http", "https"} and "@" in parsed.netloc:
-            raise ValueError("HTTP(S) redirect URIs must not contain user info.")
-        return uri
-
-
-class LegacyEntry(_Entry):
-    """An explicitly grandfathered redirect URI."""
-
-    legacy: Literal[True]
-
-    @field_validator("legacy", mode="before")
-    @classmethod
-    def _exact_bool(cls, value: object) -> Literal[True]:
-        if value is not True:
-            raise ValueError("Legacy entries must set legacy to true.")
-        return value
-
-
-class VerifiedEntry(_Entry):
-    """A redirect URI with verification metadata."""
-
-    verified_domain: str
-    issue_number: int = Field(gt=0)
+    def _validate_entry_uri(cls, uri: str) -> str:
+        return _validate_uri(uri)
 
     @model_validator(mode="after")
     def _validate_callback(self) -> VerifiedEntry:
@@ -90,8 +76,10 @@ class VerifiedEntry(_Entry):
             raise ValueError("Verified redirect URI must be a canonical HTTPS callback URL.")
         if not _is_hostname(parsed.netloc):
             raise ValueError("Verified redirect URI must use a lowercase DNS hostname.")
-        if not _PATH.fullmatch(parsed.path) or {".", ".."}.intersection(parsed.path.split("/")):
+        if not _PATH.fullmatch(parsed.path):
             raise ValueError("Verified redirect URI must have a non-root, literal callback path.")
+        if any(not segment or set(segment) == {"."} for segment in parsed.path[1:].split("/")):
+            raise ValueError("Verified redirect URI path must not have empty or dot-only segments.")
         if not _is_hostname(self.verified_domain) or not (
             parsed.netloc == self.verified_domain
             or parsed.netloc.endswith("." + self.verified_domain)
@@ -103,22 +91,35 @@ class VerifiedEntry(_Entry):
 class _ListDocument(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    entries: list[LegacyEntry | VerifiedEntry] = Field(min_length=1)
+    legacy: list[str]
+    verified: list[VerifiedEntry]
 
-    @field_validator("entries")
+    @field_validator("legacy")
     @classmethod
-    def _unique_uris(
-        cls, entries: list[LegacyEntry | VerifiedEntry]
-    ) -> list[LegacyEntry | VerifiedEntry]:
-        if len({entry.uri for entry in entries}) != len(entries):
+    def _validate_legacy_uris(cls, uris: list[str]) -> list[str]:
+        return [_validate_uri(uri) for uri in uris]
+
+    @model_validator(mode="after")
+    def _unique_uris(self) -> _ListDocument:
+        uris = [*self.legacy, *(entry.uri for entry in self.verified)]
+        if not uris:
+            raise ValueError("The trusted redirect list must contain at least one URI.")
+        if len(set(uris)) != len(uris):
             raise ValueError("Duplicate redirect URI.")
-        return entries
+        return self
 
 
-def _dump(entries: list[LegacyEntry | VerifiedEntry]) -> bytes:
-    return (
-        json.dumps({"entries": [entry.model_dump() for entry in entries]}, indent=2) + "\n"
-    ).encode()
+def _dump(document: _ListDocument) -> bytes:
+    return (json.dumps(document.model_dump(), indent=2) + "\n").encode()
+
+
+def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate JSON object key: {key[:80]!r}.")
+        result[key] = value
+    return result
 
 
 @dataclass(frozen=True)
@@ -130,11 +131,11 @@ class TrustedList:
 
     @classmethod
     def read(cls, path: Path) -> TrustedList:
-        """Load a canonical JSON document."""
+        """Load and validate the JSON document."""
         snapshot = path.read_bytes()
-        document = _ListDocument.model_validate_json(snapshot)
-        if snapshot != _dump(document.entries):
-            raise ValueError("Trusted list is not in canonical JSON format.")
+        document = _ListDocument.model_validate(
+            json.loads(snapshot.decode("utf-8"), object_pairs_hook=_unique_json_object)
+        )
         return cls(snapshot, document)
 
     @property
@@ -145,22 +146,17 @@ class TrustedList:
     def groups(self) -> dict[int, list[VerifiedEntry]]:
         """Group verified entries by issue, preserving file order."""
         groups: dict[int, list[VerifiedEntry]] = {}
-        for entry in self.document.entries:
-            if isinstance(entry, VerifiedEntry):
-                groups.setdefault(entry.issue_number, []).append(entry)
+        for entry in self.document.verified:
+            groups.setdefault(entry.issue_number, []).append(entry)
         return groups
 
     def without_issue(self, issue: int) -> bytes:
         """Return canonical bytes with only the selected issue removed."""
-        remaining = [
-            entry
-            for entry in self.document.entries
-            if not isinstance(entry, VerifiedEntry) or entry.issue_number != issue
-        ]
-        _ListDocument(entries=remaining)
-        return _dump(remaining)
+        remaining = [entry for entry in self.document.verified if entry.issue_number != issue]
+        return _dump(_ListDocument(legacy=self.document.legacy, verified=remaining))
 
 
 def fingerprint(entries: list[VerifiedEntry]) -> str:
     """Bind recheck history to the ordered entries for one issue."""
-    return hashlib.sha256(_dump(list(entries))).hexdigest()
+    payload = json.dumps({"entries": [entry.model_dump() for entry in entries]}, indent=2)
+    return hashlib.sha256((payload + "\n").encode()).hexdigest()

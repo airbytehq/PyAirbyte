@@ -163,6 +163,9 @@ def test_redirect_uri_feedback_is_bounded() -> None:
         ("https://app.example.com/cb%2fx", "only letters"),
         ("https://app.example.com/./cb", "segments"),
         ("https://app.example.com/cb/..", "segments"),
+        ("https://app.example.com/cb/...", "segments"),
+        ("https://app.example.com/cb//next", "segments"),
+        ("https://app.example.com/cb/", "segments"),
         ("https://app.example.com/" + "x" * 2048, "2048 characters"),
     ],
 )
@@ -171,12 +174,48 @@ def test_uri_rejections(uri: str, message: str) -> None:
         verification.canonical_uri(uri, "example.com")
 
 
-@pytest.mark.parametrize("path", ["/cb", "/cb/", "/CB", "/a-_.~/cb"])
+@pytest.mark.parametrize("path", ["/cb", "/CB", "/a-_.~/cb"])
 def test_exact_uri_preserves_path(path: str) -> None:
     assert (
         verification.canonical_uri(f"https://APP.Example.COM{path}", "example.com")
         == f"https://app.example.com{path}"
     )
+
+
+@pytest.mark.parametrize(
+    ("uri", "domain", "valid"),
+    [
+        ("https://app.example.com/OAuth/a-_.~", "example.com", True),
+        ("https://example.com/cb", "example.com", True),
+        ("https://example.com/cb/", "example.com", False),
+        ("https://example.com/cb//next", "example.com", False),
+        ("https://example.com/.../next", "example.com", False),
+        ("https://example.com/cb?", "example.com", False),
+        ("https://example.com:443/cb", "example.com", False),
+        ("https://example.com/cb", "com", False),
+        ("https://notexample.com/cb", "example.com", False),
+        ("https://127.0.0.1/cb", "127.0.0.1", False),
+    ],
+)
+def test_request_and_trusted_reader_share_callback_rules(
+    tmp_path: Path, uri: str, domain: str, valid: bool
+) -> None:
+    entry = {"uri": uri, "verified_domain": domain, "issue_number": 9_999_999}
+    path = tmp_path / "list.json"
+    path.write_bytes(
+        (json.dumps({"legacy": [], "verified": [entry]}, indent=2) + "\n").encode()
+    )
+    if valid:
+        assert verification.canonical_uri(uri, domain) == uri
+        assert (
+            verification.TrustedList.read(path).groups()[9_999_999][0].model_dump()
+            == entry
+        )
+    else:
+        with pytest.raises(ValueError):
+            verification.canonical_uri(uri, domain)
+        with pytest.raises(ValueError):
+            verification.TrustedList.read(path)
 
 
 @pytest.mark.parametrize(
@@ -337,7 +376,9 @@ def test_verify_comment_binds_json_entry_to_checked_body(
     )
     trusted_file = tmp_path / "entries.json"
     trusted_file.write_bytes(
-        (json.dumps({"entries": json.loads(entries)}, indent=2) + "\n").encode()
+        (
+            json.dumps({"legacy": [], "verified": json.loads(entries)}, indent=2) + "\n"
+        ).encode()
     )
     assert verification.TrustedList.read(trusted_file).groups()[123][0].uri == (
         "https://app.example.com/oauth/Callback"
@@ -578,22 +619,22 @@ def test_verify_stops_before_host_lookup_on_txt_failure(
     assert verification.verify(request_data) == [expected]
 
 
-SAMPLE_ENTRIES = [
-    {"uri": "https://*.legacy.test/callback", "legacy": True},
-    *[
-        {
-            "uri": f"https://{host}.example.com/{path}",
-            "verified_domain": "example.com",
-            "issue_number": issue,
-        }
-        for host, path, issue in [
-            ("good", "cb", 123),
-            ("bad", "cb", 123),
-            ("good", "other", 124),
-        ]
-    ],
+SAMPLE_LEGACY = ["https://*.legacy.test/callback"]
+SAMPLE_VERIFIED = [
+    {
+        "uri": f"https://{host}.example.com/{path}",
+        "verified_domain": "example.com",
+        "issue_number": issue,
+    }
+    for host, path, issue in [
+        ("good", "cb", 123),
+        ("bad", "cb", 123),
+        ("good", "other", 124),
+    ]
 ]
-SAMPLE_LIST = json.dumps({"entries": SAMPLE_ENTRIES}, indent=2) + "\n"
+SAMPLE_LIST = (
+    json.dumps({"legacy": SAMPLE_LEGACY, "verified": SAMPLE_VERIFIED}, indent=2) + "\n"
+)
 
 
 def _recheck_comment(
@@ -799,7 +840,9 @@ def test_remove_deletes_only_target_issue_lines(
     verification.main()
 
     expected = (
-        json.dumps({"entries": [SAMPLE_ENTRIES[0], SAMPLE_ENTRIES[-1]]}, indent=2)
+        json.dumps(
+            {"legacy": SAMPLE_LEGACY, "verified": [SAMPLE_VERIFIED[-1]]}, indent=2
+        )
         + "\n"
     )
     assert trusted_file.read_bytes() == expected.encode()

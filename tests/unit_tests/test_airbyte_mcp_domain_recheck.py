@@ -100,9 +100,7 @@ def test_changed_list_rejects_result_before_action(tmp_path: Path) -> None:
     path = tmp_path / "list.json"
     path.write_bytes(
         (
-            json.dumps(
-                {"entries": [{"uri": "https://example.com", "legacy": True}]}, indent=2
-            )
+            json.dumps({"legacy": ["https://example.com"], "verified": []}, indent=2)
             + "\n"
         ).encode()
     )
@@ -124,6 +122,7 @@ def test_changed_list_rejects_result_before_action(tmp_path: Path) -> None:
         {"uri": "https://app.example.com/../callback"},
         {"verified_domain": "unrelated.example.com"},
         {"issue_number": True},
+        {"issue_number": 10_000_000},
     ],
 )
 def test_trusted_list_rejects_invalid_verified_entries(
@@ -136,7 +135,24 @@ def test_trusted_list_rejects_invalid_verified_entries(
         **overrides,
     }
     path = tmp_path / "list.json"
-    path.write_bytes((json.dumps({"entries": [entry]}, indent=2) + "\n").encode())
+    path.write_bytes(
+        (json.dumps({"legacy": [], "verified": [entry]}, indent=2) + "\n").encode()
+    )
 
     with pytest.raises(ValueError):
+        reporter.TrustedList.read(path)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        '{"legacy":["cursor://client/cb"],"legacy":[],"verified":[]}',
+        '{"legacy":[],"verified":[{"uri":"https://example.com/cb",'
+        '"verified_domain":"example.com","issue_number":1,"issue_number":2}]}',
+    ],
+)
+def test_trusted_list_rejects_duplicate_json_keys(tmp_path: Path, payload: str) -> None:
+    path = tmp_path / "list.json"
+    path.write_bytes(payload.encode())
+    with pytest.raises(ValueError, match="Duplicate JSON object key"):
         reporter.TrustedList.read(path)
