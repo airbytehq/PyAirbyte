@@ -15,10 +15,25 @@ fi
 if [[ "$COMMENTER" != "$(jq -r '.user.login' "$RUNNER_TEMP/request.json")" ]]; then
   exit 0
 fi
-count=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$ISSUE_NUMBER/comments?per_page=100" |
-  jq -s --arg marker "$ATTEMPT_MARKER" \
-    '[.[][] | select(.user.login == "github-actions[bot]" and .user.type == "Bot") |
-      select(.body | split("\n") | index($marker))] | length')
+count=0
+for (( page = 1; page <= 10; page++ )); do
+  comments=$(gh api "repos/$GITHUB_REPOSITORY/issues/$ISSUE_NUMBER/comments?per_page=100&page=$page")
+  found=$(jq --arg marker "$ATTEMPT_MARKER" \
+    '[.[] | select(.user.login == "github-actions[bot]" and .user.type == "Bot") |
+      select(.body | split("\n") | index($marker))] | length' <<< "$comments")
+  count=$((count + found))
+  if (( count >= ATTEMPT_LIMIT )); then
+    exit 0
+  fi
+  size=$(jq 'length' <<< "$comments")
+  if (( size < 100 )); then
+    break
+  fi
+  if (( page == 10 )); then
+    echo "::error::Could not confirm the verification attempt count within 1,000 comments."
+    exit 1
+  fi
+done
 if (( count < ATTEMPT_LIMIT )); then
   echo "allowed=true" | tee -a "$GITHUB_OUTPUT"
   echo "counted=true" | tee -a "$GITHUB_OUTPUT"

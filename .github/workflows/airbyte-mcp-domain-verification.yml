@@ -20,7 +20,7 @@ concurrency:
     (github.event.comment.body == '/verify' ||
     startsWith(github.event.comment.body, fromJSON('"/verify\n"')) ||
     startsWith(github.event.comment.body, fromJSON('"/verify\r\n"'))))))
-    && 'request' || github.run_id }}
+    && (github.event.action == 'edited' && 'invalidate' || 'request') || github.run_id }}
   cancel-in-progress: false
 
 env:
@@ -39,7 +39,10 @@ jobs:
       contains(github.event.issue.labels.*.name, 'airbyte-mcp-domain-verification') &&
       (github.event.action == 'opened' || github.event.action == 'reopened' ||
       (github.event.action == 'edited' && github.event.changes.body) ||
-      github.event_name == 'issue_comment')
+      (github.event_name == 'issue_comment' &&
+      (github.event.comment.body == '/verify' ||
+      startsWith(github.event.comment.body, fromJSON('"/verify\n"')) ||
+      startsWith(github.event.comment.body, fromJSON('"/verify\r\n"')))))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -208,13 +211,6 @@ jobs:
     permissions:
       issues: write
     steps:
-      - name: Download comment
-        if: needs.check.outputs.artifact-id != ''
-        uses: actions/download-artifact@v6.0.0
-        with:
-          artifact-ids: ${{ needs.check.outputs.artifact-id }}
-          path: ${{ runner.temp }}
-
       - name: Confirm issue still matches the checked request
         id: current
         env:
@@ -244,22 +240,44 @@ jobs:
         if: >-
           steps.current.outputs.labeled == 'true' &&
           (steps.current.outputs.stale == 'true' ||
-          (steps.current.outputs.matches == 'true' && needs.check.outputs.result != 'verified'))
+          (steps.current.outputs.matches == 'true' &&
+          (github.event.action == 'edited' || needs.check.outputs.result != 'verified')))
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh issue edit "$ISSUE_NUMBER" --repo "$GITHUB_REPOSITORY" --remove-label "$VERIFIED_LABEL"
 
-      - name: Add verification label
-        if: >-
-          steps.current.outputs.matches == 'true' && steps.current.outputs.labeled != 'true' &&
-          needs.check.outputs.result == 'verified'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh issue edit "$ISSUE_NUMBER" --repo "$GITHUB_REPOSITORY" --add-label "$VERIFIED_LABEL"
+      - name: Download comment
+        if: steps.current.outputs.matches == 'true' && needs.check.outputs.artifact-id != ''
+        uses: actions/download-artifact@v6.0.0
+        with:
+          artifact-ids: ${{ needs.check.outputs.artifact-id }}
+          path: ${{ runner.temp }}
 
       - name: Post verification comment
-        if: steps.current.outputs.matches == 'true' && needs.check.outputs.artifact-id != ''
+        id: post
+        if: >-
+          steps.current.outputs.matches == 'true' && needs.check.result == 'success' &&
+          needs.check.outputs.artifact-id != ''
         uses: peter-evans/create-or-update-comment@v5.0.0
         with:
           issue-number: ${{ github.event.issue.number }}
           body-path: ${{ runner.temp }}/domain-verification-comment.md
+
+      - name: Add verification label if the checked body is current
+        if: steps.post.outcome == 'success' && needs.check.outputs.result == 'verified'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHECKED_HASH: ${{ needs.prepare.outputs.body-hash }}
+        run: |
+          current_hash() {
+            gh api "repos/$GITHUB_REPOSITORY/issues/$ISSUE_NUMBER" \
+              | jq -jr '.body // ""' | sha256sum | cut -d' ' -f1
+          }
+          fresh_hash=$(current_hash)
+          if [[ "$fresh_hash" == "$CHECKED_HASH" ]]; then
+            gh issue edit "$ISSUE_NUMBER" --repo "$GITHUB_REPOSITORY" --add-label "$VERIFIED_LABEL"
+            if ! fresh_hash=$(current_hash) || [[ "$fresh_hash" != "$CHECKED_HASH" ]]; then
+              gh issue edit "$ISSUE_NUMBER" --repo "$GITHUB_REPOSITORY" --remove-label "$VERIFIED_LABEL"
+            fi
+          fi
