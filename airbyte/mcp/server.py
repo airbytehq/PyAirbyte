@@ -308,7 +308,7 @@ class _LegacyTrustedRedirectUriEntry(_TrustedRedirectUriEntry):
 
 class _VerifiedTrustedRedirectUriEntry(_TrustedRedirectUriEntry):
     verified_domain: StrictStr
-    issue_number: StrictInt = Field(gt=0)
+    issue_number: StrictInt = Field(gt=0, lt=10_000_000)
 
     @model_validator(mode="after")
     def _validate_exact_https_callback(self) -> Self:
@@ -326,10 +326,10 @@ class _VerifiedTrustedRedirectUriEntry(_TrustedRedirectUriEntry):
             raise ValueError("Verified redirect URI must not specify a port.")
         if not _is_verified_redirect_hostname(parsed.netloc):
             raise ValueError("Verified redirect URI must use a lowercase DNS hostname.")
-        if not _VERIFIED_REDIRECT_PATH.fullmatch(parsed.path) or {".", ".."}.intersection(
-            parsed.path.split("/")
-        ):
+        if not _VERIFIED_REDIRECT_PATH.fullmatch(parsed.path):
             raise ValueError("Verified redirect URI must have a non-root, literal callback path.")
+        if any(not segment or set(segment) == {"."} for segment in parsed.path[1:].split("/")):
+            raise ValueError("Verified redirect URI path must not have empty or dot-only segments.")
 
         if not _is_verified_redirect_hostname(self.verified_domain):
             raise ValueError("Verified domain must be a lowercase DNS domain.")
@@ -357,11 +357,24 @@ class _TrustedRedirectUriList(BaseModel):
         return entries
 
 
+def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate JSON object key: {key[:80]!r}.")
+        result[key] = value
+    return result
+
+
 def _load_trusted_client_redirect_uris(resource: Traversable) -> list[str]:
-    """Load the trusted patterns from a strict JSON document in file order."""
+    """Load the trusted patterns from a strict JSON document in file order.
+
+    The legacy entries are frozen. Do not add new legacy entries; use
+    `verified_domain` and `issue_number` for all new entries.
+    """
     try:
         data = _TrustedRedirectUriList.model_validate(
-            json.loads(resource.read_text(encoding="utf-8"))
+            json.loads(resource.read_text(encoding="utf-8"), object_pairs_hook=_unique_json_object)
         )
     except ValueError as exc:
         raise ValueError(f"{resource.name}: {exc}") from exc

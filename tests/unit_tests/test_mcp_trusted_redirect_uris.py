@@ -36,6 +36,33 @@ def test_default_trusted_redirect_uris_loaded_from_resource() -> None:
     assert len(set(patterns)) == len(patterns)
 
 
+def test_packaged_legacy_redirect_uris_are_frozen() -> None:
+    resource = files("airbyte.mcp").joinpath("_data", _RESOURCE_NAME)
+    entries = json.loads(resource.read_text(encoding="utf-8"))["entries"]
+    assert [entry["uri"] for entry in entries if entry.get("legacy") is True] == [
+        "https://claude.ai/api/mcp/auth_callback",
+        "https://chatgpt.com/connector_platform_oauth_redirect",
+        "https://chatgpt.com/connector/oauth/*",
+        "cursor://anysphere.cursor-mcp/oauth/callback",
+        "https://www.cursor.com/agents/mcp/oauth/callback",
+        "https://www.cursor.com/bot/mcp/oauth/callback",
+        "https://vscode.dev/redirect",
+        "https://insiders.vscode.dev/redirect",
+        "https://api.devin.ai/mcp/oauth/callback",
+        "https://www.perplexity.ai/rest/connections/oauth_callback",
+        "https://enterprise.perplexity.ai/rest/connections/oauth_callback",
+        "https://www.perplexity.com/rest/connections/oauth_callback",
+        "https://enterprise.perplexity.com/rest/connections/oauth_callback",
+        "https://callback.mistral.ai/v1/integrations_auth/oauth2_callback",
+        "https://antigravity.google/oauth-callback",
+        "https://antigravity.google.com/oauth/callback",
+        "https://vertexaisearch.cloud.google.com/oauth-redirect",
+        "http://localhost",
+        "http://127.0.0.1",
+        "http://[::1]",
+    ]
+
+
 def test_trusted_redirect_uri_resource_uses_canonical_json() -> None:
     resource = files("airbyte.mcp").joinpath("_data", _RESOURCE_NAME)
     contents = resource.read_text(encoding="utf-8")
@@ -62,7 +89,10 @@ def test_default_redirect_patterns_preserve_trust_decisions(
     )
 
 
-def test_load_trusted_redirect_uris_with_request_metadata(tmp_path: Path) -> None:
+@pytest.mark.parametrize("issue_number", [1234, 9_999_999])
+def test_load_trusted_redirect_uris_with_request_metadata(
+    tmp_path: Path, issue_number: int
+) -> None:
     resource = tmp_path / _RESOURCE_NAME
     resource.write_text(
         json.dumps(
@@ -74,7 +104,7 @@ def test_load_trusted_redirect_uris_with_request_metadata(tmp_path: Path) -> Non
                         "verified_domain": "example.com",
                         "issue_number": 5678,
                     },
-                    _VERIFIED_ENTRY,
+                    {**_VERIFIED_ENTRY, "issue_number": issue_number},
                 ],
             },
         ),
@@ -98,6 +128,31 @@ def test_load_trusted_redirect_uris_rejects_invalid_json(
     resource.write_text(contents, encoding="utf-8")
 
     with pytest.raises(ValueError, match=_ERROR_PREFIX):
+        server._load_trusted_client_redirect_uris(resource)
+
+
+@pytest.mark.parametrize(
+    ("contents", "key"),
+    [
+        (
+            '{"entries": [], "entries": [{"uri": "http://localhost", "legacy": true}]}',
+            "entries",
+        ),
+        (
+            '{"entries": [{"uri": "", "uri": "http://localhost", "legacy": true}]}',
+            "uri",
+        ),
+    ],
+)
+def test_load_trusted_redirect_uris_rejects_duplicate_json_keys(
+    tmp_path: Path, contents: str, key: str
+) -> None:
+    resource = tmp_path / _RESOURCE_NAME
+    resource.write_text(contents, encoding="utf-8")
+
+    with pytest.raises(
+        ValueError, match=rf"{_ERROR_PREFIX} Duplicate JSON object key: '{key}'"
+    ):
         server._load_trusted_client_redirect_uris(resource)
 
 
@@ -225,6 +280,20 @@ def test_load_trusted_redirect_uris_requires_a_positive_integer_issue_number(
         server._load_trusted_client_redirect_uris(resource)
 
 
+@pytest.mark.parametrize("issue_number", [10_000_000, 12_345_678_901_234_567_890_123])
+def test_load_trusted_redirect_uris_rejects_out_of_range_issue_numbers(
+    tmp_path: Path, issue_number: int
+) -> None:
+    resource = tmp_path / _RESOURCE_NAME
+    resource.write_text(
+        json.dumps({"entries": [{**_VERIFIED_ENTRY, "issue_number": issue_number}]}),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match=rf"(?s){_ERROR_PREFIX}.*less than 10000000"):
+        server._load_trusted_client_redirect_uris(resource)
+
+
 _NON_CANONICAL_CALLBACKS = [
     pytest.param(
         "https://app.example.com/c\x00b",
@@ -261,7 +330,18 @@ _NON_CANONICAL_CALLBACKS = [
         "https://app.example.com/c%62", "must have a non-root", id="encoded-path"
     ),
     pytest.param(
-        "https://app.example.com/c/../cb", "must have a non-root", id="dot-segment"
+        "https://app.example.com/c/../cb", "dot-only segments", id="dot-segment"
+    ),
+    pytest.param("https://app.example.com/..", "dot-only segments", id="double-dot"),
+    pytest.param("https://app.example.com/...", "dot-only segments", id="triple-dot"),
+    pytest.param(
+        "https://app.example.com//cb", "empty or dot-only", id="double-leading-slash"
+    ),
+    pytest.param(
+        "https://app.example.com/c//b", "empty or dot-only", id="internal-double-slash"
+    ),
+    pytest.param(
+        "https://app.example.com/cb/", "empty or dot-only", id="trailing-slash"
     ),
     pytest.param(
         "https://127.0.0.1/cb", "must use a lowercase DNS hostname", id="ip-host"
