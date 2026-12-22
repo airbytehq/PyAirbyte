@@ -1,0 +1,84 @@
+{
+  "entries": [
+    {
+      "uri": "https://claude.ai/api/mcp/auth_callback",
+      "legacy": true
+    },
+    {
+      "uri": "https://chatgpt.com/connector_platform_oauth_redirect",
+      "legacy": true
+    },
+    {
+      "uri": "https://chatgpt.com/connector/oauth/*",
+      "legacy": true
+    },
+    {
+      "uri": "cursor://anysphere.cursor-mcp/oauth/callback",
+      "legacy": true
+    },
+    {
+      "uri": "https://www.cursor.com/agents/mcp/oauth/callback",
+      "legacy": true
+    },
+    {
+      "uri": "https://www.cursor.com/bot/mcp/oauth/callback",
+      "legacy": true
+    },
+    {
+      "uri": "https://vscode.dev/redirect",
+      "legacy": true
+    },
+    {
+      "uri": "https://insiders.vscode.dev/redirect",
+      "legacy": true
+    },
+    {
+      "uri": "https://api.devin.ai/mcp/oauth/callback",
+      "legacy": true
+    },
+    {
+      "uri": "https://www.perplexity.ai/rest/connections/oauth_callback",
+      "legacy": true
+    },
+    {
+      "uri": "https://enterprise.perplexity.ai/rest/connections/oauth_callback",
+      "legacy": true
+    },
+    {
+      "uri": "https://www.perplexity.com/rest/connections/oauth_callback",
+      "legacy": true
+    },
+    {
+      "uri": "https://enterprise.perplexity.com/rest/connections/oauth_callback",
+      "legacy": true
+    },
+    {
+      "uri": "https://callback.mistral.ai/v1/integrations_auth/oauth2_callback",
+      "legacy": true
+    },
+    {
+      "uri": "https://antigravity.google/oauth-callback",
+      "legacy": true
+    },
+    {
+      "uri": "https://antigravity.google.com/oauth/callback",
+      "legacy": true
+    },
+    {
+      "uri": "https://vertexaisearch.cloud.google.com/oauth-redirect",
+      "legacy": true
+    },
+    {
+      "uri": "http://localhost",
+      "legacy": true
+    },
+    {
+      "uri": "http://127.0.0.1",
+      "legacy": true
+    },
+    {
+      "uri": "http://[::1]",
+      "legacy": true
+    }
+  ]
+}

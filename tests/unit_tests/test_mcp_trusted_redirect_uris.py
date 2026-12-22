@@ -3,24 +3,29 @@
 
 from __future__ import annotations
 
+import json
+import runpy
 import subprocess
 from importlib.resources import files
 from pathlib import Path
 from zipfile import ZipFile
 
 import pytest
-import yaml
+from fastmcp.server.auth.redirect_validation import matches_allowed_pattern
 
 from airbyte.mcp import server
 
 
-_RESOURCE_NAME = "trusted_client_redirect_uris.yaml"
-_ERROR_PREFIX = r"^trusted_client_redirect_uris\.yaml:"
+_RESOURCE_NAME = "trusted_client_redirect_uris.json"
+_ERROR_PREFIX = r"^trusted_client_redirect_uris\.json:"
 _VERIFIED_ENTRY = {
-    "uri": "https://App.Example.com/oauth/callback",
+    "uri": "https://app.example.com/oauth/callback",
     "verified_domain": "example.com",
     "issue_number": 1234,
 }
+_REQUEST_SCRIPT = (
+    Path(__file__).resolve().parents[2] / "scripts/airbyte_mcp_domain_verification.uv"
+)
 
 
 def test_default_trusted_redirect_uris_loaded_from_resource() -> None:
@@ -31,24 +36,42 @@ def test_default_trusted_redirect_uris_loaded_from_resource() -> None:
     assert len(set(patterns)) == len(patterns)
 
 
-def test_trusted_redirect_uri_resource_uses_canonical_yaml() -> None:
+def test_trusted_redirect_uri_resource_uses_canonical_json() -> None:
     resource = files("airbyte.mcp").joinpath("_data", _RESOURCE_NAME)
     contents = resource.read_text(encoding="utf-8")
-    assert contents == yaml.safe_dump(
-        yaml.safe_load(contents), sort_keys=False, allow_unicode=True
+    assert contents == json.dumps(json.loads(contents), indent=2) + "\n"
+
+
+@pytest.mark.parametrize(
+    ("uri", "trusted"),
+    [
+        ("https://claude.ai/api/mcp/auth_callback", True),
+        ("http://localhost:8080/cb", True),
+        ("https://untrusted.example.com/cb", False),
+    ],
+)
+def test_default_redirect_patterns_preserve_trust_decisions(
+    uri: str, trusted: bool
+) -> None:
+    assert (
+        any(
+            matches_allowed_pattern(uri, pattern)
+            for pattern in server.DEFAULT_ALLOWED_CLIENT_REDIRECT_URIS
+        )
+        == trusted
     )
 
 
 def test_load_trusted_redirect_uris_with_request_metadata(tmp_path: Path) -> None:
     resource = tmp_path / _RESOURCE_NAME
     resource.write_text(
-        yaml.safe_dump(
+        json.dumps(
             {
                 "entries": [
-                    {"uri": "http://localhost"},
+                    {"uri": "http://localhost", "legacy": True},
                     {
                         "uri": "https://example.com/callback",
-                        "verified_domain": "EXAMPLE.COM",
+                        "verified_domain": "example.com",
                         "issue_number": 5678,
                     },
                     _VERIFIED_ENTRY,
@@ -61,14 +84,14 @@ def test_load_trusted_redirect_uris_with_request_metadata(tmp_path: Path) -> Non
     assert server._load_trusted_client_redirect_uris(resource) == [
         "http://localhost",
         "https://example.com/callback",
-        "https://App.Example.com/oauth/callback",
+        "https://app.example.com/oauth/callback",
     ]
 
 
 @pytest.mark.parametrize(
-    "contents", ["", "entries: [}"], ids=["empty-file", "malformed"]
+    "contents", ["", '{"entries": [}'], ids=["empty-file", "malformed"]
 )
-def test_load_trusted_redirect_uris_rejects_invalid_yaml(
+def test_load_trusted_redirect_uris_rejects_invalid_json(
     tmp_path: Path, contents: str
 ) -> None:
     resource = tmp_path / _RESOURCE_NAME
@@ -81,9 +104,15 @@ def test_load_trusted_redirect_uris_rejects_invalid_yaml(
 @pytest.mark.parametrize(
     ("document", "reason"),
     [
+        pytest.param({}, "Field required", id="missing-entries"),
         pytest.param({"entries": []}, "at least 1 item", id="empty-entries"),
         pytest.param(
-            {"entries": [_VERIFIED_ENTRY, {"uri": _VERIFIED_ENTRY["uri"]}]},
+            {
+                "entries": [
+                    _VERIFIED_ENTRY,
+                    {"uri": _VERIFIED_ENTRY["uri"], "legacy": True},
+                ]
+            },
             "Duplicate redirect URI pattern.",
             id="duplicate",
         ),
@@ -98,17 +127,21 @@ def test_load_trusted_redirect_uris_rejects_invalid_yaml(
             id="unknown-entry-field",
         ),
         pytest.param(
-            {"entries": [{"uri": "https://example.com/cb#fragment"}]},
+            {
+                "entries": [
+                    {**_VERIFIED_ENTRY, "uri": "https://example.com/cb#fragment"}
+                ]
+            },
             "OAuth redirect URIs must not contain a fragment.",
             id="redirect-uri-fragment",
         ),
         pytest.param(
-            {"entries": [{"uri": "https://user@example.com/cb"}]},
+            {"entries": [{**_VERIFIED_ENTRY, "uri": "https://user@example.com/cb"}]},
             r"HTTP\(S\) redirect URIs must not contain user info",
             id="redirect-uri-user-info",
         ),
         pytest.param(
-            {"entries": [{"uri": ""}]},
+            {"entries": [{"uri": "", "legacy": True}]},
             "Redirect URI must be non-empty and contain no whitespace.",
             id="empty-uri",
         ),
@@ -119,12 +152,12 @@ def test_load_trusted_redirect_uris_rejects_invalid_yaml(
         ),
         pytest.param(
             {"entries": [{**_VERIFIED_ENTRY, "uri": "custom:/cb"}]},
-            "Verified domain must match the URL host or a parent domain.",
+            "must start with https://",
             id="no-host",
         ),
         pytest.param(
             {"entries": [{"uri": _VERIFIED_ENTRY["uri"], "issue_number": 1234}]},
-            "Verified domain and issue number must be provided together.",
+            "Field required",
             id="missing-domain",
         ),
         pytest.param(
@@ -133,8 +166,33 @@ def test_load_trusted_redirect_uris_rejects_invalid_yaml(
                     {"uri": _VERIFIED_ENTRY["uri"], "verified_domain": "example.com"}
                 ]
             },
-            "Verified domain and issue number must be provided together.",
+            "Field required",
             id="missing-issue",
+        ),
+        pytest.param(
+            {"entries": [{"uri": "http://localhost"}]},
+            "Field required",
+            id="unmarked-legacy",
+        ),
+        pytest.param(
+            {"entries": [{"uri": "http://localhost", "legacy": False}]},
+            "must set legacy to true",
+            id="legacy-false",
+        ),
+        pytest.param(
+            {"entries": [{"uri": "http://localhost", "legacy": 1}]},
+            "must set legacy to true",
+            id="legacy-integer",
+        ),
+        pytest.param(
+            {"entries": [{**_VERIFIED_ENTRY, "legacy": True}]},
+            "Extra inputs are not permitted",
+            id="mixed-entry",
+        ),
+        pytest.param(
+            {"entries": [{**_VERIFIED_ENTRY, "verified_domain": None}]},
+            "Input should be a valid string",
+            id="null-domain",
         ),
     ],
 )
@@ -144,27 +202,125 @@ def test_load_trusted_redirect_uris_rejects_invalid_document(
     reason: str,
 ) -> None:
     resource = tmp_path / _RESOURCE_NAME
-    resource.write_text(yaml.safe_dump(document), encoding="utf-8")
+    resource.write_text(json.dumps(document), encoding="utf-8")
 
     with pytest.raises(ValueError, match=rf"(?s){_ERROR_PREFIX}.*{reason}"):
         server._load_trusted_client_redirect_uris(resource)
 
 
-@pytest.mark.parametrize("issue_number", ["abc", "1234", False, True, 1234.0, 0, -1234])
+@pytest.mark.parametrize(
+    "issue_number", [None, "abc", "1234", False, True, 1234.0, 0, -1234]
+)
 def test_load_trusted_redirect_uris_requires_a_positive_integer_issue_number(
     tmp_path: Path,
     issue_number: object,
 ) -> None:
     resource = tmp_path / _RESOURCE_NAME
     resource.write_text(
-        yaml.safe_dump({
-            "entries": [{**_VERIFIED_ENTRY, "issue_number": issue_number}]
-        }),
+        json.dumps({"entries": [{**_VERIFIED_ENTRY, "issue_number": issue_number}]}),
         encoding="utf-8",
     )
 
     with pytest.raises(ValueError, match=rf"(?s){_ERROR_PREFIX}.*issue_number"):
         server._load_trusted_client_redirect_uris(resource)
+
+
+_NON_CANONICAL_CALLBACKS = [
+    pytest.param(
+        "https://app.example.com/c\x00b",
+        "must not contain control characters",
+        id="control",
+    ),
+    pytest.param("http://app.example.com/cb", "must start with https://", id="http"),
+    pytest.param(
+        "https://app.example.com:443/cb", "must not specify a port", id="port"
+    ),
+    pytest.param(
+        "https://app.example.com:/cb", "must not specify a port", id="empty-port"
+    ),
+    pytest.param(
+        "https://app.example.com/cb?a=1", "must not contain a query", id="query"
+    ),
+    pytest.param(
+        "https://app.example.com/cb?", "must not contain a query", id="empty-query"
+    ),
+    pytest.param("https://app.example.com", "must have a non-root", id="empty-path"),
+    pytest.param("https://app.example.com/", "must have a non-root", id="root-path"),
+    pytest.param(
+        "https://*.example.com/cb",
+        "must use a lowercase DNS hostname",
+        id="host-pattern",
+    ),
+    pytest.param(
+        "https://app.example.com/cb/*", "must have a non-root", id="path-pattern"
+    ),
+    pytest.param(
+        "https://app.example.com/c[ab]", "must have a non-root", id="bracket-pattern"
+    ),
+    pytest.param(
+        "https://app.example.com/c%62", "must have a non-root", id="encoded-path"
+    ),
+    pytest.param(
+        "https://app.example.com/c/../cb", "must have a non-root", id="dot-segment"
+    ),
+    pytest.param(
+        "https://127.0.0.1/cb", "must use a lowercase DNS hostname", id="ip-host"
+    ),
+    pytest.param(
+        "https://-app.example.com/cb",
+        "must use a lowercase DNS hostname",
+        id="dns-label",
+    ),
+]
+
+
+@pytest.mark.parametrize(("uri", "reason"), _NON_CANONICAL_CALLBACKS)
+def test_verified_redirect_uri_rejects_non_canonical_callbacks(
+    tmp_path: Path, uri: str, reason: str
+) -> None:
+    resource = tmp_path / _RESOURCE_NAME
+    resource.write_text(
+        json.dumps({"entries": [{**_VERIFIED_ENTRY, "uri": uri}]}), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match=rf"(?s){_ERROR_PREFIX}.*{reason}"):
+        server._load_trusted_client_redirect_uris(resource)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"uri": "https://App.Example.com/cb"},
+        {"verified_domain": "Example.com"},
+        {"verified_domain": "com"},
+        {"verified_domain": "127.0.0.1"},
+    ],
+    ids=["upper-host", "upper-domain", "bare-tld", "ip-domain"],
+)
+def test_verified_redirect_uri_requires_canonical_dns_names(
+    tmp_path: Path, overrides: dict[str, str]
+) -> None:
+    resource = tmp_path / _RESOURCE_NAME
+    resource.write_text(
+        json.dumps({"entries": [{**_VERIFIED_ENTRY, **overrides}]}), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match=rf"(?s){_ERROR_PREFIX}.*lowercase DNS"):
+        server._load_trusted_client_redirect_uris(resource)
+
+
+@pytest.mark.skipif(
+    not _REQUEST_SCRIPT.is_file(), reason="Verification script is on a separate branch"
+)
+def test_verified_redirect_uri_matches_request_script_contract(tmp_path: Path) -> None:
+    canonical_uri = runpy.run_path(str(_REQUEST_SCRIPT))["canonical_uri"]
+    uri = canonical_uri("https://App.Example.com/oauth/callback", "example.com")
+    resource = tmp_path / _RESOURCE_NAME
+    resource.write_text(
+        json.dumps({"entries": [{**_VERIFIED_ENTRY, "uri": uri}]}), encoding="utf-8"
+    )
+    assert server._load_trusted_client_redirect_uris(resource) == [uri]
+    for rejected_uri, _reason in (case.values for case in _NON_CANONICAL_CALLBACKS):
+        with pytest.raises(ValueError):
+            canonical_uri(rejected_uri, "example.com")
 
 
 def test_wheel_includes_trusted_redirect_uris(tmp_path: Path) -> None:

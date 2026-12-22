@@ -51,16 +51,18 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import json
 import logging
 import os
 import pkgutil
+import re
 import sys
 from contextlib import asynccontextmanager
 from importlib.resources import files
-from typing import TYPE_CHECKING, ParamSpec, Protocol, Self
+from ipaddress import ip_address
+from typing import TYPE_CHECKING, Literal, ParamSpec, Protocol, Self
 from urllib.parse import urlsplit
 
-import yaml
 from fastmcp_extensions import (
     JWTAuthConfig,
     OIDCAuthConfig,
@@ -257,14 +259,31 @@ ALLOWED_CLIENT_REDIRECT_URIS_ENV = "AIRBYTE_MCP_ALLOWED_CLIENT_REDIRECT_URIS"
 """Redirect URI patterns treated as trusted on the interactive MCP login page."""
 
 
-class TrustedRedirectUriEntry(BaseModel):
-    """A legacy redirect URI pattern or a redirect URI with verification metadata."""
+_MAX_VERIFIED_REDIRECT_URI_LENGTH = 2048
+_MAX_DNS_HOST_LENGTH = 253
+_MIN_DNS_LABELS = 2
+_DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+_VERIFIED_REDIRECT_PATH = re.compile(r"/[a-zA-Z0-9/._~-]+")
+_URI_CONTROL_CHARACTERS = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
+
+def _is_verified_redirect_hostname(value: str) -> bool:
+    labels = value.split(".")
+    if len(value) > _MAX_DNS_HOST_LENGTH or len(labels) < _MIN_DNS_LABELS:
+        return False
+    if not all(_DNS_LABEL.fullmatch(label) for label in labels):
+        return False
+    try:
+        ip_address(value)
+    except ValueError:
+        return True
+    return False
+
+
+class _TrustedRedirectUriEntry(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     uri: StrictStr
-    verified_domain: StrictStr | None = None
-    issue_number: StrictInt | None = Field(default=None, gt=0)
 
     @field_validator("uri")
     @classmethod
@@ -275,49 +294,82 @@ class TrustedRedirectUriEntry(BaseModel):
             raise ValueError(error)
         return uri
 
+
+class _LegacyTrustedRedirectUriEntry(_TrustedRedirectUriEntry):
+    legacy: Literal[True]
+
+    @field_validator("legacy", mode="before")
+    @classmethod
+    def _validate_legacy_flag(cls, value: object) -> Literal[True]:
+        if value is not True:
+            raise ValueError("Legacy redirect URI entries must set legacy to true.")
+        return value
+
+
+class _VerifiedTrustedRedirectUriEntry(_TrustedRedirectUriEntry):
+    verified_domain: StrictStr
+    issue_number: StrictInt = Field(gt=0)
+
     @model_validator(mode="after")
-    def _validate_request_metadata(self) -> Self:
-        if (self.verified_domain is None) != (self.issue_number is None):
-            raise ValueError("Verified domain and issue number must be provided together.")
-        if self.verified_domain is not None:
-            host = urlsplit(self.uri).hostname
-            host_labels = host.lower().split(".") if host else []
-            domain_labels = self.verified_domain.lower().split(".")
-            if not all(domain_labels) or host_labels[-len(domain_labels) :] != domain_labels:
-                raise ValueError("Verified domain must match the URL host or a parent domain.")
+    def _validate_exact_https_callback(self) -> Self:
+        if not self.uri.startswith("https://"):
+            raise ValueError("Verified redirect URI must start with https://.")
+        if len(self.uri) > _MAX_VERIFIED_REDIRECT_URI_LENGTH:
+            raise ValueError("Verified redirect URI must not exceed 2048 characters.")
+        if _URI_CONTROL_CHARACTERS.search(self.uri):
+            raise ValueError("Verified redirect URI must not contain control characters.")
+        if "?" in self.uri:
+            raise ValueError("Verified redirect URI must not contain a query string.")
+
+        parsed = urlsplit(self.uri)
+        if ":" in parsed.netloc or parsed.port is not None:
+            raise ValueError("Verified redirect URI must not specify a port.")
+        if not _is_verified_redirect_hostname(parsed.netloc):
+            raise ValueError("Verified redirect URI must use a lowercase DNS hostname.")
+        if not _VERIFIED_REDIRECT_PATH.fullmatch(parsed.path) or {".", ".."}.intersection(
+            parsed.path.split("/")
+        ):
+            raise ValueError("Verified redirect URI must have a non-root, literal callback path.")
+
+        if not _is_verified_redirect_hostname(self.verified_domain):
+            raise ValueError("Verified domain must be a lowercase DNS domain.")
+        domain_labels = self.verified_domain.split(".")
+        host_labels = parsed.netloc.split(".")
+        if host_labels[-len(domain_labels) :] != domain_labels:
+            raise ValueError("Verified domain must match the URL host or a parent domain.")
         return self
 
 
-class TrustedRedirectUriList(BaseModel):
-    """The packaged, ordered collection of trusted redirect URIs."""
-
+class _TrustedRedirectUriList(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    entries: list[TrustedRedirectUriEntry] = Field(min_length=1)
+    entries: list[_LegacyTrustedRedirectUriEntry | _VerifiedTrustedRedirectUriEntry] = Field(
+        min_length=1
+    )
 
     @field_validator("entries")
     @classmethod
     def _validate_unique_uris(
-        cls, entries: list[TrustedRedirectUriEntry]
-    ) -> list[TrustedRedirectUriEntry]:
+        cls, entries: list[_LegacyTrustedRedirectUriEntry | _VerifiedTrustedRedirectUriEntry]
+    ) -> list[_LegacyTrustedRedirectUriEntry | _VerifiedTrustedRedirectUriEntry]:
         if len({entry.uri for entry in entries}) != len(entries):
             raise ValueError("Duplicate redirect URI pattern.")
         return entries
 
 
 def _load_trusted_client_redirect_uris(resource: Traversable) -> list[str]:
-    """Load the trusted patterns from a strict YAML document in file order."""
+    """Load the trusted patterns from a strict JSON document in file order."""
     try:
-        data = TrustedRedirectUriList.model_validate(
-            yaml.safe_load(resource.read_text(encoding="utf-8"))
+        data = _TrustedRedirectUriList.model_validate(
+            json.loads(resource.read_text(encoding="utf-8"))
         )
-    except (ValueError, yaml.YAMLError) as exc:
+    except ValueError as exc:
         raise ValueError(f"{resource.name}: {exc}") from exc
     return [entry.uri for entry in data.entries]
 
 
-DEFAULT_ALLOWED_CLIENT_REDIRECT_URIS = _load_trusted_client_redirect_uris(
-    files("airbyte.mcp").joinpath("_data", "trusted_client_redirect_uris.yaml"),
+DEFAULT_ALLOWED_CLIENT_REDIRECT_URIS: list[str] = _load_trusted_client_redirect_uris(
+    files("airbyte.mcp").joinpath("_data", "trusted_client_redirect_uris.json"),
 )
 
 # Upstream authorize scopes requested for the interactive OIDC flow, also
