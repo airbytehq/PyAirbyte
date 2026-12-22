@@ -56,6 +56,46 @@ VALID_FORM = {
     "Public documentation link": "https://docs.example.com/mcp",
 }
 
+_SHARED_CASES_PATH = (
+    Path(__file__).with_name("fixtures") / "trusted_redirect_uri_validation_cases.json"
+)
+_SHARED_CASES = json.loads(_SHARED_CASES_PATH.read_bytes())
+
+
+def test_shared_redirect_contract_fixture_hash() -> None:
+    assert hashlib.sha256(_SHARED_CASES_PATH.read_bytes()).hexdigest() == (
+        "0922489918de9303c0b3ed54c13794b926c36e2891d19816f5a70793fa2fc933"
+    )
+
+
+@pytest.mark.parametrize(
+    ("entry", "valid"),
+    [
+        pytest.param(case["verified"][0], valid, id=case["id"])
+        for section, valid in (
+            ("valid_verified_entries", True),
+            ("invalid_verified_entries", False),
+        )
+        for case in _SHARED_CASES[section]
+    ],
+)
+def test_request_matches_shared_redirect_contract(entry: dict, valid: bool) -> None:
+    uri, domain, issue = (
+        entry[key] for key in ("uri", "verified_domain", "issue_number")
+    )
+    try:
+        canonical = verification.canonical_uri(uri, domain)
+        checked_issue = verification._positive_issue(str(issue))
+    except (ValueError, argparse.ArgumentTypeError):
+        accepted = False
+    else:
+        accepted = canonical == uri and type(issue) is int and checked_issue == issue
+    assert accepted is valid
+    if valid:
+        request = verification.Request(issue, domain, (uri,))
+        comment = verification._verified_comment(request, "a" * 64)
+        assert json.loads(comment.split("```json\n")[1].split("\n```")[0]) == [entry]
+
 
 def _body(fields: dict[str, str]) -> str:
     return "\n\n".join(f"### {label}\n\n{value}" for label, value in fields.items())
@@ -192,14 +232,6 @@ def test_request_script_exports_canonical_uri_through_runpy() -> None:
     )
 
 
-_SHARED_CASES = json.loads(
-    Path(__file__)
-    .with_name("fixtures")
-    .joinpath("trusted_redirect_uri_validation_cases.json")
-    .read_text(encoding="utf-8")
-)
-
-
 @pytest.mark.parametrize(
     ("case", "valid"),
     [
@@ -215,30 +247,16 @@ def test_request_and_trusted_reader_share_callback_rules(
     tmp_path: Path, case: dict, valid: bool
 ) -> None:
     entry = case["verified"][0]
-    uri, domain, issue = (
-        entry[key] for key in ("uri", "verified_domain", "issue_number")
-    )
     path = tmp_path / "list.json"
     path.write_bytes(
         (json.dumps({"legacy": [], "verified": [entry]}, indent=2) + "\n").encode()
     )
-    try:
-        canonical = verification.canonical_uri(uri, domain)
-        checked_issue = verification._positive_issue(str(issue))
-    except (ValueError, argparse.ArgumentTypeError):
-        accepted = False
-    else:
-        accepted = canonical == uri and type(issue) is int and checked_issue == issue
-    assert accepted is valid
     if not valid:
         with pytest.raises(ValueError):
             trusted_list.TrustedList.read(path)
         return
     trusted = trusted_list.TrustedList.read(path)
-    assert trusted.groups()[issue][0].model_dump() == entry
-    request = verification.Request(issue, domain, (uri,))
-    comment = verification._verified_comment(request, "a" * 64)
-    assert json.loads(comment.split("```json\n")[1].split("\n```")[0]) == [entry]
+    assert trusted.groups()[entry["issue_number"]][0].model_dump() == entry
 
 
 @pytest.mark.parametrize(
