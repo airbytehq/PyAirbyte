@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -191,40 +192,81 @@ def test_request_script_exports_canonical_uri_through_runpy() -> None:
     )
 
 
+_SHARED_CASES = json.loads(
+    Path(__file__)
+    .with_name("fixtures")
+    .joinpath("trusted_redirect_uri_validation_cases.json")
+    .read_text(encoding="utf-8")
+)
+
+
 @pytest.mark.parametrize(
-    ("uri", "domain", "valid"),
+    ("case", "valid"),
     [
-        ("https://app.example.com/OAuth/a-_.~", "example.com", True),
-        ("https://example.com/cb", "example.com", True),
-        ("https://example.com/cb/", "example.com", False),
-        ("https://example.com/cb//next", "example.com", False),
-        ("https://example.com/.../next", "example.com", False),
-        ("https://example.com/cb?", "example.com", False),
-        ("https://example.com:443/cb", "example.com", False),
-        ("https://example.com/cb", "com", False),
-        ("https://notexample.com/cb", "example.com", False),
-        ("https://127.0.0.1/cb", "127.0.0.1", False),
+        pytest.param(case, valid, id=case["id"])
+        for section, valid in (
+            ("valid_verified_entries", True),
+            ("invalid_verified_entries", False),
+        )
+        for case in _SHARED_CASES[section]
     ],
 )
 def test_request_and_trusted_reader_share_callback_rules(
-    tmp_path: Path, uri: str, domain: str, valid: bool
+    tmp_path: Path, case: dict, valid: bool
 ) -> None:
-    entry = {"uri": uri, "verified_domain": domain, "issue_number": 9_999_999}
+    entry = case["verified"][0]
+    uri, domain, issue = (
+        entry[key] for key in ("uri", "verified_domain", "issue_number")
+    )
     path = tmp_path / "list.json"
     path.write_bytes(
         (json.dumps({"legacy": [], "verified": [entry]}, indent=2) + "\n").encode()
     )
-    if valid:
-        assert verification.canonical_uri(uri, domain) == uri
-        assert (
-            trusted_list.TrustedList.read(path).groups()[9_999_999][0].model_dump()
-            == entry
-        )
+    try:
+        canonical = verification.canonical_uri(uri, domain)
+        checked_issue = verification._positive_issue(str(issue))
+    except (ValueError, argparse.ArgumentTypeError):
+        accepted = False
     else:
-        with pytest.raises(ValueError):
-            verification.canonical_uri(uri, domain)
+        accepted = canonical == uri and type(issue) is int and checked_issue == issue
+    assert accepted is valid
+    if not valid:
         with pytest.raises(ValueError):
             trusted_list.TrustedList.read(path)
+        return
+    trusted = trusted_list.TrustedList.read(path)
+    assert trusted.groups()[issue][0].model_dump() == entry
+    request = verification.Request(issue, domain, (uri,))
+    comment = verification._verified_comment(request, "a" * 64)
+    assert json.loads(comment.split("```json\n")[1].split("\n```")[0]) == [entry]
+
+
+@pytest.mark.parametrize(
+    ("case", "valid"),
+    [
+        pytest.param(case, valid, id=case["id"])
+        for section, valid in (
+            ("valid_grouped_lists", True),
+            ("invalid_grouped_lists", False),
+        )
+        for case in _SHARED_CASES[section]
+    ],
+)
+def test_recheck_uses_shared_grouped_contract(
+    tmp_path: Path, case: dict, valid: bool
+) -> None:
+    path = tmp_path / "list.json"
+    path.write_bytes(json.dumps({"legacy": [], "verified": case["verified"]}).encode())
+    groups = trusted_list.TrustedList.read(path).groups()
+    accepted = True
+    for issue, entries in groups.items():
+        try:
+            request = verification._listed_request(issue, entries)
+        except ValueError:
+            accepted = False
+        else:
+            assert request.uris == tuple(entry.uri for entry in entries)
+    assert accepted is valid
 
 
 @pytest.mark.parametrize(
