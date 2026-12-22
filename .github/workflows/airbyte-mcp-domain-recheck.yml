@@ -9,7 +9,7 @@ on:
       dry-run:
         description: Dry run. Report results without commenting, pushing branches, or opening pull requests.
         type: boolean
-        default: false
+        default: true
 
 permissions:
   contents: read
@@ -23,6 +23,7 @@ env:
   LIST_FILE: airbyte/mcp/_data/trusted_client_redirect_uris.json
   SCRIPT: ./source/scripts/airbyte_mcp_domain_verification.uv
   REPORT_SCRIPT: ./source/scripts/airbyte_mcp_domain_recheck.uv
+  CONTRACT_FIXTURE: tests/unit_tests/fixtures/trusted_redirect_uri_validation_cases.json
 
 jobs:
   recheck:
@@ -30,12 +31,15 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
+      actions: read
       contents: read
       issues: read
     outputs:
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      source-revision: ${{ steps.source.outputs.commit }}
     steps:
       - name: Check out verification script
+        id: source
         uses: actions/checkout@v6.0.1
         with:
           ref: ${{ github.event.repository.default_branch }}
@@ -47,7 +51,9 @@ jobs:
         with:
           ref: ${{ env.RELEASE_BRANCH }}
           path: rc
-          sparse-checkout: ${{ env.LIST_FILE }}
+          sparse-checkout: |
+            ${{ env.LIST_FILE }}
+            ${{ env.CONTRACT_FIXTURE }}
           sparse-checkout-cone-mode: false
           persist-credentials: false
 
@@ -56,6 +62,18 @@ jobs:
         with:
           version: "0.14.0"
           enable-cache: false
+
+      - name: Compare and check the redirect contract cases
+        id: contract
+        continue-on-error: true
+        run: |
+          mismatch=false
+          cmp "source/$CONTRACT_FIXTURE" "rc/$CONTRACT_FIXTURE" || mismatch=true
+          "$SCRIPT" check-contract --fixture "rc/$CONTRACT_FIXTURE" || mismatch=true
+          if [[ "$mismatch" == true ]]; then
+            echo '### Redirect contract fixture missing, changed, or disagrees with the verifier' >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
 
       - name: Find request issues in the trusted list
         run: |
@@ -80,6 +98,23 @@ jobs:
             fi
           done < "$RUNNER_TEMP/recheck-issues.txt"
 
+      - name: Fetch results from the previous scheduled recheck
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if previous=$(gh api --method GET \
+            "repos/$GITHUB_REPOSITORY/actions/workflows/airbyte-mcp-domain-recheck.yml/runs" \
+            -f event=schedule -f branch="$DEFAULT_BRANCH" -f status=completed -F per_page=1 \
+            --jq '.workflow_runs[0] // empty | [.id, .run_attempt] | @tsv') &&
+            [[ -n "$previous" ]]; then
+            read -r run_id attempt <<< "$previous"
+            if ! gh run download "$run_id" --repo "$GITHUB_REPOSITORY" \
+              --name "domain-recheck-results-$attempt" --dir "$RUNNER_TEMP/previous-recheck"; then
+              echo '::warning::Previous results unavailable; using the weekly rotation.'
+            fi
+          fi
+
       - name: Recheck redirects and determine actions
         id: check
         env:
@@ -87,6 +122,7 @@ jobs:
         run: |
           "$SCRIPT" recheck --list-file "rc/$LIST_FILE" \
             --comments-dir "$RUNNER_TEMP/recheck-comments" \
+            --previous-results-file "$RUNNER_TEMP/previous-recheck/recheck-results.json" \
             --results-file "$RUNNER_TEMP/recheck-results.json"
           {
             echo '### Domain recheck results'
@@ -108,19 +144,30 @@ jobs:
           name: domain-recheck-results-${{ github.run_attempt }}
           path: ${{ runner.temp }}/recheck-results.json
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 15
 
       - name: Flag incomplete rechecks
+        env:
+          CONTRACT_OUTCOME: ${{ steps.contract.outcome }}
         run: |
           if jq -e 'any(.results[]; .status == "error")' "$RUNNER_TEMP/recheck-results.json" > /dev/null; then
             echo "::error::One or more domain rechecks could not complete."
+            exit 1
+          fi
+          if [[ "$CONTRACT_OUTCOME" != success ]]; then
+            echo '::error::The shared redirect contract check failed; see the run summary.'
             exit 1
           fi
 
   report:
     name: Report and propose removals
     needs: recheck
-    if: "!cancelled() && inputs.dry-run != true && needs.recheck.outputs.artifact-id != ''"
+    if: >-
+      !cancelled() &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      inputs.dry-run != true &&
+      needs.recheck.outputs.artifact-id != '' &&
+      needs.recheck.outputs.source-revision != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -137,7 +184,7 @@ jobs:
       - name: Check out reporting scripts
         uses: actions/checkout@v6.0.1
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ needs.recheck.outputs.source-revision }}
           path: source
           persist-credentials: false
 
@@ -156,6 +203,7 @@ jobs:
           enable-cache: false
 
       - name: Validate results and prepare removal files
+        id: prepare
         env:
           GIT_AUTHOR_NAME: "github-actions[bot]"
           GIT_AUTHOR_EMAIL: "41898282+github-actions[bot]@users.noreply.github.com"
@@ -166,6 +214,7 @@ jobs:
             --results "$RUNNER_TEMP/recheck-results.json" --stage-dir "$RUNNER_TEMP/removals"
 
       - name: Report results and open draft removal pull requests
+        if: "!cancelled() && (steps.prepare.outcome == 'success' || steps.prepare.outcome == 'failure')"
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

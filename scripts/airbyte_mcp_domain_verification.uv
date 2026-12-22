@@ -495,7 +495,11 @@ def verify(request: Request) -> list[str]:
     try:
         return _verify_before(request, time.monotonic() + REQUEST_TIMEOUT)
     except _DeadlineExceededError:
-        return [f"Verification did not finish within {REQUEST_TIMEOUT} seconds."]
+        return _request_timeout_errors()
+
+
+def _request_timeout_errors() -> list[str]:
+    return [f"Verification did not finish within {REQUEST_TIMEOUT} seconds."]
 
 
 def _verify_before(request: Request, deadline: float) -> list[str]:
@@ -510,7 +514,13 @@ def _verify_before(request: Request, deadline: float) -> list[str]:
 
 
 def _recheck_failures(request: Request, deadline: float) -> list[str]:
-    errors = _verify_before(request, min(deadline, time.monotonic() + REQUEST_TIMEOUT))
+    request_deadline = time.monotonic() + REQUEST_TIMEOUT
+    try:
+        errors = _verify_before(request, min(deadline, request_deadline))
+    except _DeadlineExceededError:
+        if deadline <= request_deadline:
+            raise
+        errors = _request_timeout_errors()
     _remaining(deadline, RECHECK_TIMEOUT)
     return errors
 
@@ -631,7 +641,28 @@ def _recheck_action(
     return _RecheckResult(issue, "fail", "none", errors)
 
 
-def _recheck_list(list_file: Path, comments_dir: Path | None, results_file: Path) -> None:
+def _ordered_issues(issues: list[int], previous_file: Path | None, now: datetime) -> list[int]:
+    if not issues:
+        return issues
+    if previous_file is None or not previous_file.is_file():
+        completed = set()
+    else:
+        try:
+            previous = json.loads(previous_file.read_bytes())["results"]
+            completed = {row["issue"] for row in previous if row["status"] in {"pass", "fail"}}
+        except (KeyError, TypeError, ValueError, OSError):
+            completed = set()
+    offset = (now.date().toordinal() // 7) % len(issues)
+    rotated = issues[offset:] + issues[:offset]
+    return sorted(rotated, key=completed.__contains__)
+
+
+def _recheck_list(
+    list_file: Path,
+    comments_dir: Path | None,
+    results_file: Path,
+    previous_file: Path | None = None,
+) -> None:
     from airbyte_mcp_trusted_list import TrustedList, fingerprint  # noqa: PLC0415
 
     trusted = TrustedList.read(list_file)
@@ -645,7 +676,9 @@ def _recheck_list(list_file: Path, comments_dir: Path | None, results_file: Path
         _save_recheck_results(results_file, trusted.digest, results)
 
     _save_recheck_results(results_file, trusted.digest, results)
-    for issue, entries in trusted.groups().items():
+    groups = trusted.groups()
+    for issue in _ordered_issues(list(groups), previous_file, now):
+        entries = groups[issue]
         digest = fingerprint(entries)
         try:
             request = _listed_request(issue, entries)
@@ -694,6 +727,33 @@ def _save_recheck_results(path: Path, digest: str, results: dict[int, _RecheckRe
     temporary.replace(path)
 
 
+def _accepts_contract_entries(entries: list[object]) -> bool:
+    from airbyte_mcp_trusted_list import VerifiedEntry  # noqa: PLC0415
+
+    grouped: dict[int, list[VerifiedEntry]] = {}
+    try:
+        for data in entries:
+            entry = VerifiedEntry.model_validate(data)
+            if canonical_uri(entry.uri, entry.verified_domain) != entry.uri:
+                return False
+            grouped.setdefault(entry.issue_number, []).append(entry)
+        for issue, group in grouped.items():
+            _listed_request(issue, group)
+    except ValueError:
+        return False
+    return True
+
+
+def _check_contract(fixture: Path) -> None:
+    cases = json.loads(fixture.read_bytes())
+    for kind in ("verified_entries", "grouped_lists"):
+        for expected in (True, False):
+            section = f"{'valid' if expected else 'invalid'}_{kind}"
+            for case in cases[section]:
+                if _accepts_contract_entries(case["verified"]) != expected:
+                    raise ValueError(f"Redirect contract disagreement: {case['id']}.")
+
+
 def _run_request(args: argparse.Namespace) -> None:
     body = args.body_file.read_bytes()
     request, errors = check(body.decode("utf-8"), args.issue_number)
@@ -728,6 +788,9 @@ def main() -> None:
     recheck.add_argument("--list-file", required=True, type=Path)
     recheck.add_argument("--comments-dir", type=Path)
     recheck.add_argument("--results-file", required=True, type=Path)
+    recheck.add_argument("--previous-results-file", type=Path)
+    contract = commands.add_parser("check-contract", help="Check shared redirect validation cases.")
+    contract.add_argument("--fixture", required=True, type=Path)
     list_issues = commands.add_parser(
         "list-issues", help="Print the issue numbers in the trusted list."
     )
@@ -739,7 +802,11 @@ def main() -> None:
 
     try:
         if args.command == "recheck":
-            _recheck_list(args.list_file, args.comments_dir, args.results_file)
+            _recheck_list(
+                args.list_file, args.comments_dir, args.results_file, args.previous_results_file
+            )
+        elif args.command == "check-contract":
+            _check_contract(args.fixture)
         elif args.command == "list-issues":
             from airbyte_mcp_trusted_list import TrustedList  # noqa: PLC0415
 
@@ -751,7 +818,7 @@ def main() -> None:
             args.list_file.write_bytes(TrustedList.read(args.list_file).without_issue(args.issue))
         else:
             _run_request(args)
-    except ValueError as error:
+    except (ValueError, OSError) as error:
         parser.error(str(error))
 
 

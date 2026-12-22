@@ -6,10 +6,12 @@ from __future__ import annotations
 import importlib.machinery
 import importlib.util
 import json
+import subprocess
 import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
 SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
 LOADER = importlib.machinery.SourceFileLoader(
@@ -24,6 +26,68 @@ with pytest.MonkeyPatch.context() as import_path:
     import_path.syspath_prepend(str(SCRIPTS))
     import_path.setitem(sys.modules, SPEC.name, reporter)
     LOADER.exec_module(reporter)
+
+
+def test_prepare_attempts_every_removal_before_failing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    path = tmp_path / "list.json"
+    path.write_text(json.dumps({"legacy": ["https://example.com/cb"], "verified": []}))
+    rows = [
+        reporter._Result(
+            issue=issue,
+            status="fail",
+            action="propose-removal",
+            errors=["Failed"],
+            previous_errors=["Failed last week"],
+            fingerprint="a" * 64,
+        )
+        for issue in (123, 124)
+    ]
+    results = reporter._Results(list_sha256="a" * 64, results=rows)
+
+    def prepare(issue: int, _trusted: object, stage: Path, *_args: str) -> None:
+        if issue == 123:
+            raise subprocess.CalledProcessError(1, "git")
+        (stage / f"{issue}.commit").write_text("abc")
+
+    monkeypatch.setattr(reporter, "_prepare_removal", prepare)
+    with pytest.raises(SystemExit) as error:
+        reporter._prepare(
+            results, reporter.TrustedList.read(path), tmp_path, "list.json", "rc"
+        )
+    assert error.value.code == 1
+    assert "#123" in capsys.readouterr().out
+    assert not (tmp_path / "123.commit").exists()
+    assert (tmp_path / "124.commit").read_text() == "abc"
+
+
+def test_workflow_flags_fixture_mismatch_after_saving_rechecks() -> None:
+    workflow = yaml.safe_load(
+        (
+            SCRIPTS.parent / ".github/workflows/airbyte-mcp-domain-recheck.yml"
+        ).read_text()
+    )
+    jobs = workflow["jobs"]
+    steps = jobs["recheck"]["steps"]
+    positions = {step["name"]: index for index, step in enumerate(steps)}
+    compare = positions["Compare and check the redirect contract cases"]
+    verify = positions["Recheck redirects and determine actions"]
+    upload = positions["Upload recheck results"]
+    flag = positions["Flag incomplete rechecks"]
+    assert compare < verify < upload < flag
+    assert steps[compare]["continue-on-error"] is True
+    assert "steps.contract.outcome" in steps[flag]["env"]["CONTRACT_OUTCOME"]
+    assert '[[ "$CONTRACT_OUTCOME" != success ]]' in steps[flag]["run"]
+    assert "!cancelled()" in jobs["report"]["if"]
+    assert (
+        "github.ref == format('refs/heads/{0}', github.event.repository.default_branch)"
+        in jobs["report"]["if"]
+    )
+    assert jobs["report"]["steps"][-1]["if"].endswith(
+        "steps.prepare.outcome == 'failure')"
+    )
+    assert workflow[True]["workflow_dispatch"]["inputs"]["dry-run"]["default"] is True
 
 
 @pytest.mark.parametrize(

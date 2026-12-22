@@ -781,13 +781,13 @@ def test_recheck_checks_each_listed_issue_and_retries_failures(
 
     outcomes = json.loads(results_file.read_text(encoding="utf-8"))["results"]
     assert delays == [30]
-    assert checked == [
+    assert sorted(checked) == sorted([
         "good.example.com",
         "bad.example.com",
         "good.example.com",
         "good.example.com",
         "bad.example.com",
-    ]
+    ])
     groups = trusted_list.TrustedList.read(trusted_file).groups()
     outcomes.sort(key=lambda result: result["issue"])
     assert outcomes == [
@@ -822,7 +822,7 @@ def test_recheck_isolates_missing_issue_history(
     verification._recheck_list(trusted_file, tmp_path, results_file)
 
     results = json.loads(results_file.read_bytes())["results"]
-    assert [(row["issue"], row["status"], row["action"]) for row in results] == [
+    assert sorted((row["issue"], row["status"], row["action"]) for row in results) == [
         (123, "error", "none"),
         (124, "pass", "none"),
     ]
@@ -852,11 +852,122 @@ def test_recheck_surfaces_invalid_group_without_counting_it_as_failure(
     verification._recheck_list(trusted_file, None, results_file)
 
     assert checked == [124]
-    error, passing = json.loads(results_file.read_bytes())["results"]
+    error, passing = sorted(
+        json.loads(results_file.read_bytes())["results"], key=lambda row: row["issue"]
+    )
     assert (error["issue"], error["status"], error["action"]) == (123, "error", "none")
     assert error["errors"] == ["Each issue must use one valid verification domain."]
     assert error["previous_errors"] == []
     assert passing["status"] == "pass"
+
+
+def test_recheck_keeps_same_domain_issues_independent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "trusted.json"
+    verified = [
+        {
+            "uri": f"https://host{issue}-{host}.example.com/cb",
+            "verified_domain": "example.com",
+            "issue_number": issue,
+        }
+        for issue in (11, 12, 13)
+        for host in range(4)
+    ]
+    path.write_bytes(json.dumps({"legacy": [], "verified": verified}).encode())
+    output = tmp_path / "results.json"
+    monkeypatch.setattr(
+        verification,
+        "_verify_before",
+        lambda request, _: [] if len(request.uris) == 4 else ["Wrong group"],
+    )
+    verification._recheck_list(path, None, output)
+    assert sorted(
+        (row["issue"], row["status"])
+        for row in json.loads(output.read_bytes())["results"]
+    ) == [(11, "pass"), (12, "pass"), (13, "pass")]
+    remaining = json.loads(trusted_list.TrustedList.read(path).without_issue(12))
+    assert remaining["verified"] == [
+        row for row in verified if row["issue_number"] != 12
+    ]
+
+
+def test_recheck_orders_unfinished_before_completed_and_rotates(tmp_path: Path) -> None:
+    previous = tmp_path / "previous.json"
+    previous.write_text(
+        json.dumps({
+            "results": [{"issue": 2, "status": "pass"}, {"issue": 3, "status": "error"}]
+        })
+    )
+    now = datetime(2026, 12, 21, tzinfo=timezone.utc)
+    issues = [1, 2, 3, 4]
+    assert verification._ordered_issues(issues, previous, now)[-1] == 2
+    assert verification._ordered_issues(
+        issues, previous, now
+    ) != verification._ordered_issues(issues, previous, now + timedelta(weeks=1))
+
+
+def test_shared_redirect_contract_command(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.syspath_prepend(str(SCRIPT_FILE.parent))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [str(SCRIPT_FILE), "check-contract", "--fixture", str(_SHARED_CASES_PATH)],
+    )
+    verification.main()
+    bad_fixture = tmp_path / "bad.json"
+    wrong = {
+        **_SHARED_CASES,
+        "valid_grouped_lists": [_SHARED_CASES["invalid_grouped_lists"][0]],
+    }
+    bad_fixture.write_text(json.dumps(wrong))
+    sys.argv[-1] = str(bad_fixture)
+    with pytest.raises(SystemExit) as error:
+        verification.main()
+    assert error.value.code == 2
+
+
+def test_recheck_request_timeouts_advance_failure_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "trusted.json"
+    path.write_bytes(
+        json.dumps({"legacy": [], "verified": SAMPLE_VERIFIED[:1]}).encode()
+    )
+    output = tmp_path / "results.json"
+    comments = tmp_path / "123.json"
+    comments.write_text("[[]]")
+    clock = [0.0]
+
+    def verify(_request: verification.Request, deadline: float) -> list[str]:
+        clock[0] = deadline
+        raise verification._DeadlineExceededError()
+
+    def sleep(delay: float) -> None:
+        clock[0] += delay
+
+    monkeypatch.setattr(verification.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(verification.time, "sleep", sleep)
+    monkeypatch.setattr(verification, "_verify_before", verify)
+    verification._recheck_list(path, tmp_path, output)
+    first = json.loads(output.read_bytes())["results"][0]
+    assert (first["status"], first["action"]) == ("fail", "warn")
+    prior = _recheck_comment(
+        verification.RECHECK_FAILED,
+        datetime.now(tz=timezone.utc) - timedelta(days=7),
+        1,
+        digest=first["fingerprint"],
+    )
+    comments.write_text(json.dumps([[prior]]))
+    verification._recheck_list(path, tmp_path, output)
+    second = json.loads(output.read_bytes())["results"][0]
+    assert (second["status"], second["action"]) == ("fail", "propose-removal")
+    monkeypatch.setattr(verification, "RECHECK_TIMEOUT", 1)
+    verification._recheck_list(path, tmp_path, output)
+    exhausted = json.loads(output.read_bytes())["results"][0]
+    assert (exhausted["status"], exhausted["action"]) == ("error", "none")
 
 
 @pytest.mark.parametrize(

@@ -13,6 +13,7 @@ import json
 import os
 import subprocess
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Literal
 
 from airbyte_mcp_trusted_list import TrustedList, fingerprint
@@ -67,47 +68,61 @@ def _load_results(path: Path, trusted: TrustedList) -> _Results:
     return results
 
 
-def _prepare(results: _Results, trusted: TrustedList, directory: Path) -> None:
+def _prepare(
+    results: _Results, trusted: TrustedList, directory: Path, relative_path: str, base: str
+) -> None:
     directory.mkdir(exist_ok=True)
+    failed = False
     for row in results.results:
-        if row.action == "propose-removal":
-            replacement = trusted.without_issue(row.issue)
-            path = directory / f"{row.issue}.json"
-            path.write_bytes(replacement)
-            remaining = TrustedList.read(path).document
-            expected = [
-                entry for entry in trusted.document.verified if entry.issue_number != row.issue
-            ]
-            if (
-                remaining.legacy != trusted.document.legacy
-                or remaining.verified != expected
-                or replacement == trusted.snapshot
-            ):
-                raise ValueError("The removal would change entries outside the proposed issue.")
+        if row.action != "propose-removal":
+            continue
+        try:
+            _prepare_removal(row.issue, trusted, directory, relative_path, base)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            print(f"::error::Could not prepare a removal for issue #{row.issue}.")
+            failed = True
+    if failed:
+        raise SystemExit(1)
 
 
-def _prepare_commits(list_file: Path, directory: Path, base: str) -> None:
+def _prepare_removal(
+    issue: int, trusted: TrustedList, directory: Path, relative_path: str, base: str
+) -> None:
+    replacement = trusted.without_issue(issue)
+    path = directory / f"{issue}.json"
+    path.write_bytes(replacement)
+    remaining = TrustedList.read(path).document
+    expected = [entry for entry in trusted.document.verified if entry.issue_number != issue]
+    if (
+        remaining.legacy != trusted.document.legacy
+        or remaining.verified != expected
+        or replacement == trusted.snapshot
+    ):
+        raise ValueError("The removal would change entries outside the proposed issue.")
+
     base_ref = f"refs/remotes/origin/{base}"
-    relative_path = str(list_file.relative_to("rc"))
-    for replacement in directory.glob("*.json"):
-        issue = replacement.stem
-        _git("switch", "--detach", base_ref)
-        remote_ref = f"refs/remotes/origin/airbyte-mcp-domain-removal/{issue}"
-        if _git("for-each-ref", "--format=%(refname)", remote_ref) == remote_ref:
-            _git("merge", "-s", "ours", "--no-edit", remote_ref)
-        list_file.write_bytes(replacement.read_bytes())
-        _git("add", "--", relative_path)
-        _git("commit", "-m", f"Remove trusted MCP redirect URLs for issue #{issue}")
-        commit = _git("rev-parse", "HEAD")
-        if _git("diff", "--name-only", base_ref, commit) != relative_path:
-            raise ValueError("The removal commit must change only the trusted list.")
-        replacement.with_suffix(".commit").write_text(commit, encoding="utf-8")
-    _git("switch", "--detach", base_ref)
+    remote_ref = f"refs/remotes/origin/airbyte-mcp-domain-removal/{issue}"
+    parents = ["-p", base_ref]
+    if _git("for-each-ref", "--format=%(refname)", remote_ref) == remote_ref:
+        parents.extend(("-p", remote_ref))
+    with TemporaryDirectory() as temporary:
+        env = {**os.environ, "GIT_INDEX_FILE": str(Path(temporary) / "index")}
+        _git("read-tree", base_ref, env=env)
+        mode, _, _ = _git("ls-tree", base_ref, "--", relative_path).split(maxsplit=2)
+        blob = _git("hash-object", "-w", "--", str(path.resolve()))
+        _git("update-index", "--cacheinfo", f"{mode},{blob},{relative_path}", env=env)
+        tree = _git("write-tree", env=env)
+    commit = _git(
+        "commit-tree", tree, *parents, "-m", f"Remove trusted redirects for issue #{issue}"
+    )
+    if _git("diff", "--name-only", base_ref, commit) != relative_path:
+        raise ValueError("The removal commit must change only the trusted list.")
+    path.with_suffix(".commit").write_text(commit, encoding="utf-8")
 
 
-def _run(*command: str, body: str | None = None) -> str:
+def _run(*command: str, body: str | None = None, env: dict[str, str] | None = None) -> str:
     return subprocess.run(
-        command, input=body, text=True, capture_output=True, check=True
+        command, input=body, text=True, capture_output=True, check=True, env=env
     ).stdout.strip()
 
 
@@ -115,8 +130,8 @@ def _gh(*args: str, body: str | None = None) -> str:
     return _run("gh", *args, "--repo", os.environ["GITHUB_REPOSITORY"], body=body)
 
 
-def _git(*args: str) -> str:
-    return _run("git", "-C", "rc", *args)
+def _git(*args: str, env: dict[str, str] | None = None) -> str:
+    return _run("git", "-C", "rc", *args, env=env)
 
 
 def _bullets(errors: list[str]) -> str:
@@ -221,8 +236,9 @@ def main() -> None:
     results = _load_results(args.results, trusted)
     base = os.environ["RELEASE_BRANCH"]
     if args.command == "prepare":
-        _prepare(results, trusted, args.stage_dir)
-        _prepare_commits(args.list_file, args.stage_dir, base)
+        _prepare(
+            results, trusted, args.stage_dir, args.list_file.relative_to("rc").as_posix(), base
+        )
         return
     failed = False
     for row in results.results:
