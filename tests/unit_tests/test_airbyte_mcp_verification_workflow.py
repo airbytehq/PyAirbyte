@@ -335,3 +335,58 @@ def test_verification_label_requires_posted_evidence() -> None:
         1,
     )[1]
     assert stale.index("--remove-label") < stale.index("--add-label")
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux" or shutil.which("jq") is None,
+    reason="Requires Linux and jq",
+)
+@pytest.mark.parametrize("change", ["body", "state", "label"])
+@pytest.mark.parametrize("timing", ["before", "after"])
+def test_label_guard_rechecks_current_request_on_both_sides_of_write(
+    change: str,
+    timing: str,
+) -> None:
+    workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    label = workflow["jobs"]["report"]["steps"][-1]
+    assert (
+        label["if"]
+        == "steps.post.outcome == 'success' && needs.check.outputs.result == 'verified'"
+    )
+    mock = r"""
+    write_happened=false
+    timeout() {
+      if [[ "${*: -1}" == "$VERIFIED_LABEL" ]]; then
+        echo "${*: -2:1}"
+        write_happened=true
+      elif [[ "$TIMING" == before || "$write_happened" == true ]]; then
+        case "$CHANGE" in
+          body) echo '{"state":"open","body":"changed","labels":[{"name":"request"}]}' ;;
+          state) echo '{"state":"closed","body":"","labels":[{"name":"request"}]}' ;;
+          label) echo '{"state":"open","body":"","labels":[]}' ;;
+        esac
+      else
+        echo '{"state":"open","body":"","labels":[{"name":"request"}]}'
+      fi
+    }
+    """
+    result = subprocess.run(
+        ["bash", "-eo", "pipefail", "-c", mock + label["run"]],
+        env={
+            **os.environ,
+            "TIMING": timing,
+            "CHANGE": change,
+            "GITHUB_REPOSITORY": "example/test",
+            "ISSUE_NUMBER": "1",
+            "REQUEST_LABEL": "request",
+            "VERIFIED_LABEL": "verified",
+            "CHECKED_HASH": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=10,
+    )
+    assert result.stdout.splitlines() == (
+        ["--remove-label"] if timing == "before" else ["--add-label", "--remove-label"]
+    )

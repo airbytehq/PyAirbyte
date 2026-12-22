@@ -376,7 +376,9 @@ jobs:
         run: |
           current_hash() {
             timeout --kill-after=1s 15s gh api "repos/$GITHUB_REPOSITORY/issues/$ISSUE_NUMBER" \
-              | jq -jr '.body // ""' | sha256sum | cut -d' ' -f1
+              | jq -jer --arg request_label "$REQUEST_LABEL" \
+                'select(.state == "open" and any(.labels[]; .name == $request_label)) | .body // ""' \
+              | sha256sum | cut -d' ' -f1
           }
           if ! fresh_hash=$(current_hash) || [[ "$fresh_hash" != "$CHECKED_HASH" ]]; then
             timeout --kill-after=1s 30s gh issue edit "$ISSUE_NUMBER" --repo "$GITHUB_REPOSITORY" --remove-label "$VERIFIED_LABEL"
