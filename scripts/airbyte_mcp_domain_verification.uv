@@ -9,13 +9,17 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import ipaddress
+import json
 import os
 import re
 import socket
 import ssl
+import sys
 import time
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -34,6 +38,7 @@ MAX_URIS = 10
 MAX_HOSTS = 5
 MAX_URI_LENGTH = 2048
 MAX_HOST_LENGTH = 253
+LIST_ENTRY_FIELDS = 3
 PUBLIC_RESOLVERS = ("1.1.1.1", "8.8.8.8")
 MAX_NAMESERVERS = 8
 MAX_NAMESERVER_IPV4 = 2
@@ -44,6 +49,10 @@ DNS_ATTEMPTS = 2
 TLS_TIMEOUT = 5
 HTTPS_PORT = 443
 REQUEST_TIMEOUT = 90
+RECHECK_RETRY_DELAY = 30
+REMOVAL_DELAY = timedelta(days=6)
+RECHECK_FAILED = "<!-- airbyte-mcp-recheck: failed -->"
+RECHECK_PASSED = "<!-- airbyte-mcp-recheck: passed -->"
 CERTIFICATE_EXPIRED = 10
 CERTIFICATE_HOSTNAME_MISMATCH = 62
 
@@ -505,6 +514,162 @@ def _write_result(result: str, comment: str, comment_file: Path) -> None:
             output_file.write(f"result={result}\n")
 
 
+@dataclass(frozen=True)
+class _ListEntry:
+    pattern: str
+    domain: str | None = None
+    issue: int | None = None
+
+
+def _parse_list_entry(line: str, line_number: int) -> _ListEntry | None:
+    fields = line.split()
+    if not fields or fields[0].startswith("#"):
+        return None
+    if len(fields) == 1:
+        return _ListEntry(fields[0])
+    if len(fields) != LIST_ENTRY_FIELDS or not re.fullmatch(r"[1-9][0-9]*", fields[2]):
+        raise ValueError(
+            f"Trusted list line {line_number}: expected a URL, domain, and issue number."
+        )
+    uri, domain, issue = fields
+    if not _is_hostname(domain):
+        raise ValueError(f"Trusted list line {line_number}: invalid verification domain.")
+    try:
+        canonical = canonical_uri(uri, domain)
+    except ValueError as error:
+        raise ValueError(f"Trusted list line {line_number}: {error}") from error
+    return _ListEntry(canonical, domain, int(issue))
+
+
+@dataclass(frozen=True)
+class _TrustedList:
+    snapshot: bytes
+    lines: tuple[str, ...]
+    entries: tuple[_ListEntry | None, ...]
+
+    @classmethod
+    def read(cls, file: Path) -> _TrustedList:
+        snapshot = file.read_bytes()
+        lines = tuple(snapshot.decode().splitlines(keepends=True))
+        entries = tuple(
+            _parse_list_entry(line, number) for number, line in enumerate(lines, start=1)
+        )
+        return cls(snapshot, lines, entries)
+
+    def remove_issue(self, file: Path, issue: int) -> None:
+        remaining = [
+            line
+            for line, entry in zip(self.lines, self.entries, strict=True)
+            if entry is None or entry.issue != issue
+        ]
+        if len(remaining) != len(self.lines):
+            file.write_bytes("".join(remaining).encode())
+
+
+def _listed_requests(entries: tuple[_ListEntry | None, ...]) -> list[Request]:
+    groups: dict[int, Request] = {}
+    for entry in entries:
+        if entry is None or entry.domain is None or entry.issue is None:
+            continue
+        issue = entry.issue
+        previous = groups.get(issue, Request(issue, entry.domain, ()))
+        if previous.domain != entry.domain:
+            raise ValueError(f"Trusted list issue {issue}: each issue must use one domain.")
+        request = Request(
+            issue, entry.domain, tuple(dict.fromkeys((*previous.uris, entry.pattern)))
+        )
+        if len(request.uris) > MAX_URIS or len(request.hosts) > MAX_HOSTS:
+            raise ValueError(
+                f"Trusted list issue {issue}: this issue exceeds the URI or host limit."
+            )
+        groups[issue] = request
+    return list(groups.values())
+
+
+@dataclass(frozen=True)
+class _RecheckState:
+    failed: bool
+    created_at: datetime
+    comment_id: int
+    errors: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class _RecheckResult:
+    issue: int
+    status: str
+    action: str
+    errors: list[str]
+    previous_errors: tuple[str, ...] = ()
+
+
+def _previous_recheck(comments_file: Path) -> _RecheckState | None:
+    newest = None
+    pages = json.loads(comments_file.read_text(encoding="utf-8"))
+    for page in pages:
+        for comment in page:
+            user = comment["user"]
+            if user["login"] != "github-actions[bot]" or user["type"] != "Bot":
+                continue
+            lines = comment["body"].strip().splitlines()
+            if not lines or lines[-1] not in {RECHECK_FAILED, RECHECK_PASSED}:
+                continue
+            state = _RecheckState(
+                failed=lines[-1] == RECHECK_FAILED,
+                created_at=datetime.fromisoformat(comment["created_at"].replace("Z", "+00:00")),
+                comment_id=comment["id"],
+                errors=tuple(line[2:] for line in lines if line.startswith("- ")),
+            )
+            if newest is None or (state.created_at, state.comment_id) > (
+                newest.created_at,
+                newest.comment_id,
+            ):
+                newest = state
+    return newest
+
+
+def _recheck_action(
+    issue: int, errors: list[str], previous: _RecheckState | None, now: datetime
+) -> _RecheckResult:
+    failed_before = previous is not None and previous.failed
+    if not errors:
+        return _RecheckResult(issue, "pass", "recover" if failed_before else "none", errors)
+    if previous is None or not previous.failed:
+        return _RecheckResult(issue, "fail", "warn", errors)
+    if now - previous.created_at >= REMOVAL_DELAY:
+        return _RecheckResult(issue, "fail", "propose-removal", errors, previous.errors)
+    return _RecheckResult(issue, "fail", "none", errors)
+
+
+def _recheck_list(list_file: Path, comments_dir: Path | None, results_file: Path) -> None:
+    trusted = _TrustedList.read(list_file)
+    results = []
+    now = datetime.now(tz=timezone.utc)
+    for request in _listed_requests(trusted.entries):
+        previous = (
+            _previous_recheck(comments_dir / f"{request.issue}.json") if comments_dir else None
+        )
+        if errors := verify(request):
+            time.sleep(RECHECK_RETRY_DELAY)
+            errors = verify(request)
+        results.append(asdict(_recheck_action(request.issue, errors, previous, now)))
+    payload = {"list_sha256": hashlib.sha256(trusted.snapshot).hexdigest(), "results": results}
+    results_file.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+
+def _run_request(args: argparse.Namespace) -> None:
+    with args.body_file.open(encoding="utf-8", newline="") as body_file:
+        request, errors = check(body_file.read(), args.issue_number)
+    if request is None:
+        _write_result("invalid", invalid_comment(errors), args.comment_file)
+    elif args.command == "check":
+        _write_result("pending", pending_comment(request), args.comment_file)
+    elif failures := verify(request):
+        _write_result("not-verified", _not_verified_comment(failures), args.comment_file)
+    else:
+        _write_result("verified", _verified_comment(request), args.comment_file)
+
+
 def main() -> None:
     """Handle the command-line request."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -517,18 +682,32 @@ def main() -> None:
         request_parser.add_argument("--issue-number", required=True, type=_positive_issue)
         request_parser.add_argument("--body-file", required=True, type=Path)
         request_parser.add_argument("--comment-file", required=True, type=Path)
+
+    recheck = commands.add_parser("recheck", help="Recheck listed redirects.")
+    recheck.add_argument("--list-file", required=True, type=Path)
+    recheck.add_argument("--comments-dir", type=Path)
+    recheck.add_argument("--results-file", required=True, type=Path)
+    list_issues = commands.add_parser(
+        "list-issues", help="Print the issue numbers in the trusted list."
+    )
+    list_issues.add_argument("--list-file", required=True, type=Path)
+    remove = commands.add_parser("remove", help="Remove only the entries for one issue.")
+    remove.add_argument("--list-file", required=True, type=Path)
+    remove.add_argument("--issue", required=True, type=_positive_issue)
     args = parser.parse_args()
 
-    with args.body_file.open(encoding="utf-8", newline="") as body_file:
-        request, errors = check(body_file.read(), args.issue_number)
-    if request is None:
-        _write_result("invalid", invalid_comment(errors), args.comment_file)
-    elif args.command == "check":
-        _write_result("pending", pending_comment(request), args.comment_file)
-    elif failures := verify(request):
-        _write_result("not-verified", _not_verified_comment(failures), args.comment_file)
-    else:
-        _write_result("verified", _verified_comment(request), args.comment_file)
+    try:
+        if args.command == "recheck":
+            _recheck_list(args.list_file, args.comments_dir, args.results_file)
+        elif args.command == "list-issues":
+            for request in _listed_requests(_TrustedList.read(args.list_file).entries):
+                sys.stdout.write(f"{request.issue}\n")
+        elif args.command == "remove":
+            _TrustedList.read(args.list_file).remove_issue(args.list_file, args.issue)
+        else:
+            _run_request(args)
+    except ValueError as error:
+        parser.error(str(error))
 
 
 if __name__ == "__main__":

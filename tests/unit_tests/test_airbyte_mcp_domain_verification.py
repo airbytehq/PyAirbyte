@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import importlib.machinery
 import importlib.util
+import json
 import ssl
 import sys
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -461,3 +463,199 @@ def test_verify_stops_before_host_lookup_on_txt_failure(
         else "TXT record not found"
     )
     assert verification.verify(request_data) == [expected]
+
+
+SAMPLE_LIST = (
+    "# Existing entries\n"
+    "https://*.legacy.test/callback\n"
+    "\n"
+    "# Verified entries\n"
+    "https://good.example.com/cb example.com 123\n"
+    "https://bad.example.com/cb example.com 123\n"
+    "https://good.example.com/other example.com 124\n"
+)
+
+
+def _recheck_comment(
+    marker: str,
+    created_at: datetime,
+    comment_id: int,
+    login: str = "github-actions[bot]",
+) -> dict[str, object]:
+    return {
+        "id": comment_id,
+        "created_at": created_at.isoformat().replace("+00:00", "Z"),
+        "user": {
+            "login": login,
+            "type": "Bot" if login == "github-actions[bot]" else "User",
+        },
+        "body": f"Latest check\n\n- Prior DNS failure\n\n{marker}",
+    }
+
+
+def test_recheck_checks_each_listed_issue_and_retries_failures(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    trusted_file = tmp_path / "trusted.txt"
+    trusted_file.write_text(SAMPLE_LIST, encoding="utf-8")
+    results_file = tmp_path / "results.json"
+    comments_dir = tmp_path / "comments"
+    comments_dir.mkdir()
+    now = datetime.now(tz=timezone.utc)
+    prior_comment = _recheck_comment(
+        verification.RECHECK_FAILED, now - timedelta(days=7), 1
+    )
+    (comments_dir / "123.json").write_text(
+        json.dumps([[prior_comment]]), encoding="utf-8"
+    )
+    (comments_dir / "124.json").write_text("[[]]", encoding="utf-8")
+    checked: list[str] = []
+    delays: list[int] = []
+    monkeypatch.setattr(verification, "_txt_errors", lambda *_: [])
+    monkeypatch.setattr(verification.time, "sleep", delays.append)
+
+    def host_error(host: str, *_args: object) -> str | None:
+        checked.append(host)
+        return "TLS failed" if host == "bad.example.com" else None
+
+    monkeypatch.setattr(verification, "_host_error", host_error)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            str(SCRIPT_FILE),
+            "recheck",
+            "--list-file",
+            str(trusted_file),
+            "--comments-dir",
+            str(comments_dir),
+            "--results-file",
+            str(results_file),
+        ],
+    )
+
+    verification.main()
+
+    outcomes = json.loads(results_file.read_text(encoding="utf-8"))["results"]
+    assert delays == [30]
+    assert checked == [
+        "good.example.com",
+        "bad.example.com",
+        "good.example.com",
+        "bad.example.com",
+        "good.example.com",
+    ]
+    assert outcomes == [
+        {
+            "issue": 123,
+            "status": "fail",
+            "action": "propose-removal",
+            "errors": ["TLS failed"],
+            "previous_errors": ["Prior DNS failure"],
+        },
+        {
+            "issue": 124,
+            "status": "pass",
+            "action": "none",
+            "errors": [],
+            "previous_errors": [],
+        },
+    ]
+
+
+@pytest.mark.parametrize(
+    ("failed_now", "days_ago", "expected_action"),
+    [
+        (False, None, "none"),
+        (True, None, "warn"),
+        (True, 6, "propose-removal"),
+        (True, 5, "none"),
+        (False, 5, "recover"),
+    ],
+)
+def test_recheck_state_matrix(
+    failed_now: bool, days_ago: int | None, expected_action: str
+) -> None:
+    now = datetime(2026, 12, 21, 14, tzinfo=timezone.utc)
+    previous = (
+        None
+        if days_ago is None
+        else verification._RecheckState(
+            True, now - timedelta(days=days_ago), 42, ("Prior failure",)
+        )
+    )
+    errors = ["Current failure"] if failed_now else []
+    assert (
+        verification._recheck_action(123, errors, previous, now).action
+        == expected_action
+    )
+
+
+def test_only_newest_bot_recheck_comment_controls_state(tmp_path: Path) -> None:
+    time_now = datetime(2026, 12, 21, 14, tzinfo=timezone.utc)
+    failure = _recheck_comment(
+        verification.RECHECK_FAILED, time_now - timedelta(days=7), 1
+    )
+    recovery = _recheck_comment(
+        verification.RECHECK_PASSED, time_now - timedelta(days=1), 2
+    )
+    forged = _recheck_comment(
+        verification.RECHECK_FAILED, time_now, 3, login="requester"
+    )
+    comments_file = tmp_path / "123.json"
+    comments_file.write_text(
+        json.dumps([[failure], [forged, recovery]]), encoding="utf-8"
+    )
+
+    previous = verification._previous_recheck(comments_file)
+
+    assert previous is not None
+    assert not previous.failed
+    assert previous.comment_id == 2
+    assert (
+        verification._recheck_action(123, ["New failure"], previous, time_now).action
+        == "warn"
+    )
+
+
+def test_remove_deletes_only_target_issue_lines(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    trusted_file = tmp_path / "trusted.txt"
+    original = SAMPLE_LIST.rstrip("\n").replace("\n", "\r\n")
+    trusted_file.write_bytes(original.encode())
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            str(SCRIPT_FILE),
+            "remove",
+            "--list-file",
+            str(trusted_file),
+            "--issue",
+            "123",
+        ],
+    )
+
+    verification.main()
+
+    expected = "".join(
+        line
+        for line in original.splitlines(keepends=True)
+        if not line.endswith(" 123\r\n")
+    )
+    assert trusted_file.read_bytes() == expected.encode()
+
+
+def test_list_issues_skips_legacy_entries_and_duplicates(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    trusted_file = tmp_path / "trusted.txt"
+    trusted_file.write_text(SAMPLE_LIST, encoding="utf-8")
+    monkeypatch.setattr(
+        sys, "argv", [str(SCRIPT_FILE), "list-issues", "--list-file", str(trusted_file)]
+    )
+
+    verification.main()
+
+    assert capsys.readouterr().out == "123\n124\n"
