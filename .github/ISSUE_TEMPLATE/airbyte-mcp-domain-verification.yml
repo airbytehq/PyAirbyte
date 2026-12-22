@@ -22,14 +22,18 @@ body:
     id: domain
     attributes:
       label: Domain to verify
-      description: Enter a lowercase hostname without a scheme or path.
+      description: Enter the domain you control and can add a DNS TXT record to. Use lowercase letters and omit the protocol, port and path.
+      placeholder: example.com
     validations:
       required: true
   - type: textarea
     id: redirect-uris
     attributes:
       label: Redirect URIs
-      description: Enter one exact HTTPS callback URL per line, with a path and without a port, query, or wildcard.
+      description: Enter one exact HTTPS callback URL per line. Do not separate URLs with commas. Each URL must include a callback path. Wildcards, query strings, fragments and explicit ports are unsupported.
+      placeholder: |
+        https://app.example.com/oauth/callback
+        https://api.example.com/mcp/oauth/callback
     validations:
       required: true
   - type: input
@@ -43,6 +47,4 @@ body:
     id: company-links
     attributes:
       label: Company links
-      description: Include at least one HTTPS URL for your company.
-    validations:
-      required: true
+      description: Optionally include HTTPS URLs that help explain the relationship between your company and the app.

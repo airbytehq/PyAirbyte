@@ -5,18 +5,29 @@ from __future__ import annotations
 
 import importlib.machinery
 import importlib.util
+import hashlib
+import json
 import ssl
 import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
 
-import dns.exception
-import dns.flags
-import dns.message
-import dns.name
-import dns.rrset
 import pytest
+
+try:
+    import dns.exception
+    import dns.flags
+    import dns.message
+    import dns.name
+    import dns.rrset
+except ModuleNotFoundError:
+    if sys.version_info >= (3, 11):
+        raise
+    pytest.skip(
+        "The verification script requires Python 3.11 or newer.",
+        allow_module_level=True,
+    )
 
 SCRIPT_FILE = (
     Path(__file__).resolve().parents[2]
@@ -68,6 +79,20 @@ def test_missing_section() -> None:
     assert errors[0].startswith("**Redirect URIs:**")
 
 
+def test_comma_separated_redirect_uris_report_line_number() -> None:
+    fields = {
+        **VALID_FORM,
+        "Redirect URIs": "https://example.com/cb\nhttps://example.com/a, https://example.com/b",
+    }
+
+    request, errors = verification.check(_body(fields), 123)
+
+    assert request is None
+    assert errors == [
+        "**Redirect URIs (line 2):** Enter one URL per line, without commas."
+    ]
+
+
 @pytest.mark.parametrize("value", ["", "   ", "_No response_"])
 def test_required_field_has_no_response(value: str) -> None:
     request, errors = verification.check(
@@ -82,7 +107,47 @@ def test_blank_issue() -> None:
     request, errors = verification.check("", 123)
 
     assert request is None
-    assert len(errors) == len(VALID_FORM)
+    assert len(errors) == len(verification.FORM_FIELDS)
+
+
+@pytest.mark.parametrize("company_links", [None, "", "_No response_"])
+def test_company_links_are_optional(company_links: str | None) -> None:
+    fields = {
+        label: value for label, value in VALID_FORM.items() if label != "Company links"
+    }
+    if company_links is not None:
+        fields["Company links"] = company_links
+
+    request, errors = verification.check(_body(fields), 123)
+
+    assert request is not None
+    assert not errors
+
+
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        ("Introduction\n" + _body(VALID_FORM), "Remove text before the first heading"),
+        (_body(VALID_FORM) + "\n### Other\n\nText", "Keep only the five headings"),
+        (_body(VALID_FORM) + "\n<!-- text -->", "Remove HTML"),
+        (_body(VALID_FORM) + "\n<div>text</div>", "Remove HTML"),
+    ],
+)
+def test_form_rejects_unexpected_markup(body: str, message: str) -> None:
+    request, errors = verification.check(body, 123)
+
+    assert request is None
+    assert message in errors[0]
+
+
+def test_redirect_uri_feedback_is_bounded() -> None:
+    fields = {**VALID_FORM, "Redirect URIs": "invalid URL\n" * 2000}
+
+    request, errors = verification.check(_body(fields), 123)
+
+    assert request is None
+    assert len(errors) == verification.MAX_DISPLAYED_URI_ERRORS + 1
+    assert "remaining URLs" in errors[-1]
 
 
 @pytest.mark.parametrize(
@@ -243,6 +308,58 @@ def request_data() -> verification.Request:
     return verification.Request(123, "example.com", ("https://app.example.com/cb",))
 
 
+def test_verify_comment_binds_json_entry_to_checked_body(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    body = _body(VALID_FORM).replace("\n", "\r\n").encode()
+    body_file = tmp_path / "body.md"
+    comment_file = tmp_path / "comment.md"
+    body_file.write_bytes(body)
+    monkeypatch.setattr(verification, "verify", lambda _: [])
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            str(SCRIPT_FILE),
+            "verify",
+            "--issue-number",
+            "123",
+            "--body-file",
+            str(body_file),
+            "--comment-file",
+            str(comment_file),
+        ],
+    )
+
+    verification.main()
+
+    comment = comment_file.read_text(encoding="utf-8")
+    assert hashlib.sha256(body).hexdigest() in comment
+    assert "Verified domain: `example.com`" in comment
+    entries = comment.split("```json\n", 1)[1].split("\n```", 1)[0]
+    assert entries == json.dumps(
+        [
+            {
+                "uri": "https://app.example.com/oauth/Callback",
+                "verified_domain": "example.com",
+                "issue_number": 123,
+            }
+        ],
+        indent=2,
+    )
+
+
+def test_public_resolver_uses_tcp(monkeypatch: pytest.MonkeyPatch) -> None:
+    def resolve(*_args: object, tcp: bool, **_kwargs: object) -> None:
+        assert tcp
+
+    monkeypatch.setattr(dns.resolver.Resolver, "resolve", resolve)
+    resolver = verification._PublicResolver(
+        time.monotonic() + verification.REQUEST_TIMEOUT
+    )
+    resolver.resolve("example.com", "NS", tcp=False)
+
+
 @pytest.mark.parametrize(
     ("outcome", "passes"),
     [
@@ -256,6 +373,7 @@ def request_data() -> verification.Request:
         ("not authoritative", False),
         ("non-public server", False),
         ("tcp fallback", True),
+        ("tcp disconnect", False),
     ],
 )
 def test_authoritative_txt(
@@ -312,16 +430,18 @@ def test_authoritative_txt(
         assert 0 < timeout <= verification.DNS_TIMEOUT
         assert raise_on_truncation
         calls.append(address)
-        if address == "8.8.8.8" and outcome == "tcp fallback":
+        if address == "8.8.8.8" and outcome in {"tcp fallback", "tcp disconnect"}:
             raise dns.message.Truncated
         return txt_answer(query, address)
 
     def tcp(
         query: dns.message.Message, address: str, *, timeout: float
     ) -> dns.message.Message:
-        assert outcome == "tcp fallback"
+        assert outcome in {"tcp fallback", "tcp disconnect"}
         assert address == "8.8.8.8"
         assert 0 < timeout <= verification.DNS_TIMEOUT
+        if outcome == "tcp disconnect":
+            raise EOFError
         return txt_answer(query, address)
 
     monkeypatch.setattr(verification.dns.query, "udp", udp)
