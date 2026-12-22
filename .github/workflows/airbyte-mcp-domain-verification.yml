@@ -208,8 +208,11 @@ jobs:
     needs: [prepare, check]
     if: >-
       !cancelled() && (needs.check.outputs.result != '' ||
-      (needs.prepare.outputs.body-hash != '' && needs.check.result == 'failure') ||
-      ((needs.prepare.result == 'failure' || needs.prepare.outputs.body-hash != '') &&
+      (needs.prepare.outputs.body-hash != '' &&
+      (needs.check.result == 'failure' || needs.check.result == 'cancelled')) ||
+      (needs.prepare.outputs.command == 'verify' && needs.prepare.outputs.allowed == 'true') ||
+      (needs.prepare.result != 'skipped' &&
+      (needs.prepare.result != 'success' || needs.prepare.outputs.body-hash != '') &&
       (github.event.action == 'edited' || github.event.action == 'reopened')))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -222,30 +225,54 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           CHECKED_HASH: ${{ needs.prepare.outputs.body-hash }}
+          CHECK_RESULT: ${{ needs.check.outputs.result }}
+          COMMAND: ${{ needs.prepare.outputs.command }}
           EVENT_ACTION: ${{ github.event.action }}
         run: |
           latest_verified_hash() {
-            local page comments size page_hash verified_hash=
+            local page comments verified_comment query before=null
+            query=$(cat <<'GRAPHQL'
+          query($owner: String!, $repo: String!, $issue: Int!, $before: String) {
+            repository(owner: $owner, name: $repo) {
+              issue(number: $issue) {
+                comments(last: 100, before: $before) {
+                  nodes { body author { __typename login } }
+                  pageInfo { hasPreviousPage startCursor }
+                }
+              }
+            }
+          }
+          GRAPHQL
+            )
             for (( page = 1; page <= 10; page++ )); do
-              comments=$(timeout --kill-after=1s 5s gh api \
-                "repos/$GITHUB_REPOSITORY/issues/$ISSUE_NUMBER/comments?per_page=100&page=$page") || return 1
-              size=$(jq -er 'select(type == "array") | length' <<< "$comments") || return 1
-              page_hash=$(jq -r '[.[] | select(.user.login == "github-actions[bot]" and .user.type == "Bot") |
-                select(.body | startswith("### Domain verified\n")) |
-                .body | split("\n")[] |
-                capture("^Checked issue body SHA-256: \u0060(?<hash>[a-f0-9]{64})\u0060$").hash] | last // empty' \
+              comments=$(timeout --kill-after=1s 5s gh api graphql \
+                -f query="$query" -f owner="${GITHUB_REPOSITORY%%/*}" -f repo="${GITHUB_REPOSITORY#*/}" \
+                -F issue="$ISSUE_NUMBER" -F before="$before" |
+                jq -ce '.data.repository.issue.comments |
+                  select((.nodes | type) == "array" and (.pageInfo.hasPreviousPage | type) == "boolean")') || return 1
+              verified_comment=$(jq -r 'first(.nodes | reverse[] |
+                select(.author.__typename == "Bot" and
+                  (.author.login == "github-actions" or .author.login == "github-actions[bot]")) |
+                .body | select(startswith("### Domain verified\n")))' \
                 <<< "$comments") || return 1
-              verified_hash=${page_hash:-$verified_hash}
-              if (( size < 100 )); then
-                printf '%s\n' "$verified_hash"
+              if [[ -n "$verified_comment" ]]; then
+                jq -Rrs 'split("\n")[] |
+                  capture("^Checked issue body SHA-256: \u0060(?<hash>[a-f0-9]{64})\u0060$").hash' \
+                  <<< "$verified_comment"
+                return $?
+              fi
+              if [[ $(jq -r '.pageInfo.hasPreviousPage' <<< "$comments") == false ]]; then
                 return 0
               fi
+              before=$(jq -er '.pageInfo.startCursor | select(type == "string" and length > 0)' \
+                <<< "$comments") || return 1
             done
             return 1
           }
           if ! timeout --kill-after=1s 15s gh api "repos/$GITHUB_REPOSITORY/issues/$ISSUE_NUMBER" \
             > "$RUNNER_TEMP/current-request.json"; then
-            if [[ "$EVENT_ACTION" != edited && "$EVENT_ACTION" != reopened ]]; then
+            if [[ "$EVENT_ACTION" != edited && "$EVENT_ACTION" != reopened ]] &&
+              [[ "$COMMAND" != verify || "$CHECK_RESULT" == verified ]]; then
               exit 1
             fi
             echo "::warning::Could not read the current request; clearing any verification label."
@@ -267,6 +294,8 @@ jobs:
             fi
             echo "invalidate=true" | tee -a "$GITHUB_OUTPUT"
           elif [[ "$EVENT_ACTION" == reopened ]]; then
+            echo "invalidate=true" | tee -a "$GITHUB_OUTPUT"
+          elif [[ "$COMMAND" == verify && "$CHECK_RESULT" != verified ]]; then
             echo "invalidate=true" | tee -a "$GITHUB_OUTPUT"
           fi
           if [[ "$current_hash" != "$CHECKED_HASH" ]]; then
