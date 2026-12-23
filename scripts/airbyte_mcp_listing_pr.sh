@@ -76,6 +76,12 @@ delete_listing_ref() {
     summary "The unused listing branch could not be deleted safely."
 }
 
+listing_commit_old_enough() {
+  api "$repository/git/commits/$1" | jq -e --arg sha "$1" '
+    select(.sha == $sha) | (.committer.date | fromdateiso8601) <= (now - 3600)
+  ' > /dev/null
+}
+
 eligible_issue() {
   jq -e --arg request "$REQUEST_LABEL" --arg verified "$VERIFIED_LABEL" \
       '.state == "open" and (has("pull_request") | not) and
@@ -165,7 +171,9 @@ listing_availability() {
       prs=$(head_prs "$head") || return 1
     fi
     if [[ "$prs" == '[]' ]]; then
-      delete_listing_ref "$candidate_ref" "$candidate" >&2
+      if listing_commit_old_enough "$candidate"; then
+        delete_listing_ref "$candidate_ref" "$candidate" >&2
+      fi
       continue
     fi
     listing=$(jq -c --arg base "$BASE" '.[0] |

@@ -132,6 +132,14 @@ def test_listing_domain_quota_key(
         ("created", "domain", False, "availability is domain"),
         ("created", "global", False, "availability is global"),
         ("created", "orphan-branches", False, "https://github.com/owner/repo/pull/91"),
+        ("created", "young-orphans", False, "https://github.com/owner/repo/pull/91"),
+        ("created", "undated-orphans", False, "https://github.com/owner/repo/pull/91"),
+        (
+            "created",
+            "unreadable-orphans",
+            False,
+            "https://github.com/owner/repo/pull/91",
+        ),
         ("created", "unowned-heads", False, "https://github.com/owner/repo/pull/91"),
         ("created", "unrelated-base", False, "https://github.com/owner/repo/pull/91"),
         ("created", "incomplete", False, "availability is unknown"),
@@ -205,7 +213,7 @@ elif [[ "$2" == --method && "$3" == GET && "$4" == repos/owner/repo/pulls &&
         "$9" == -F && "${10}" == per_page=2 ]]; then
   head=${8#head=owner:}
   case "$SCENARIO" in
-    orphan-branches) echo '[]'; exit 0 ;;
+    orphan-branches|*-orphans) echo '[]'; exit 0 ;;
     later-domain) [[ "$head" != */issue-199 ]] || { echo '[]'; exit 0; } ;;
   esac
   jq -cn --arg head "$head" --arg scenario "$SCENARIO" '
@@ -221,7 +229,7 @@ elif [[ "$2" == repos/owner/repo/git/matching-refs/heads/airbyte-mcp-listing/ ]]
   jq -cn --arg scenario "$SCENARIO" '
     [range(0; if ($scenario == "global" or $scenario == "deleted-global") then 10
       elif $scenario == "too-many-refs" then 101
-      elif $scenario == "orphan-branches" then 11
+      elif ($scenario == "orphan-branches" or ($scenario | endswith("-orphans"))) then 11
       elif ($scenario == "duplicate-ref" or $scenario == "later-domain") then 2
       elif ($scenario == "domain" or $scenario == "unknown-domain" or $scenario == "unowned-heads" or
         $scenario == "stale-closed-head" or $scenario == "unrelated-base" or
@@ -230,6 +238,14 @@ elif [[ "$2" == repos/owner/repo/git/matching-refs/heads/airbyte-mcp-listing/ ]]
         ((if $scenario == "duplicate-ref" then 200 elif $scenario == "later-domain" then . + 199
           elif $scenario == "stale-closed-head" then 123 else . + 200 end) | tostring)),
        object:{type:"commit",sha:((if $scenario == "stale-closed-head" then "a" else "b" end) * 40)}}]'
+elif [[ "$2" == repos/owner/repo/git/commits/* ]]; then
+  case "$SCENARIO" in
+    young-orphans) date=$(date -u +%Y-%m-%dT%H:%M:%SZ) ;;
+    undated-orphans) date=invalid ;;
+    unreadable-orphans) exit 1 ;;
+    *) date=2000-01-01T00:00:00Z ;;
+  esac
+  jq -cn --arg sha "${2##*/}" --arg date "$date" '{sha:$sha,committer:{date:$date}}'
 elif [[ "$2" == repos/owner/repo/issues/90/comments ]]; then
   echo '{}'
 elif [[ "$2" == --method && "$3" == PATCH && "$4" == repos/owner/repo/pulls/90 ]]; then
@@ -333,6 +349,9 @@ esac
                     "domain",
                     "global",
                     "orphan-branches",
+                    "young-orphans",
+                    "undated-orphans",
+                    "unreadable-orphans",
                     "unowned-heads",
                     "unrelated-base",
                     "incomplete",
@@ -368,6 +387,9 @@ esac
         "stale-closed-head",
         "same-ref",
         "orphan-branches",
+        "young-orphans",
+        "undated-orphans",
+        "unreadable-orphans",
         "unowned-heads",
         "unrelated-base",
         "different-requester",
@@ -400,6 +422,9 @@ esac
         assert (tmp_path / "output").read_text().startswith("capacity=")
     if scenario == "orphan-branches":
         assert git_log.read_text().count("--force-with-lease=") == 11
+    if scenario.endswith("-orphans"):
+        assert api_log.count("repos/owner/repo/git/commits/") == 11
+        assert "--force-with-lease=" not in git_log.read_text()
 
 
 @pytest.mark.skipif(
