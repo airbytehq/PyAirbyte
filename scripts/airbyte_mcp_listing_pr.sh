@@ -132,7 +132,7 @@ GRAPHQL
 listing_availability() {
   local domain=$1 query page result after=null listing open_listings='[]'
   local total='' page_total numbers seen='[]'
-  local requester issue author open_domains
+  local requester issues issue author domain_key open_domains='[]'
   requester=$(issue_author "$ISSUE_NUMBER" < "$RUNNER_TEMP/listing-issue.json") || return 1
   query=$(cat <<'GRAPHQL'
     query($owner: String!, $repo: String!, $base: String!, $after: String) {
@@ -175,11 +175,11 @@ GRAPHQL
           .author.__typename == "Bot" and
           (.author.login == "github-actions" or .author.login == "github-actions[bot]")) |
         [.headRefName | capture("^airbyte-mcp-listing/issue-(?<issue>[1-9][0-9]{0,6})$").issue] as $issues |
-        [.body | split("\n")[] |
+        [.body | strings | split("\n")[] |
           capture("^Verified domain: \u0060(?<domain>[a-z0-9.-]{1,253})\u0060$").domain] as $domains |
-        if ($issues | length) == 1 and ($domains | length) == 1
-        then {issue: $issues[0], domain: $domains[0]}
-        else error("Unknown listing PR issue or domain") end]' <<< "$result") || return 1
+        if ($issues | length) == 1
+        then {issue: $issues[0], domains: $domains}
+        else error("Unknown listing PR issue") end]' <<< "$result") || return 1
     open_listings=$(jq -c --argjson listing "$listing" '. + $listing' <<< "$open_listings") ||
       return 1
     if (($(jq 'length' <<< "$open_listings") >= listing_limit)); then
@@ -193,14 +193,23 @@ GRAPHQL
       return 1
   done
   ((page <= 10)) || return 1
-  for issue in $(jq -r '.[].issue' <<< "$open_listings"); do
-    author=$(api "$repository/issues/$issue" | issue_author "$issue") || return 1
+  issues=$(jq -r '.[].issue' <<< "$open_listings") || return 1
+  for issue in $issues; do
+    if ! author=$(listing_issue_author "$issue"); then
+      return 1
+    fi
+    [[ -n "$author" ]] || continue
+    domain_key=$(jq -er --arg issue "$issue" '
+      first(.[] | select(.issue == $issue)) | .domains |
+      if length == 1 then .[0] else error("Unknown listing PR domain") end
+    ' <<< "$open_listings") || return 1
+    open_domains=$(jq -c --arg domain "$domain_key" '. + [$domain]' <<< "$open_domains") ||
+      return 1
     if [[ "$author" == "$requester" ]]; then
       echo requester
       return 0
     fi
   done
-  open_domains=$(jq -c 'map(.domain)' <<< "$open_listings") || return 1
   env -u GH_TOKEN source/scripts/airbyte_mcp_listing_domain.uv "$domain" "$open_domains"
 }
 
@@ -208,6 +217,17 @@ issue_author() {
   jq -er --argjson issue "$1" '
     select(.number == $issue and (has("pull_request") | not)) |
     .user.login | strings | select(length > 0) | ascii_downcase'
+}
+
+listing_issue_author() {
+  local issue=$1 response status
+  local missing='^HTTP/[0-9.]+[[:blank:]]+(404|410)([[:space:]]|$)'
+  if response=$(api --include "$repository/issues/$issue"); then
+    printf '%s\n' "$response" | sed '1,/^[[:space:]]*$/d' | issue_author "$issue"
+  else
+    status=$?
+    [[ "$status" == 1 && "${response%%$'\n'*}" =~ $missing ]]
+  fi
 }
 
 report_capacity() {
@@ -231,6 +251,7 @@ if [[ "$1" == invalidate ]]; then
       reason="the edit or reopening did not preserve current verification"
       ;;
     closed) reason="the request issue was closed" ;;
+    deleted) reason="the request issue was deleted" ;;
     unlabeled) reason="a required request or verification label was removed" ;;
     created) reason="a later authorized verification did not pass" ;;
     *) exit 1 ;;

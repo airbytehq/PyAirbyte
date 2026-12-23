@@ -40,7 +40,7 @@ def test_listing_and_invalidation_permissions_and_event_gates() -> None:
         "pull-requests": "write",
     }
     invalidate = jobs["invalidate-listing"]["if"]
-    for action in ("closed", "unlabeled", "reopened"):
+    for action in ("closed", "deleted", "unlabeled", "reopened"):
         assert (
             action
             in yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))[True]["issues"][
@@ -115,6 +115,7 @@ def test_listing_domain_quota_key(
         ("reopened", "stale", True, ""),
         ("reopened", "matching", False, ""),
         ("closed", "matching", True, ""),
+        ("deleted", "matching", True, ""),
         ("unlabeled", "matching", True, ""),
         ("created", "failed-verify", True, ""),
         ("created", "duplicate", False, "Expected at most one listing PR"),
@@ -136,6 +137,11 @@ def test_listing_domain_quota_key(
         ("created", "later-domain", False, "availability is domain"),
         ("created", "requester", False, "availability is requester"),
         ("created", "unreadable-requester", False, "availability is unknown"),
+        ("created", "forbidden-requester", False, "availability is unknown"),
+        ("created", "timeout-requester", False, "availability is unknown"),
+        ("created", "404-requester", False, "https://github.com/owner/repo/pull/91"),
+        ("created", "410-requester", False, "https://github.com/owner/repo/pull/91"),
+        ("created", "deleted-global", False, "availability is global"),
         (
             "created",
             "different-requester",
@@ -170,11 +176,15 @@ printf '%s\\n' "$*" >> "$RUNNER_TEMP/api.log"
 if [[ "$2" == repos/owner/repo/issues/123 ]]; then
   [[ "$SCENARIO" != read-failure ]] || exit 1
   printf '%s' '{"number":123,"body":"current body","state":"open","user":{"login":"requester"},"labels":[{"name":"request"},{"name":"verified"}]}'
-elif [[ "$2" == repos/owner/repo/issues/200 ]]; then
+elif [[ "$2" == --include && "$3" == repos/owner/repo/issues/200 ]]; then
   case "$SCENARIO" in
     unreadable-requester) exit 1 ;;
-    requester) echo '{"number":200,"user":{"login":"Requester"}}' ;;
-    *) echo '{"number":200,"user":{"login":"different-author"}}' ;;
+    forbidden-requester) printf 'HTTP/2.0 403 Forbidden\r\n\r\n{}\n'; exit 1 ;;
+    timeout-requester) printf 'HTTP/2.0 404 Not Found\r\n'; exit 124 ;;
+    404-requester|deleted-global) printf 'HTTP/2.0 404 Not Found\r\n\r\n{}\n'; exit 1 ;;
+    410-requester) printf 'HTTP/2.0 410 Gone\r\n\r\n{}\n'; exit 1 ;;
+    requester) printf 'HTTP/2.0 200 OK\r\n\r\n%s\n' '{"number":200,"user":{"login":"Requester"}}' ;;
+    *) printf 'HTTP/2.0 200 OK\r\n\r\n%s\n' '{"number":200,"user":{"login":"different-author"}}' ;;
   esac
 elif [[ "$2" == --method && "$3" == GET && "$4" == repos/owner/repo/pulls &&
         "$6" == state=open && "$8" == head=owner:airbyte-mcp-listing/issue-123 ]]; then
@@ -196,12 +206,14 @@ elif [[ "$2" == graphql ]]; then
            {headRefName:"airbyte-mcp-listing/issue-2",headRepository:{nameWithOwner:"Owner/Repo"},author:{login:"maintainer",__typename:"User"}},
            {headRefName:"unrelated/issue-2",headRepository:{nameWithOwner:"Owner/Repo"},author:{login:"github-actions",__typename:"Bot"}})
         ] + [
-          range(0; if $scenario == "global" then 10 elif ($scenario == "domain" or $scenario == "unknown-domain" or
+          range(0; if ($scenario == "global" or $scenario == "deleted-global") then 10 elif ($scenario == "domain" or $scenario == "unknown-domain" or
             ($scenario | endswith("requester")) or
             ($scenario == "later-domain" and $cursor != "after=null")) then 1 else 0 end) |
           {headRefName:("airbyte-mcp-listing/issue-" + (.+200|tostring)),
            headRepository:{nameWithOwner:"Owner/Repo"},author:{login:"github-actions",__typename:"Bot"},
-           body:(if $scenario == "unknown-domain" then "" elif ($scenario == "domain" or $scenario == "later-domain") then "Verified domain: \u0060example.com\u0060" else "Verified domain: \u0060other.example.com\u0060" end)}
+           body:(if ($scenario == "unknown-domain" or $scenario == "deleted-global") then ""
+             elif ($scenario == "domain" or $scenario == "later-domain" or $scenario == "404-requester" or $scenario == "410-requester")
+             then "Verified domain: \u0060example.com\u0060" else "Verified domain: \u0060other.example.com\u0060" end)}
         ] + [
           select($scenario == "duplicate-page" or $scenario == "drifting-count" or
             ($scenario == "later-domain" and $cursor == "after=null")) |
@@ -322,6 +334,11 @@ esac
                     "later-domain",
                     "requester",
                     "unreadable-requester",
+                    "forbidden-requester",
+                    "timeout-requester",
+                    "404-requester",
+                    "410-requester",
+                    "deleted-global",
                     "different-requester",
                     "unknown-domain",
                 }
@@ -343,7 +360,12 @@ esac
         "orphan-branches",
         "unowned-heads",
         "different-requester",
+        "404-requester",
+        "410-requester",
     }
+    if event == "deleted":
+        assert "the request issue was deleted" in api_log
+        assert "repos/owner/repo/issues/123" not in api_log
     assert ("draft=true" in api_log) == opens
     git_log = tmp_path / "git.log"
     deletion = f"--force-with-lease=refs/heads/airbyte-mcp-listing/issue-123:{'a' * 40}"
