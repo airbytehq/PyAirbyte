@@ -75,6 +75,33 @@ def test_listing_notice_runs_after_a_canceled_publish() -> None:
 
 
 @pytest.mark.skipif(
+    sys.platform != "linux" or shutil.which("uv") is None,
+    reason="Requires Linux and uv",
+)
+@pytest.mark.parametrize(
+    ("requested_domain", "open_domain", "expected"),
+    [
+        ("b.example.com", "a.example.com", "domain"),
+        ("b.example.co.uk", "a.example.co.uk", "domain"),
+        ("other.co.uk", "example.co.uk", "available"),
+        ("second.github.io", "first.github.io", "available"),
+    ],
+)
+def test_listing_domain_quota_key(
+    requested_domain: str, open_domain: str, expected: str
+) -> None:
+    script = WORKFLOW.parents[2] / "scripts/airbyte_mcp_listing_domain.uv"
+    result = subprocess.run(
+        [str(script), requested_domain, json.dumps([open_domain])],
+        capture_output=True,
+        check=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.stdout.strip() == expected
+
+
+@pytest.mark.skipif(
     sys.platform != "linux" or shutil.which("jq") is None,
     reason="Requires Linux and jq",
 )
@@ -209,6 +236,14 @@ esac
         encoding="utf-8",
     )
     verifier.chmod(0o755)
+    quota = source / "scripts/airbyte_mcp_listing_domain.uv"
+    quota.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [[ "$1" == example.com && "$2" == \'["example.com"]\' ]]; then\n'
+        "  echo domain\nelse\n  echo available\nfi\n",
+        encoding="utf-8",
+    )
+    quota.chmod(0o755)
     (tmp_path / "verified-entries.json").write_text(
         '[{"uri":"https://example.com/callback","verified_domain":"example.com"}]',
         encoding="utf-8",

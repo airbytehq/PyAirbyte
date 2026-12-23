@@ -130,7 +130,7 @@ GRAPHQL
 }
 
 listing_availability() {
-  local domain=$1 query page result after=null listing total=0 same_domain=0
+  local domain=$1 query page result after=null listing open_domains='[]'
   query=$(cat <<'GRAPHQL'
     query($owner: String!, $repo: String!, $after: String) {
       repository(owner: $owner, name: $repo) {
@@ -165,8 +165,12 @@ GRAPHQL
           [.body | split("\n")[] |
             capture("^Verified domain: \u0060(?<domain>[a-z0-9.-]{1,253})\u0060$").domain] |
           if length == 1 then .[0] else error("Unknown listing PR domain") end]' <<< "$result") || return 1
-    total=$((total + $(jq 'length' <<< "$listing")))
-    same_domain=$((same_domain + $(jq --arg domain "$domain" '[.[] | select(. == $domain)] | length' <<< "$listing")))
+    open_domains=$(jq -c --argjson listing "$listing" '. + $listing' <<< "$open_domains") ||
+      return 1
+    if (($(jq 'length' <<< "$open_domains") >= listing_limit)); then
+      echo global
+      return 0
+    fi
     if [[ $(jq -r '.pageInfo.hasNextPage' <<< "$result") == false ]]; then
       break
     fi
@@ -174,15 +178,7 @@ GRAPHQL
       return 1
   done
   ((page <= 6)) || return 1
-  if ((same_domain > 0)); then
-    echo domain
-    return 0
-  fi
-  if ((total >= listing_limit)); then
-    echo global
-    return 0
-  fi
-  echo available
+  env -u GH_TOKEN source/scripts/airbyte_mcp_listing_domain.uv "$domain" "$open_domains"
 }
 
 report_capacity() {
