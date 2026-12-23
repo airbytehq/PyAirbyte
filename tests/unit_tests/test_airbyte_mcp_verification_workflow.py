@@ -19,7 +19,7 @@ WORKFLOW = (
 )
 
 
-def test_only_the_listing_job_can_write_contents_and_pull_requests() -> None:
+def test_listing_and_invalidation_permissions_and_event_gates() -> None:
     jobs = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"]
     assert all(level == "read" for level in jobs["check"]["permissions"].values())
     assert jobs["listing"]["permissions"] == {
@@ -33,12 +33,31 @@ def test_only_the_listing_job_can_write_contents_and_pull_requests() -> None:
     )
     assert "needs.check.outputs.entries-artifact-id" in jobs["listing"]["if"]
     assert "needs.report.outputs.verification-comment-id" in jobs["listing"]["if"]
-    assert all(
-        job["permissions"].get(scope) != "write"
-        for name, job in jobs.items()
-        if name != "listing"
-        for scope in ("contents", "pull-requests")
+    assert jobs["listing"]["concurrency"]["group"] == "airbyte-mcp-listing-publish"
+    assert jobs["invalidate-listing"]["permissions"] == {
+        "contents": "read",
+        "pull-requests": "write",
+    }
+    invalidate = jobs["invalidate-listing"]["if"]
+    for action in ("closed", "unlabeled", "reopened"):
+        assert (
+            action
+            in yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))[True]["issues"][
+                "types"
+            ]
+        )
+        assert f"github.event.action == '{action}'" in invalidate
+    assert "needs.prepare.outputs.allowed == 'true'" in invalidate
+    assert "needs.check.outputs.result != 'verified'" in invalidate
+    assert jobs["notify-listing-capacity"]["permissions"] == {"issues": "write"}
+    assert (
+        jobs["notify-listing-capacity"]["if"] == "needs.listing.outputs.capacity != ''"
     )
+    assert [
+        name
+        for name, job in jobs.items()
+        if job["permissions"].get("contents") == "write"
+    ] == ["listing"]
 
 
 @pytest.mark.skipif(
@@ -50,6 +69,12 @@ def test_only_the_listing_job_can_write_contents_and_pull_requests() -> None:
     [
         ("edited", "stale", True, ""),
         ("edited", "matching", False, ""),
+        ("edited", "read-failure", True, ""),
+        ("reopened", "stale", True, ""),
+        ("reopened", "matching", False, ""),
+        ("closed", "matching", True, ""),
+        ("unlabeled", "matching", True, ""),
+        ("created", "failed-verify", True, ""),
         ("created", "duplicate", False, "Expected at most one listing PR"),
         ("created", "mismatch", False, "redirect contracts differ"),
         (
@@ -59,6 +84,12 @@ def test_only_the_listing_job_can_write_contents_and_pull_requests() -> None:
             "successful verification is no longer current",
         ),
         ("created", "replace", True, "https://github.com/owner/repo/pull/91"),
+        ("created", "domain", False, "availability is domain"),
+        ("created", "global", False, "availability is global"),
+        ("created", "branches", False, "availability is branches"),
+        ("created", "incomplete", False, "availability is unknown"),
+        ("created", "unknown-domain", False, "availability is unknown"),
+        ("created", "same-ref", True, "https://github.com/owner/repo/pull/91"),
     ],
 )
 def test_listing_job_guardrails(
@@ -78,6 +109,7 @@ def test_listing_job_guardrails(
         """#!/usr/bin/env bash
 printf '%s\\n' "$*" >> "$RUNNER_TEMP/api.log"
 if [[ "$2" == repos/owner/repo/issues/123 ]]; then
+  [[ "$SCENARIO" != read-failure ]] || exit 1
   printf '%s' '{"body":"current body","state":"open","user":{"login":"requester"},"labels":[{"name":"request"},{"name":"verified"}]}'
 elif [[ "$2" == --method && "$3" == GET && "$4" == repos/owner/repo/pulls &&
         "$6" == state=open && "$8" == head=owner:airbyte-mcp-listing/issue-123 ]]; then
@@ -89,6 +121,29 @@ elif [[ "$2" == --method && "$3" == PATCH && "$4" == repos/owner/repo/pulls/90 ]
 elif [[ "$2" == repos/owner/repo/issues/comments/5 ]]; then
   printf '%s' '{"created_at":"2026-01-01T00:00:00Z","issue_url":"https://api.github.com/repos/owner/repo/issues/123","body":"/verify","user":{"login":"requester"}}'
 elif [[ "$2" == graphql ]]; then
+  if [[ "$4" == *pullRequests* ]]; then
+    jq -cn --arg scenario "$SCENARIO" '{
+      data:{repository:{pullRequests:{
+        nodes: ([
+          {headRefName:"airbyte-mcp-listing/issue-2",headRepository:{nameWithOwner:"fork/repo"},body:""}
+        ] + [
+          range(0; if $scenario == "global" then 10 elif ($scenario == "domain" or $scenario == "unknown-domain") then 1 else 0 end) |
+          {headRefName:("airbyte-mcp-listing/issue-" + (.+200|tostring)),
+           headRepository:{nameWithOwner:"Owner/Repo"},
+           body:(if $scenario == "unknown-domain" then "" elif $scenario == "domain" then "Verified domain: \u0060example.com\u0060" else "Verified domain: \u0060other.example.com\u0060" end)}
+        ]),
+        pageInfo:{hasNextPage:($scenario == "incomplete"),endCursor:"cursor"}
+      }}}}'
+    exit 0
+  fi
+  if [[ "$4" == *refPrefix* ]]; then
+    jq -cn --arg scenario "$SCENARIO" '{data:{repository:{refs:{
+      nodes:[range(0; if $scenario == "branches" or $scenario == "same-ref" then 10 else 0 end) |
+        {name:(if $scenario == "same-ref" and . == 0 then "issue-123" else ("issue-"+(.+200|tostring)) end)}],
+      pageInfo:{hasNextPage:false}
+    }}}}'
+    exit 0
+  fi
   id=6
   [[ "$SCENARIO" != stale-result ]] || id=8
   jq -cn --argjson id "$id" '{data:{repository:{issue:{timelineItems:{nodes:[]},comments:{nodes:[{fullDatabaseId:$id,body:"### Domain verified\\n",createdAt:"2026-01-01T00:01:00Z",author:{__typename:"Bot",login:"github-actions"}}],pageInfo:{hasPreviousPage:false}}}}}}'
@@ -96,7 +151,7 @@ elif [[ "$2" == repos/owner/repo/git/ref/heads/release-candidate/v1 ]]; then
   echo '{"object":{"sha":"base"}}'
 elif [[ "$2" == repos/owner/repo/pulls && "$4" == base=release-candidate/v1 &&
         "$6" == head=owner:airbyte-mcp-listing/issue-123 && "$8" == draft=true ]]; then
-  echo 'https://github.com/owner/repo/pull/91'
+  echo '{"number":91,"html_url":"https://github.com/owner/repo/pull/91"}'
 else
   exit 2
 fi
@@ -133,29 +188,47 @@ esac
     )
     verifier.chmod(0o755)
     (tmp_path / "verified-entries.json").write_text(
-        '[{"uri":"https://example.com/callback"}]', encoding="utf-8"
+        '[{"uri":"https://example.com/callback","verified_domain":"example.com"}]',
+        encoding="utf-8",
     )
     result = subprocess.run(
-        ["bash", str(WORKFLOW.parents[2] / "scripts/airbyte_mcp_listing_pr.sh")],
+        [
+            "bash",
+            str(WORKFLOW.parents[2] / "scripts/airbyte_mcp_listing_pr.sh"),
+            "publish"
+            if event == "created" and scenario != "failed-verify"
+            else "invalidate",
+        ],
         cwd=tmp_path,
         env={
             **os.environ,
             "PATH": f"{tmp_path}:{os.environ['PATH']}",
             "RUNNER_TEMP": str(tmp_path),
             "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"),
+            "GITHUB_OUTPUT": str(tmp_path / "output"),
             "GITHUB_REPOSITORY": "owner/repo",
             "GITHUB_API_URL": "https://api.github.com",
             "ISSUE_NUMBER": "123",
             "REQUEST_LABEL": "request",
             "VERIFIED_LABEL": "verified",
             "EVENT_ACTION": event,
+            "PRESERVE_LISTING": "true"
+            if scenario in {"matching", "read-failure"}
+            else "false",
             "BASE": "release-candidate/v1",
             "CONTRACT_FIXTURE": "contract.json",
             "TRUSTED_LIST": "list.json",
             "CHECKED_HASH": body_hash,
             "VERIFIED_COMMENT_ID": "6",
             "VERIFY_COMMAND_ID": "5",
-            "PULLS": json.dumps([pr, pr] if scenario == "duplicate" else [pr]),
+            "PULLS": json.dumps(
+                [pr, pr]
+                if scenario == "duplicate"
+                else []
+                if scenario
+                in {"domain", "global", "branches", "incomplete", "unknown-domain"}
+                else [pr]
+            ),
             "SCENARIO": scenario,
         },
         capture_output=True,
@@ -166,13 +239,16 @@ esac
     assert (tmp_path / "closed").exists() == closed
     assert message in result.stdout + result.stderr
     api_log = (tmp_path / "api.log").read_text(encoding="utf-8")
-    assert ("draft=true" in api_log) == (scenario == "replace")
-    if scenario == "replace":
+    assert ("draft=true" in api_log) == (scenario in {"replace", "same-ref"})
+    if scenario in {"replace", "same-ref"}:
         assert api_log.index(" PATCH ") < api_log.index("draft=true")
         pr_body = (tmp_path / "listing-pr.md").read_text(encoding="utf-8")
         assert "from #123" in pr_body
         assert "- `https://example.com/callback`" in pr_body
         assert "official vendor documentation" in pr_body
+    if "availability is" in message:
+        assert not (tmp_path / "git.log").exists()
+        assert (tmp_path / "output").read_text().startswith("capacity=")
 
 
 @pytest.mark.skipif(

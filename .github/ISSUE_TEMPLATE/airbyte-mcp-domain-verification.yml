@@ -14,6 +14,9 @@ body:
         of the domain for this request; it is not bound to the redirect URL list.
         When your `/verify` passes, the workflow opens a draft pull request to list the redirects.
         Human review and approval are required before it can merge.
+        There can be one open listing draft per domain and ten across the repository.
+        If the workflow cannot open a draft because a limit is reached, it will comment on your issue.
+        A draft closes if the request no longer has current verification.
         An Airbyte maintainer must confirm each callback in the vendor's official documentation.
         The domain-verified label is a hint, not approval: a successful Domain verified comment
         must match the current request.
