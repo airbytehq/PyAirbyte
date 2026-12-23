@@ -40,7 +40,7 @@ def test_listing_and_invalidation_permissions_and_event_gates() -> None:
         "pull-requests": "write",
     }
     invalidate = jobs["invalidate-listing"]["if"]
-    for action in ("closed", "unlabeled", "reopened"):
+    for action in ("closed", "deleted", "transferred", "unlabeled", "reopened"):
         assert (
             action
             in yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))[True]["issues"][
@@ -115,6 +115,8 @@ def test_listing_domain_quota_key(
         ("reopened", "stale", True, ""),
         ("reopened", "matching", False, ""),
         ("closed", "matching", True, ""),
+        ("deleted", "matching", True, ""),
+        ("transferred", "matching", True, ""),
         ("unlabeled", "matching", True, ""),
         ("created", "failed-verify", True, ""),
         ("created", "duplicate", False, "Expected at most one listing PR"),
@@ -126,23 +128,32 @@ def test_listing_domain_quota_key(
             "successful verification is no longer current",
         ),
         ("created", "replace", True, "https://github.com/owner/repo/pull/91"),
+        ("created", "stale-closed-head", True, "https://github.com/owner/repo/pull/91"),
         ("created", "domain", False, "availability is domain"),
         ("created", "global", False, "availability is global"),
         ("created", "orphan-branches", False, "https://github.com/owner/repo/pull/91"),
         ("created", "unowned-heads", False, "https://github.com/owner/repo/pull/91"),
+        ("created", "unrelated-base", False, "https://github.com/owner/repo/pull/91"),
         ("created", "incomplete", False, "availability is unknown"),
-        ("created", "duplicate-page", False, "availability is unknown"),
-        ("created", "drifting-count", False, "availability is unknown"),
+        ("created", "duplicate-ref", False, "availability is unknown"),
+        ("created", "too-many-refs", False, "availability is unknown"),
         ("created", "later-domain", False, "availability is domain"),
         ("created", "requester", False, "availability is requester"),
         ("created", "unreadable-requester", False, "availability is unknown"),
+        ("created", "forbidden-requester", False, "availability is unknown"),
+        ("created", "timeout-requester", False, "availability is unknown"),
+        ("created", "404-requester", False, "https://github.com/owner/repo/pull/91"),
+        ("created", "410-requester", False, "https://github.com/owner/repo/pull/91"),
+        ("created", "301-requester", False, "https://github.com/owner/repo/pull/91"),
+        ("created", "moved-requester", False, "https://github.com/owner/repo/pull/91"),
+        ("created", "deleted-global", False, "availability is global"),
         (
             "created",
             "different-requester",
             False,
             "https://github.com/owner/repo/pull/91",
         ),
-        ("created", "unknown-domain", False, "availability is unknown"),
+        ("created", "unknown-domain", False, "https://github.com/owner/repo/pull/91"),
         ("created", "same-ref", True, "https://github.com/owner/repo/pull/91"),
     ],
 )
@@ -170,15 +181,55 @@ printf '%s\\n' "$*" >> "$RUNNER_TEMP/api.log"
 if [[ "$2" == repos/owner/repo/issues/123 ]]; then
   [[ "$SCENARIO" != read-failure ]] || exit 1
   printf '%s' '{"number":123,"body":"current body","state":"open","user":{"login":"requester"},"labels":[{"name":"request"},{"name":"verified"}]}'
-elif [[ "$2" == repos/owner/repo/issues/200 ]]; then
+elif [[ "$2" == --include && "$3" == repos/owner/repo/issues/200 ]]; then
   case "$SCENARIO" in
     unreadable-requester) exit 1 ;;
-    requester) echo '{"number":200,"user":{"login":"Requester"}}' ;;
-    *) echo '{"number":200,"user":{"login":"different-author"}}' ;;
+    forbidden-requester) printf 'HTTP/2.0 403 Forbidden\r\n\r\n{}\n'; exit 1 ;;
+    timeout-requester) printf 'HTTP/2.0 404 Not Found\r\n'; exit 124 ;;
+    404-requester|deleted-global) printf 'HTTP/2.0 404 Not Found\r\n\r\n{}\n'; exit 1 ;;
+    410-requester) printf 'HTTP/2.0 410 Gone\r\n\r\n{}\n'; exit 1 ;;
+    301-requester) printf 'HTTP/2.0 301 Moved Permanently\r\n\r\n{}\n'; exit 1 ;;
+    moved-requester) printf 'HTTP/2.0 200 OK\r\n\r\n%s\n' '{"number":201,"repository_url":"https://api.github.com/repos/owner/destination","user":{"login":"Requester"}}' ;;
+    requester) printf 'HTTP/2.0 200 OK\r\n\r\n%s\n' '{"number":200,"repository_url":"https://api.github.com/repos/owner/repo","user":{"login":"Requester"}}' ;;
+    *) printf 'HTTP/2.0 200 OK\r\n\r\n%s\n' '{"number":200,"repository_url":"https://api.github.com/repos/owner/repo","user":{"login":"different-author"}}' ;;
   esac
 elif [[ "$2" == --method && "$3" == GET && "$4" == repos/owner/repo/pulls &&
         "$6" == state=open && "$8" == head=owner:airbyte-mcp-listing/issue-123 ]]; then
-  if [[ -e "$RUNNER_TEMP/closed" ]]; then echo '[]'; else printf '%s' "$PULLS"; fi
+  if [[ -e "$RUNNER_TEMP/closed" && "$SCENARIO" != stale-closed-head ]]; then
+    echo '[]'
+  else
+    printf '%s' "$PULLS"
+  fi
+elif [[ "$2" == --method && "$3" == GET && "$4" == repos/owner/repo/pulls &&
+        "$6" == state=open && "$8" == head=owner:airbyte-mcp-listing/issue-* &&
+        "$9" == -F && "${10}" == per_page=2 ]]; then
+  head=${8#head=owner:}
+  case "$SCENARIO" in
+    orphan-branches) echo '[]'; exit 0 ;;
+    later-domain) [[ "$head" != */issue-199 ]] || { echo '[]'; exit 0; } ;;
+  esac
+  jq -cn --arg head "$head" --arg scenario "$SCENARIO" '
+    [{number: 99, head:{ref:$head,repo:{full_name:(if $scenario == "unowned-heads" then "fork/repo" else "Owner/Repo" end)}},
+      user:{login:"github-actions[bot]"},
+      base:{ref:(if $scenario == "unrelated-base" then "main" else "release-candidate/v1" end)},
+      body:(if ($scenario == "unknown-domain" or $scenario == "deleted-global") then ""
+        elif ($scenario == "domain" or $scenario == "later-domain" or $scenario == "404-requester" or
+          $scenario == "410-requester" or $scenario == "301-requester" or $scenario == "moved-requester")
+        then "Verified domain: \u0060example.com\u0060" else "Verified domain: \u0060other.example.com\u0060" end)}]'
+elif [[ "$2" == repos/owner/repo/git/matching-refs/heads/airbyte-mcp-listing/ ]]; then
+  [[ "$SCENARIO" != incomplete ]] || exit 1
+  jq -cn --arg scenario "$SCENARIO" '
+    [range(0; if ($scenario == "global" or $scenario == "deleted-global") then 10
+      elif $scenario == "too-many-refs" then 101
+      elif $scenario == "orphan-branches" then 11
+      elif ($scenario == "duplicate-ref" or $scenario == "later-domain") then 2
+      elif ($scenario == "domain" or $scenario == "unknown-domain" or $scenario == "unowned-heads" or
+        $scenario == "stale-closed-head" or $scenario == "unrelated-base" or
+        ($scenario | endswith("requester"))) then 1 else 0 end) |
+      {ref:("refs/heads/airbyte-mcp-listing/issue-" +
+        ((if $scenario == "duplicate-ref" then 200 elif $scenario == "later-domain" then . + 199
+          elif $scenario == "stale-closed-head" then 123 else . + 200 end) | tostring)),
+       object:{type:"commit",sha:((if $scenario == "stale-closed-head" then "a" else "b" end) * 40)}}]'
 elif [[ "$2" == repos/owner/repo/issues/90/comments ]]; then
   echo '{}'
 elif [[ "$2" == --method && "$3" == PATCH && "$4" == repos/owner/repo/pulls/90 ]]; then
@@ -186,41 +237,7 @@ elif [[ "$2" == --method && "$3" == PATCH && "$4" == repos/owner/repo/pulls/90 ]
 elif [[ "$2" == repos/owner/repo/issues/comments/5 ]]; then
   printf '%s' '{"created_at":"2026-01-01T00:00:00Z","issue_url":"https://api.github.com/repos/owner/repo/issues/123","body":"/verify","user":{"login":"requester"}}'
 elif [[ "$2" == graphql ]]; then
-  if [[ "$4" == *pullRequests* ]]; then
-    [[ "$4" == *'states: OPEN, baseRefName: $base'* && "${10}" == base=release-candidate/v1 ]] || exit 2
-    jq -cn --arg scenario "$SCENARIO" --arg cursor "${12}" '
-        ([
-          select($scenario == "unowned-heads") |
-          ({headRefName:"airbyte-mcp-listing/issue-2",headRepository:null,author:{login:"github-actions",__typename:"Bot"}},
-           {headRefName:"airbyte-mcp-listing/issue-2",headRepository:{nameWithOwner:"fork/repo"},author:{login:"github-actions",__typename:"Bot"}},
-           {headRefName:"airbyte-mcp-listing/issue-2",headRepository:{nameWithOwner:"Owner/Repo"},author:{login:"maintainer",__typename:"User"}},
-           {headRefName:"unrelated/issue-2",headRepository:{nameWithOwner:"Owner/Repo"},author:{login:"github-actions",__typename:"Bot"}})
-        ] + [
-          range(0; if $scenario == "global" then 10 elif ($scenario == "domain" or $scenario == "unknown-domain" or
-            ($scenario | endswith("requester")) or
-            ($scenario == "later-domain" and $cursor != "after=null")) then 1 else 0 end) |
-          {headRefName:("airbyte-mcp-listing/issue-" + (.+200|tostring)),
-           headRepository:{nameWithOwner:"Owner/Repo"},author:{login:"github-actions",__typename:"Bot"},
-           body:(if $scenario == "unknown-domain" then "" elif ($scenario == "domain" or $scenario == "later-domain") then "Verified domain: \u0060example.com\u0060" else "Verified domain: \u0060other.example.com\u0060" end)}
-        ] + [
-          select($scenario == "duplicate-page" or $scenario == "drifting-count" or
-            ($scenario == "later-domain" and $cursor == "after=null")) |
-          {headRefName:"unrelated/issue-2"}
-        ]) | to_entries | map(.value + {number:(.key + 1 +
-          (if $scenario != "duplicate-page" and $cursor != "after=null" then 100 else 0 end))}) |
-        {data:{repository:{pullRequests:{
-          totalCount:(if $scenario == "incomplete" then 1
-            elif $scenario == "drifting-count" and $cursor != "after=null" then 3
-            elif ($scenario == "duplicate-page" or $scenario == "drifting-count" or $scenario == "later-domain") then 2
-            else length end),
-          nodes: .,
-          pageInfo:{hasNextPage:($cursor == "after=null" and
-            ($scenario == "duplicate-page" or $scenario == "drifting-count" or $scenario == "later-domain")),
-            endCursor:"cursor"}
-        }}}}'
-    exit 0
-  fi
-  [[ "$4" != *refPrefix* ]] || exit 2
+  [[ "$4" != *pullRequests* && "$4" != *refPrefix* ]] || exit 2
   id=6
   [[ "$SCENARIO" != stale-result ]] || id=8
   jq -cn --argjson id "$id" '{data:{repository:{issue:{timelineItems:{nodes:[]},comments:{nodes:[{fullDatabaseId:$id,body:"### Domain verified\\n",createdAt:"2026-01-01T00:01:00Z",author:{__typename:"Bot",login:"github-actions"}}],pageInfo:{hasPreviousPage:false}}}}}}'
@@ -244,6 +261,7 @@ case "$7" in
   rev-parse) echo base ;;
   write-tree) echo tree ;;
   -c) echo new-commit ;;
+  push) if [[ "$SCENARIO" == orphan-branches && "$8" == --force-with-lease=* ]]; then exit 1; fi ;;
 esac
 """,
         encoding="utf-8",
@@ -316,12 +334,20 @@ esac
                     "global",
                     "orphan-branches",
                     "unowned-heads",
+                    "unrelated-base",
                     "incomplete",
-                    "duplicate-page",
-                    "drifting-count",
+                    "duplicate-ref",
+                    "too-many-refs",
                     "later-domain",
                     "requester",
                     "unreadable-requester",
+                    "forbidden-requester",
+                    "timeout-requester",
+                    "404-requester",
+                    "410-requester",
+                    "301-requester",
+                    "moved-requester",
+                    "deleted-global",
                     "different-requester",
                     "unknown-domain",
                 }
@@ -339,11 +365,23 @@ esac
     api_log = (tmp_path / "api.log").read_text(encoding="utf-8")
     opens = scenario in {
         "replace",
+        "stale-closed-head",
         "same-ref",
         "orphan-branches",
         "unowned-heads",
+        "unrelated-base",
         "different-requester",
+        "404-requester",
+        "410-requester",
+        "301-requester",
+        "moved-requester",
+        "unknown-domain",
     }
+    if event in {"deleted", "transferred"}:
+        assert f"the request issue was {event}" in api_log
+        assert "repos/owner/repo/issues/123" not in api_log
+    if scenario == "unknown-domain":
+        assert "repos/owner/repo/issues/200" not in api_log
     assert ("draft=true" in api_log) == opens
     git_log = tmp_path / "git.log"
     deletion = f"--force-with-lease=refs/heads/airbyte-mcp-listing/issue-123:{'a' * 40}"
@@ -356,8 +394,12 @@ esac
         assert "- `https://example.com/callback`" in pr_body
         assert "official vendor documentation" in pr_body
     if "availability is" in message:
-        assert not (tmp_path / "git.log").exists()
+        assert not git_log.exists() or (
+            scenario == "later-domain" and "--force-with-lease=" in git_log.read_text()
+        )
         assert (tmp_path / "output").read_text().startswith("capacity=")
+    if scenario == "orphan-branches":
+        assert git_log.read_text().count("--force-with-lease=") == 11
 
 
 @pytest.mark.skipif(
