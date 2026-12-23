@@ -1,0 +1,38 @@
+#!/usr/bin/env -S uv run --locked --script --python 3.13
+# /// script
+# requires-python = ">=3.11,<3.14"
+# dependencies = ["tldextract>=5.3,<6.0"]
+# ///
+# Copyright (c) 2026 Airbyte, Inc., all rights reserved.
+"""Group verified domains by registrable domain for the listing quota."""
+
+from __future__ import annotations
+
+import argparse
+import json
+
+from tldextract import TLDExtract
+
+
+def _quota_domain(domain: str, extract: TLDExtract) -> str:
+    parts = extract(domain)
+    return parts.top_domain_under_public_suffix or parts.suffix or domain.rsplit(".", 1)[-1]
+
+
+def main() -> None:
+    """Report whether an open listing already covers the domain."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("domain")
+    parser.add_argument("open_domains", type=json.loads)
+    args = parser.parse_args()
+    extract = TLDExtract(cache_dir=None, suffix_list_urls=(), include_psl_private_domains=True)
+    key = _quota_domain(args.domain, extract)
+    print(
+        "domain"
+        if any(_quota_domain(domain, extract) == key for domain in args.open_domains)
+        else "available"
+    )
+
+
+if __name__ == "__main__":
+    main()
