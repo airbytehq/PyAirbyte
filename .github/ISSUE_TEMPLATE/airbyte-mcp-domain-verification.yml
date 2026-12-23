@@ -16,6 +16,7 @@ body:
         Human review and approval are required before it can merge.
         There can be one open listing draft per domain and ten across the repository.
         If the workflow cannot open a draft because a limit is reached, it will comment on your issue.
+        If your listing job was canceled while waiting and no draft opened, comment `/verify` again.
         A draft closes if the request no longer has current verification.
         An Airbyte maintainer must confirm each callback in the vendor's official documentation.
         The domain-verified label is a hint, not approval: a successful Domain verified comment
