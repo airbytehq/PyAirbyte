@@ -130,6 +130,9 @@ def test_listing_domain_quota_key(
         ("created", "orphan-branches", False, "https://github.com/owner/repo/pull/91"),
         ("created", "unowned-heads", False, "https://github.com/owner/repo/pull/91"),
         ("created", "incomplete", False, "availability is unknown"),
+        ("created", "duplicate-page", False, "availability is unknown"),
+        ("created", "drifting-count", False, "availability is unknown"),
+        ("created", "later-domain", False, "availability is domain"),
         ("created", "unknown-domain", False, "availability is unknown"),
         ("created", "same-ref", True, "https://github.com/owner/repo/pull/91"),
     ],
@@ -170,22 +173,35 @@ elif [[ "$2" == repos/owner/repo/issues/comments/5 ]]; then
 elif [[ "$2" == graphql ]]; then
   if [[ "$4" == *pullRequests* ]]; then
     [[ "$4" == *'states: OPEN, baseRefName: $base'* && "${10}" == base=release-candidate/v1 ]] || exit 2
-    jq -cn --arg scenario "$SCENARIO" '{
-      data:{repository:{pullRequests:{
-        nodes: ([
+    jq -cn --arg scenario "$SCENARIO" --arg cursor "${12}" '
+        ([
           select($scenario == "unowned-heads") |
           ({headRefName:"airbyte-mcp-listing/issue-2",headRepository:null,author:{login:"github-actions",__typename:"Bot"}},
            {headRefName:"airbyte-mcp-listing/issue-2",headRepository:{nameWithOwner:"fork/repo"},author:{login:"github-actions",__typename:"Bot"}},
            {headRefName:"airbyte-mcp-listing/issue-2",headRepository:{nameWithOwner:"Owner/Repo"},author:{login:"maintainer",__typename:"User"}},
            {headRefName:"unrelated/issue-2",headRepository:{nameWithOwner:"Owner/Repo"},author:{login:"github-actions",__typename:"Bot"}})
         ] + [
-          range(0; if $scenario == "global" then 10 elif ($scenario == "domain" or $scenario == "unknown-domain") then 1 else 0 end) |
+          range(0; if $scenario == "global" then 10 elif ($scenario == "domain" or $scenario == "unknown-domain" or
+            ($scenario == "later-domain" and $cursor != "after=null")) then 1 else 0 end) |
           {headRefName:("airbyte-mcp-listing/issue-" + (.+200|tostring)),
            headRepository:{nameWithOwner:"Owner/Repo"},author:{login:"github-actions",__typename:"Bot"},
-           body:(if $scenario == "unknown-domain" then "" elif $scenario == "domain" then "Verified domain: \u0060example.com\u0060" else "Verified domain: \u0060other.example.com\u0060" end)}
-        ]),
-        pageInfo:{hasNextPage:($scenario == "incomplete"),endCursor:"cursor"}
-      }}}}'
+           body:(if $scenario == "unknown-domain" then "" elif ($scenario == "domain" or $scenario == "later-domain") then "Verified domain: \u0060example.com\u0060" else "Verified domain: \u0060other.example.com\u0060" end)}
+        ] + [
+          select($scenario == "duplicate-page" or $scenario == "drifting-count" or
+            ($scenario == "later-domain" and $cursor == "after=null")) |
+          {headRefName:"unrelated/issue-2"}
+        ]) | to_entries | map(.value + {number:(.key + 1 +
+          (if $scenario != "duplicate-page" and $cursor != "after=null" then 100 else 0 end))}) |
+        {data:{repository:{pullRequests:{
+          totalCount:(if $scenario == "incomplete" then 1
+            elif $scenario == "drifting-count" and $cursor != "after=null" then 3
+            elif ($scenario == "duplicate-page" or $scenario == "drifting-count" or $scenario == "later-domain") then 2
+            else length end),
+          nodes: .,
+          pageInfo:{hasNextPage:($cursor == "after=null" and
+            ($scenario == "duplicate-page" or $scenario == "drifting-count" or $scenario == "later-domain")),
+            endCursor:"cursor"}
+        }}}}'
     exit 0
   fi
   [[ "$4" != *refPrefix* ]] || exit 2
@@ -285,6 +301,9 @@ esac
                     "orphan-branches",
                     "unowned-heads",
                     "incomplete",
+                    "duplicate-page",
+                    "drifting-count",
+                    "later-domain",
                     "unknown-domain",
                 }
                 else [pr]

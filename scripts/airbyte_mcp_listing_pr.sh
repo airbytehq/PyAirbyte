@@ -131,11 +131,13 @@ GRAPHQL
 
 listing_availability() {
   local domain=$1 query page result after=null listing open_domains='[]'
+  local total='' page_total numbers seen='[]'
   query=$(cat <<'GRAPHQL'
     query($owner: String!, $repo: String!, $base: String!, $after: String) {
       repository(owner: $owner, name: $repo) {
         pullRequests(states: OPEN, baseRefName: $base, first: 100, after: $after) {
-          nodes { headRefName headRepository { nameWithOwner } author { login __typename } body }
+          totalCount
+          nodes { number headRefName headRepository { nameWithOwner } author { login __typename } body }
           pageInfo { hasNextPage endCursor }
         }
       }
@@ -144,9 +146,26 @@ GRAPHQL
   )
   for ((page = 1; page <= 10; page++)); do
     result=$(api graphql -f query="$query" -f owner="$owner" -f repo="${GITHUB_REPOSITORY#*/}" \
-      -f base="$BASE" -F after="$after" | jq -ce '.data.repository.pullRequests |
-        select((.nodes | type) == "array" and (.pageInfo.hasNextPage | type) == "boolean")') ||
+      -f base="$BASE" -F after="$after" | jq -ce '
+        select((.errors // []) == []) | .data.repository.pullRequests |
+        select((.totalCount | type == "number" and . >= 0 and floor == .) and
+          (.nodes | type) == "array" and (.pageInfo.hasNextPage | type) == "boolean" and
+          all(.nodes[]; (.number | type == "number" and . > 0 and floor == .) and
+            (.headRefName | type) == "string"))') ||
       return 1
+    page_total=$(jq -r '.totalCount' <<< "$result")
+    [[ -z "$total" || "$total" == "$page_total" ]] || return 1
+    total=$page_total
+    numbers=$(jq -c '[.nodes[].number]' <<< "$result")
+    seen=$(jq -ce --argjson numbers "$numbers" --argjson total "$total" '
+      . + $numbers | select(length == (unique | length) and length <= $total)
+    ' <<< "$seen") || return 1
+    if [[ $(jq -r '.pageInfo.hasNextPage' <<< "$result") == false ]]; then
+      [[ $(jq 'length' <<< "$seen") == "$total" ]] || return 1
+    else
+      jq -e --argjson total "$total" 'length < $total' <<< "$seen" > /dev/null || return 1
+      [[ "$numbers" != '[]' ]] || return 1
+    fi
     listing=$(jq -ce --arg repo "$GITHUB_REPOSITORY" '
       [.nodes[] | select((.headRefName | startswith("airbyte-mcp-listing/")) and
           .headRepository != null and
