@@ -521,13 +521,22 @@ jobs:
   notify-listing-capacity:
     name: Notify requester when a listing cannot be opened
     needs: listing
-    if: needs.listing.outputs.capacity != ''
+    if: always() && (needs.listing.result == 'cancelled' || needs.listing.outputs.capacity != '')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       issues: write
     steps:
+      - name: Explain how to retry a canceled listing
+        if: needs.listing.result == 'cancelled'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          timeout --kill-after=1s 15s gh api "repos/$GITHUB_REPOSITORY/issues/$ISSUE_NUMBER/comments" \
+            -f 'body=Verification passed, but the listing job was canceled. If no draft pull request was opened, comment /verify again to retry.' > /dev/null
+
       - name: Explain why the listing draft could not be opened
+        if: needs.listing.result != 'cancelled'
         env:
           GH_TOKEN: ${{ github.token }}
           CAPACITY: ${{ needs.listing.outputs.capacity }}

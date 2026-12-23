@@ -34,6 +34,7 @@ def test_listing_and_invalidation_permissions_and_event_gates() -> None:
     assert "needs.check.outputs.entries-artifact-id" in jobs["listing"]["if"]
     assert "needs.report.outputs.verification-comment-id" in jobs["listing"]["if"]
     assert jobs["listing"]["concurrency"]["group"] == "airbyte-mcp-listing-publish"
+    assert jobs["listing"]["concurrency"]["cancel-in-progress"] is False
     assert jobs["invalidate-listing"]["permissions"] == {
         "contents": "read",
         "pull-requests": "write",
@@ -49,15 +50,28 @@ def test_listing_and_invalidation_permissions_and_event_gates() -> None:
         assert f"github.event.action == '{action}'" in invalidate
     assert "needs.prepare.outputs.allowed == 'true'" in invalidate
     assert "needs.check.outputs.result != 'verified'" in invalidate
-    assert jobs["notify-listing-capacity"]["permissions"] == {"issues": "write"}
-    assert (
-        jobs["notify-listing-capacity"]["if"] == "needs.listing.outputs.capacity != ''"
-    )
     assert [
         name
         for name, job in jobs.items()
         if job["permissions"].get("contents") == "write"
     ] == ["listing"]
+
+
+def test_listing_notice_runs_after_a_canceled_publish() -> None:
+    jobs = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"]
+    notice = jobs["notify-listing-capacity"]
+    assert notice["needs"] == "listing"
+    assert notice["permissions"] == {"issues": "write"}
+    assert "concurrency" not in notice
+    assert notice["if"] == (
+        "always() && (needs.listing.result == 'cancelled' || "
+        "needs.listing.outputs.capacity != '')"
+    )
+    canceled, capacity = notice["steps"]
+    assert canceled["if"] == "needs.listing.result == 'cancelled'"
+    assert "/issues/$ISSUE_NUMBER/comments" in canceled["run"]
+    assert "comment /verify again to retry" in canceled["run"]
+    assert capacity["if"] == "needs.listing.result != 'cancelled'"
 
 
 @pytest.mark.skipif(
