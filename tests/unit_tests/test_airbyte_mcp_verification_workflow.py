@@ -85,6 +85,7 @@ def test_listing_notice_runs_after_a_canceled_publish() -> None:
         ("b.example.co.uk", "a.example.co.uk", "domain"),
         ("other.co.uk", "example.co.uk", "available"),
         ("second.github.io", "first.github.io", "available"),
+        ("second.duckdns.org", "first.duckdns.org", "available"),
     ],
 )
 def test_listing_domain_quota_key(
@@ -133,6 +134,14 @@ def test_listing_domain_quota_key(
         ("created", "duplicate-page", False, "availability is unknown"),
         ("created", "drifting-count", False, "availability is unknown"),
         ("created", "later-domain", False, "availability is domain"),
+        ("created", "requester", False, "availability is requester"),
+        ("created", "unreadable-requester", False, "availability is unknown"),
+        (
+            "created",
+            "different-requester",
+            False,
+            "https://github.com/owner/repo/pull/91",
+        ),
         ("created", "unknown-domain", False, "availability is unknown"),
         ("created", "same-ref", True, "https://github.com/owner/repo/pull/91"),
     ],
@@ -160,7 +169,13 @@ def test_listing_job_guardrails(
 printf '%s\\n' "$*" >> "$RUNNER_TEMP/api.log"
 if [[ "$2" == repos/owner/repo/issues/123 ]]; then
   [[ "$SCENARIO" != read-failure ]] || exit 1
-  printf '%s' '{"body":"current body","state":"open","user":{"login":"requester"},"labels":[{"name":"request"},{"name":"verified"}]}'
+  printf '%s' '{"number":123,"body":"current body","state":"open","user":{"login":"requester"},"labels":[{"name":"request"},{"name":"verified"}]}'
+elif [[ "$2" == repos/owner/repo/issues/200 ]]; then
+  case "$SCENARIO" in
+    unreadable-requester) exit 1 ;;
+    requester) echo '{"number":200,"user":{"login":"Requester"}}' ;;
+    *) echo '{"number":200,"user":{"login":"different-author"}}' ;;
+  esac
 elif [[ "$2" == --method && "$3" == GET && "$4" == repos/owner/repo/pulls &&
         "$6" == state=open && "$8" == head=owner:airbyte-mcp-listing/issue-123 ]]; then
   if [[ -e "$RUNNER_TEMP/closed" ]]; then echo '[]'; else printf '%s' "$PULLS"; fi
@@ -182,6 +197,7 @@ elif [[ "$2" == graphql ]]; then
            {headRefName:"unrelated/issue-2",headRepository:{nameWithOwner:"Owner/Repo"},author:{login:"github-actions",__typename:"Bot"}})
         ] + [
           range(0; if $scenario == "global" then 10 elif ($scenario == "domain" or $scenario == "unknown-domain" or
+            ($scenario | endswith("requester")) or
             ($scenario == "later-domain" and $cursor != "after=null")) then 1 else 0 end) |
           {headRefName:("airbyte-mcp-listing/issue-" + (.+200|tostring)),
            headRepository:{nameWithOwner:"Owner/Repo"},author:{login:"github-actions",__typename:"Bot"},
@@ -304,6 +320,9 @@ esac
                     "duplicate-page",
                     "drifting-count",
                     "later-domain",
+                    "requester",
+                    "unreadable-requester",
+                    "different-requester",
                     "unknown-domain",
                 }
                 else [pr]
@@ -318,7 +337,13 @@ esac
     assert (tmp_path / "closed").exists() == closed
     assert message in result.stdout + result.stderr
     api_log = (tmp_path / "api.log").read_text(encoding="utf-8")
-    opens = scenario in {"replace", "same-ref", "orphan-branches", "unowned-heads"}
+    opens = scenario in {
+        "replace",
+        "same-ref",
+        "orphan-branches",
+        "unowned-heads",
+        "different-requester",
+    }
     assert ("draft=true" in api_log) == opens
     git_log = tmp_path / "git.log"
     deletion = f"--force-with-lease=refs/heads/airbyte-mcp-listing/issue-123:{'a' * 40}"

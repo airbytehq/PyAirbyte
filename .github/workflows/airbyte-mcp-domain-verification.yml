@@ -542,6 +542,7 @@ jobs:
           CAPACITY: ${{ needs.listing.outputs.capacity }}
         run: |
           case "$CAPACITY" in
+            requester) reason="You already have an open listing pull request for another request." ;;
             domain) reason="There is already an open listing pull request for this registrable domain." ;;
             global) reason="The repository has reached its limit of open listing pull requests." ;;
             unknown) reason="The workflow could not confirm how many listing pull requests are open." ;;
