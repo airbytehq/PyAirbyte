@@ -14,7 +14,8 @@ body:
         of the domain for this request; it is not bound to the redirect URL list.
         When your `/verify` passes, the workflow opens a draft pull request to list the redirects.
         Human review and approval are required before it can merge.
-        There can be one open listing draft per registrable domain (including its subdomains) and ten across the repository.
+        There can be one open listing draft per requester and per registrable domain (including its subdomains),
+        and ten across the repository.
         If the workflow cannot open a draft because a limit is reached, it will comment on your issue.
         If your listing job was canceled while waiting and no draft opened, comment `/verify` again.
         A draft closes if the request no longer has current verification.

@@ -130,44 +130,59 @@ GRAPHQL
 }
 
 listing_availability() {
-  local domain=$1 query page result after=null listing open_domains='[]'
+  local domain=$1 query page result after=null listing open_listings='[]'
+  local total='' page_total numbers seen='[]'
+  local requester issue author open_domains
+  requester=$(issue_author "$ISSUE_NUMBER" < "$RUNNER_TEMP/listing-issue.json") || return 1
   query=$(cat <<'GRAPHQL'
-    query($owner: String!, $repo: String!, $after: String) {
+    query($owner: String!, $repo: String!, $base: String!, $after: String) {
       repository(owner: $owner, name: $repo) {
-        refs(refPrefix: "refs/heads/", query: "airbyte-mcp-listing/", first: 50, after: $after) {
-          nodes {
-            name
-            associatedPullRequests(states: OPEN, first: 10) {
-              nodes { headRefName headRepository { nameWithOwner } author { login __typename } body }
-              pageInfo { hasNextPage }
-            }
-          }
+        pullRequests(states: OPEN, baseRefName: $base, first: 100, after: $after) {
+          totalCount
+          nodes { number headRefName headRepository { nameWithOwner } author { login __typename } body }
           pageInfo { hasNextPage endCursor }
         }
       }
     }
 GRAPHQL
   )
-  for ((page = 1; page <= 6; page++)); do
+  for ((page = 1; page <= 10; page++)); do
     result=$(api graphql -f query="$query" -f owner="$owner" -f repo="${GITHUB_REPOSITORY#*/}" \
-      -F after="$after" | jq -ce '.data.repository.refs |
-        select((.nodes | type) == "array" and (.pageInfo.hasNextPage | type) == "boolean")') ||
+      -f base="$BASE" -F after="$after" | jq -ce '
+        select((.errors // []) == []) | .data.repository.pullRequests |
+        select((.totalCount | type == "number" and . >= 0 and floor == .) and
+          (.nodes | type) == "array" and (.pageInfo.hasNextPage | type) == "boolean" and
+          all(.nodes[]; (.number | type == "number" and . > 0 and floor == .) and
+            (.headRefName | type) == "string"))') ||
       return 1
+    page_total=$(jq -r '.totalCount' <<< "$result")
+    [[ -z "$total" || "$total" == "$page_total" ]] || return 1
+    total=$page_total
+    numbers=$(jq -c '[.nodes[].number]' <<< "$result")
+    seen=$(jq -ce --argjson numbers "$numbers" --argjson total "$total" '
+      . + $numbers | select(length == (unique | length) and length <= $total)
+    ' <<< "$seen") || return 1
+    if [[ $(jq -r '.pageInfo.hasNextPage' <<< "$result") == false ]]; then
+      [[ $(jq 'length' <<< "$seen") == "$total" ]] || return 1
+    else
+      jq -e --argjson total "$total" 'length < $total' <<< "$seen" > /dev/null || return 1
+      [[ "$numbers" != '[]' ]] || return 1
+    fi
     listing=$(jq -ce --arg repo "$GITHUB_REPOSITORY" '
-      [.nodes[] | .name as $head | select($head | startswith("airbyte-mcp-listing/")) |
-        .associatedPullRequests |
-        if (.nodes | type) != "array" or .pageInfo.hasNextPage != false
-          then error("Incomplete listing PR lookup") else .nodes[] end |
-        select(.headRefName == $head and .headRepository != null and
+      [.nodes[] | select((.headRefName | startswith("airbyte-mcp-listing/")) and
+          .headRepository != null and
           (.headRepository.nameWithOwner | ascii_downcase) == ($repo | ascii_downcase) and
           .author.__typename == "Bot" and
           (.author.login == "github-actions" or .author.login == "github-actions[bot]")) |
-          [.body | split("\n")[] |
-            capture("^Verified domain: \u0060(?<domain>[a-z0-9.-]{1,253})\u0060$").domain] |
-          if length == 1 then .[0] else error("Unknown listing PR domain") end]' <<< "$result") || return 1
-    open_domains=$(jq -c --argjson listing "$listing" '. + $listing' <<< "$open_domains") ||
+        [.headRefName | capture("^airbyte-mcp-listing/issue-(?<issue>[1-9][0-9]{0,6})$").issue] as $issues |
+        [.body | split("\n")[] |
+          capture("^Verified domain: \u0060(?<domain>[a-z0-9.-]{1,253})\u0060$").domain] as $domains |
+        if ($issues | length) == 1 and ($domains | length) == 1
+        then {issue: $issues[0], domain: $domains[0]}
+        else error("Unknown listing PR issue or domain") end]' <<< "$result") || return 1
+    open_listings=$(jq -c --argjson listing "$listing" '. + $listing' <<< "$open_listings") ||
       return 1
-    if (($(jq 'length' <<< "$open_domains") >= listing_limit)); then
+    if (($(jq 'length' <<< "$open_listings") >= listing_limit)); then
       echo global
       return 0
     fi
@@ -177,8 +192,22 @@ GRAPHQL
     after=$(jq -er '.pageInfo.endCursor | strings | select(length > 0)' <<< "$result") ||
       return 1
   done
-  ((page <= 6)) || return 1
+  ((page <= 10)) || return 1
+  for issue in $(jq -r '.[].issue' <<< "$open_listings"); do
+    author=$(api "$repository/issues/$issue" | issue_author "$issue") || return 1
+    if [[ "$author" == "$requester" ]]; then
+      echo requester
+      return 0
+    fi
+  done
+  open_domains=$(jq -c 'map(.domain)' <<< "$open_listings") || return 1
   env -u GH_TOKEN source/scripts/airbyte_mcp_listing_domain.uv "$domain" "$open_domains"
+}
+
+issue_author() {
+  jq -er --argjson issue "$1" '
+    select(.number == $issue and (has("pull_request") | not)) |
+    .user.login | strings | select(length > 0) | ascii_downcase'
 }
 
 report_capacity() {
