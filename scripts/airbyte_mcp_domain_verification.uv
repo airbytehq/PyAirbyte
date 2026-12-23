@@ -16,8 +16,10 @@ import os
 import re
 import socket
 import ssl
+import sys
 import time
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
@@ -34,6 +36,7 @@ import dns.resolver
 
 
 if TYPE_CHECKING:
+    from airbyte_mcp_recheck_results import HistoryOrigin, RecheckResult
     from airbyte_mcp_trusted_list import VerifiedEntry
 
 
@@ -53,6 +56,9 @@ DNS_ATTEMPTS = 2
 TLS_TIMEOUT = 5
 HTTPS_PORT = 443
 REQUEST_TIMEOUT = 90
+RECHECK_RETRY_DELAY = 30
+RECHECK_TIMEOUT = 20 * 60
+REMOVAL_DELAY = timedelta(days=6)
 CERTIFICATE_EXPIRED = 10
 CERTIFICATE_HOSTNAME_MISMATCH = 62
 
@@ -482,18 +488,37 @@ def _host_error(host: str, resolver: _PublicResolver, deadline: float) -> str | 
 
 def verify(request: Request) -> list[str]:
     """Return verification failures, checking the TXT record before any TLS connections."""
-    deadline = time.monotonic() + REQUEST_TIMEOUT
-    resolver = _PublicResolver(deadline)
     try:
-        if errors := _txt_errors(request, resolver, deadline):
-            return errors
-        return [
-            error
-            for host in request.hosts
-            if (error := _host_error(host, resolver, deadline)) is not None
-        ]
+        return _verify_before(request, time.monotonic() + REQUEST_TIMEOUT)
     except _DeadlineExceededError:
-        return [f"Verification did not finish within {REQUEST_TIMEOUT} seconds."]
+        return _request_timeout_errors()
+
+
+def _request_timeout_errors() -> list[str]:
+    return [f"Verification did not finish within {REQUEST_TIMEOUT} seconds."]
+
+
+def _verify_before(request: Request, deadline: float) -> list[str]:
+    resolver = _PublicResolver(deadline)
+    if errors := _txt_errors(request, resolver, deadline):
+        return errors
+    return [
+        error
+        for host in request.hosts
+        if (error := _host_error(host, resolver, deadline)) is not None
+    ]
+
+
+def _recheck_failures(request: Request, deadline: float) -> list[str]:
+    request_deadline = time.monotonic() + REQUEST_TIMEOUT
+    try:
+        errors = _verify_before(request, min(deadline, request_deadline))
+    except _DeadlineExceededError:
+        if deadline <= request_deadline:
+            raise
+        errors = _request_timeout_errors()
+    _remaining(deadline, RECHECK_TIMEOUT)
+    return errors
 
 
 def _verified_entries(request: Request) -> str:
@@ -553,6 +578,178 @@ def _listed_request(issue: int, entries: list[VerifiedEntry]) -> Request:
     if len(request.hosts) > MAX_HOSTS:
         raise ValueError(f"This issue has more than {MAX_HOSTS} redirect hosts.")
     return request
+
+
+def _prior_failure(
+    previous: RecheckResult | None, digest: str
+) -> tuple[datetime | None, list[str]]:
+    if previous is None or previous.fingerprint != digest or previous.first_failure_at is None:
+        return None, []
+    return previous.first_failure_at, (
+        previous.errors if previous.status == "fail" else previous.previous_errors
+    )
+
+
+def _recheck_action(
+    issue: int, digest: str, errors: list[str], previous: RecheckResult | None, now: datetime
+) -> RecheckResult:
+    from airbyte_mcp_recheck_results import RecheckResult  # noqa: PLC0415
+
+    first_failure, prior_errors = _prior_failure(previous, digest)
+    if not errors:
+        return RecheckResult(
+            issue=issue,
+            status="pass",
+            action="recover" if first_failure else "none",
+            errors=errors,
+            previous_errors=[],
+            fingerprint=digest,
+        )
+    if first_failure is None:
+        # Lost history restarts the warning interval; absence never counts toward removal.
+        action = "warn"
+    elif now - first_failure >= REMOVAL_DELAY:
+        action = "propose-removal"
+    else:
+        action = "none"
+    return RecheckResult(
+        issue=issue,
+        status="fail",
+        action=action,
+        errors=errors,
+        previous_errors=prior_errors if action == "propose-removal" else [],
+        fingerprint=digest,
+        first_failure_at=first_failure or now,
+    )
+
+
+def _ordered_issues(
+    issues: list[int], previous: dict[int, RecheckResult], now: datetime
+) -> list[int]:
+    if not issues:
+        return issues
+    completed = {issue for issue, row in previous.items() if row.status in {"pass", "fail"}}
+    offset = (now.date().toordinal() // 7) % len(issues)
+    rotated = issues[offset:] + issues[:offset]
+    return sorted(rotated, key=completed.__contains__)
+
+
+def _load_previous_rechecks(
+    path: Path | None, run_created_at: datetime | None, now: datetime
+) -> dict[int, RecheckResult]:
+    if path is None or run_created_at is None:
+        return {}
+    try:
+        from airbyte_mcp_recheck_results import read_history  # noqa: PLC0415
+
+        snapshot = read_history(path, now, run_created_at=run_created_at)
+    except (OSError, ValueError):
+        print(
+            "No readable prior recheck history; failure warnings start a new interval.",
+            file=sys.stderr,
+        )
+        return {}
+    return {row.issue: row for row in snapshot.results}
+
+
+def _recheck_list(
+    list_file: Path,
+    results_file: Path,
+    previous_file: Path | None = None,
+    history: HistoryOrigin | None = None,
+    *,
+    previous_run_created_at: datetime | None = None,
+) -> None:
+    from airbyte_mcp_trusted_list import TrustedList, fingerprint  # noqa: PLC0415
+
+    trusted = TrustedList.read(list_file)
+    results: dict[int, RecheckResult] = {}
+    pending: list[tuple[Request, str, RecheckResult | None, list[str], float]] = []
+    deadline = time.monotonic() + RECHECK_TIMEOUT
+    now = datetime.now(tz=timezone.utc)
+    previous_results = _load_previous_rechecks(previous_file, previous_run_created_at, now)
+
+    def save(result: RecheckResult) -> None:
+        results[result.issue] = result
+        _save_recheck_results(results_file, trusted.digest, results, history)
+
+    groups = trusted.groups()
+    fingerprints = {issue: fingerprint(entries) for issue, entries in groups.items()}
+    for issue, digest in fingerprints.items():
+        results[issue] = _recheck_error(
+            issue, digest, previous_results.get(issue), "Recheck did not finish."
+        )
+    _save_recheck_results(results_file, trusted.digest, results, history)
+    for issue in _ordered_issues(list(groups), previous_results, now):
+        entries = groups[issue]
+        digest = fingerprints[issue]
+        previous = previous_results.get(issue)
+        try:
+            request = _listed_request(issue, entries)
+        except ValueError as error:
+            save(_recheck_error(issue, digest, previous, str(error)))
+            continue
+        try:
+            _remaining(deadline, RECHECK_TIMEOUT)
+            errors = _recheck_failures(request, deadline)
+        except Exception:
+            save(_recheck_error(issue, digest, previous))
+            continue
+        if errors:
+            pending.append(
+                (request, digest, previous, errors, time.monotonic() + RECHECK_RETRY_DELAY)
+            )
+        else:
+            save(_recheck_action(issue, digest, errors, previous, now))
+
+    for request, digest, previous, first_errors, retry_at in pending:
+        delay = max(0.0, retry_at - time.monotonic())
+        if time.monotonic() + delay >= deadline:
+            save(_recheck_action(request.issue, digest, first_errors, previous, now))
+            continue
+        if delay:
+            time.sleep(delay)
+        try:
+            errors = _recheck_failures(request, deadline)
+        except _DeadlineExceededError:
+            save(_recheck_action(request.issue, digest, first_errors, previous, now))
+        except Exception:
+            save(_recheck_error(request.issue, digest, previous))
+        else:
+            save(_recheck_action(request.issue, digest, errors, previous, now))
+
+
+def _recheck_error(
+    issue: int,
+    digest: str,
+    previous: RecheckResult | None = None,
+    reason: str = "Recheck could not complete.",
+) -> RecheckResult:
+    from airbyte_mcp_recheck_results import RecheckResult  # noqa: PLC0415
+
+    first_failure, prior_errors = _prior_failure(previous, digest)
+    return RecheckResult(
+        issue=issue,
+        status="error",
+        action="none",
+        errors=[reason],
+        previous_errors=prior_errors,
+        fingerprint=digest,
+        first_failure_at=first_failure,
+    )
+
+
+def _save_recheck_results(
+    path: Path, digest: str, results: dict[int, RecheckResult], history: HistoryOrigin | None
+) -> None:
+    from airbyte_mcp_recheck_results import RecheckResults  # noqa: PLC0415
+
+    payload = RecheckResults(list_sha256=digest, results=list(results.values()), history=history)
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(
+        payload.model_dump_json(indent=2, exclude_none=True) + "\n", encoding="utf-8"
+    )
+    temporary.replace(path)
 
 
 def _accepts_contract_entries(entries: list[object]) -> bool:
@@ -621,10 +818,11 @@ def _run_request(args: argparse.Namespace) -> None:
         )
 
 
-def main() -> None:
-    """Handle the command-line request."""
-    parser = argparse.ArgumentParser(description=__doc__)
-    commands = parser.add_subparsers(dest="command", required=True)
+def _run_creation_time(value: str) -> datetime:
+    return datetime.strptime(value, "%Y-%m-%dT%H:%M:%S%z")
+
+
+def _register_request_commands(commands: argparse._SubParsersAction) -> None:
     for command, help_text in (
         ("check", "Validate a request without contacting the network."),
         ("verify", "Verify DNS domain control and redirect host TLS certificates."),
@@ -634,19 +832,84 @@ def main() -> None:
         request_parser.add_argument("--issue-number", required=True, type=_positive_issue)
         request_parser.add_argument("--body-file", required=True, type=Path)
         request_parser.add_argument("--comment-file", required=True, type=Path)
+
         request_parser.add_argument(
             "--entries-file", type=Path, required=command == "prepare-addition"
         )
         if command == "prepare-addition":
             request_parser.add_argument("--list-file", required=True, type=Path)
+
+
+def main() -> None:
+    """Handle the command-line request."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    _register_request_commands(commands)
+
+    recheck = commands.add_parser("recheck", help="Recheck listed redirects.")
+    recheck.add_argument("--list-file", required=True, type=Path)
+    recheck.add_argument("--results-file", required=True, type=Path)
+    recheck.add_argument("--previous-results-file", type=Path)
+    recheck.add_argument("--previous-run-created-at", type=_run_creation_time)
+    recheck.add_argument("--record-history", action="store_true")
+    validate_history = commands.add_parser("validate-recheck-history")
+    validate_history.add_argument("--results-file", required=True, type=Path)
+    validate_history.add_argument("--run-id", required=True, type=int)
+    validate_history.add_argument("--run-attempt", required=True, type=int)
+    validate_history.add_argument("--run-created-at", required=True, type=_run_creation_time)
     contract = commands.add_parser("check-contract", help="Check shared redirect validation cases.")
     contract.add_argument("--fixture", required=True, type=Path)
+    list_issues = commands.add_parser(
+        "list-issues", help="Print the issue numbers in the trusted list."
+    )
+    list_issues.add_argument("--list-file", required=True, type=Path)
+    remove = commands.add_parser("remove", help="Remove only the entries for one issue.")
+    remove.add_argument("--list-file", required=True, type=Path)
+    remove.add_argument("--issue", required=True, type=_positive_issue)
     args = parser.parse_args()
+
     try:
         if args.command == "prepare-addition":
             _prepare_addition(args)
+        elif args.command == "recheck":
+            from airbyte_mcp_recheck_results import HistoryOrigin  # noqa: PLC0415
+
+            history = None
+            if args.record_history:
+                history = HistoryOrigin(
+                    run_id=int(os.environ["GITHUB_RUN_ID"]),
+                    run_attempt=int(os.environ["GITHUB_RUN_ATTEMPT"]),
+                    dry_run=False,
+                )
+            _recheck_list(
+                args.list_file,
+                args.results_file,
+                args.previous_results_file,
+                history,
+                previous_run_created_at=args.previous_run_created_at,
+            )
+        elif args.command == "validate-recheck-history":
+            from airbyte_mcp_recheck_results import HistoryOrigin, read_history  # noqa: PLC0415
+
+            read_history(
+                args.results_file,
+                datetime.now(tz=timezone.utc),
+                run_created_at=args.run_created_at,
+                origin=HistoryOrigin(
+                    run_id=args.run_id, run_attempt=args.run_attempt, dry_run=False
+                ),
+            )
         elif args.command == "check-contract":
             _check_contract(args.fixture)
+        elif args.command == "list-issues":
+            from airbyte_mcp_trusted_list import TrustedList  # noqa: PLC0415
+
+            for issue in TrustedList.read(args.list_file).groups():
+                sys.stdout.write(f"{issue}\n")
+        elif args.command == "remove":
+            from airbyte_mcp_trusted_list import TrustedList  # noqa: PLC0415
+
+            args.list_file.write_bytes(TrustedList.read(args.list_file).without_issue(args.issue))
         else:
             _run_request(args)
     except (ValueError, OSError) as error:

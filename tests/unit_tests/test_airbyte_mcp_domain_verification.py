@@ -3,14 +3,16 @@
 
 from __future__ import annotations
 
-import importlib.machinery
-import importlib.util
 import argparse
 import hashlib
+import importlib.machinery
+import importlib.util
 import json
 import ssl
+import subprocess
 import sys
 import time
+from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -42,7 +44,11 @@ SPEC = importlib.util.spec_from_file_location(LOADER.name, SCRIPT_FILE, loader=L
 assert SPEC is not None
 verification = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = verification
-LOADER.exec_module(verification)
+with pytest.MonkeyPatch.context() as import_path:
+    import_path.syspath_prepend(str(SCRIPT_FILE.parent))
+    LOADER.exec_module(verification)
+    trusted_list = importlib.import_module("airbyte_mcp_trusted_list")
+    recheck_results = importlib.import_module("airbyte_mcp_recheck_results")
 
 VALID_FORM = {
     "Company or app name": "Example App",
@@ -300,6 +306,76 @@ def test_exact_uri_preserves_path(path: str) -> None:
     )
 
 
+def test_request_script_exports_canonical_uri_through_runpy(tmp_path: Path) -> None:
+    code = "; ".join([
+        "import runpy, sys",
+        "canonical_uri = runpy.run_path(sys.argv[1])['canonical_uri']",
+        "uri = canonical_uri('https://App.Example.com/cb', 'example.com')",
+        "assert uri == 'https://app.example.com/cb'",
+    ])
+    subprocess.run(
+        [sys.executable, "-I", "-c", code, str(SCRIPT_FILE)],
+        cwd=tmp_path,
+        check=True,
+        timeout=10,
+    )
+
+
+@pytest.mark.parametrize(
+    ("case", "valid"),
+    [
+        pytest.param(case, valid, id=case["id"])
+        for section, valid in (
+            ("valid_verified_entries", True),
+            ("invalid_verified_entries", False),
+        )
+        for case in _SHARED_CASES[section]
+    ],
+)
+def test_request_and_trusted_reader_share_callback_rules(
+    tmp_path: Path, case: dict, valid: bool
+) -> None:
+    entry = case["verified"][0]
+    path = tmp_path / "list.json"
+    path.write_bytes(
+        (json.dumps({"legacy": [], "verified": [entry]}, indent=2) + "\n").encode()
+    )
+    if not valid:
+        with pytest.raises(ValueError):
+            trusted_list.TrustedList.read(path)
+        return
+    trusted = trusted_list.TrustedList.read(path)
+    assert trusted.groups()[entry["issue_number"]][0].model_dump() == entry
+
+
+@pytest.mark.parametrize(
+    ("case", "valid"),
+    [
+        pytest.param(case, valid, id=case["id"])
+        for section, valid in (
+            ("valid_grouped_lists", True),
+            ("invalid_grouped_lists", False),
+        )
+        for case in _SHARED_CASES[section]
+    ],
+)
+def test_recheck_uses_shared_grouped_contract(
+    tmp_path: Path, case: dict, valid: bool
+) -> None:
+    path = tmp_path / "list.json"
+    path.write_bytes(json.dumps({"legacy": [], "verified": case["verified"]}).encode())
+    groups = trusted_list.TrustedList.read(path).groups()
+    accepted = True
+    for issue, entries in groups.items():
+        try:
+            request = verification._listed_request(issue, entries)
+        except ValueError:
+            accepted = False
+        else:
+            assert request.uris == tuple(entry.uri for entry in entries)
+    assert accepted is valid
+
+
 @pytest.mark.parametrize(
     ("uris", "message"),
     [
@@ -479,6 +555,15 @@ def test_verify_comment_binds_json_entry_to_checked_body(
             }
         ],
         indent=2,
+    )
+    trusted_file = tmp_path / "entries.json"
+    trusted_file.write_bytes(
+        (
+            json.dumps({"legacy": [], "verified": json.loads(entries)}, indent=2) + "\n"
+        ).encode()
+    )
+    assert trusted_list.TrustedList.read(trusted_file).groups()[123][0].uri == (
+        "https://app.example.com/oauth/Callback"
     )
 
 
@@ -714,3 +799,575 @@ def test_verify_stops_before_host_lookup_on_txt_failure(
         else "TXT record not found"
     )
     assert verification.verify(request_data) == [expected]
+
+
+SAMPLE_LEGACY = ["https://*.legacy.test/callback"]
+SAMPLE_VERIFIED = [
+    {
+        "uri": f"https://{host}.example.com/{path}",
+        "verified_domain": "example.com",
+        "issue_number": issue,
+    }
+    for host, path, issue in [
+        ("good", "cb", 123),
+        ("bad", "cb", 123),
+        ("good", "other", 124),
+    ]
+]
+SAMPLE_LIST = (
+    json.dumps({"legacy": SAMPLE_LEGACY, "verified": SAMPLE_VERIFIED}, indent=2) + "\n"
+)
+
+
+def _history_origin(run_id: int) -> recheck_results.HistoryOrigin:
+    return recheck_results.HistoryOrigin(run_id=run_id, run_attempt=1, dry_run=False)
+
+
+def test_recheck_checks_each_listed_issue_and_retries_failures(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    trusted_file = tmp_path / "trusted.json"
+    trusted_file.write_bytes(SAMPLE_LIST.encode())
+    results_file = tmp_path / "results.json"
+    previous = tmp_path / "previous.json"
+    now = datetime.now(tz=timezone.utc)
+    trusted = trusted_list.TrustedList.read(trusted_file)
+    prior = verification._recheck_action(
+        123,
+        trusted_list.fingerprint(trusted.groups()[123]),
+        ["Prior DNS failure"],
+        None,
+        now - timedelta(days=7),
+    )
+    verification._save_recheck_results(
+        previous, trusted.digest, {123: prior}, _history_origin(12)
+    )
+    checked: list[str] = []
+    delays: list[int] = []
+    monkeypatch.setattr(verification, "_txt_errors", lambda *_: [])
+    clock = [0.0]
+    monkeypatch.setattr(verification.time, "monotonic", lambda: clock[0])
+
+    def sleep(delay: float) -> None:
+        delays.append(delay)
+        clock[0] += delay
+
+    monkeypatch.setattr(verification.time, "sleep", sleep)
+
+    def host_error(host: str, *_args: object) -> str | None:
+        checked.append(host)
+        return "TLS failed" if host == "bad.example.com" else None
+
+    monkeypatch.setattr(verification, "_host_error", host_error)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            str(SCRIPT_FILE),
+            "recheck",
+            "--list-file",
+            str(trusted_file),
+            "--previous-results-file",
+            str(previous),
+            "--previous-run-created-at",
+            (now - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "--results-file",
+            str(results_file),
+        ],
+    )
+
+    verification.main()
+
+    outcomes = json.loads(results_file.read_text(encoding="utf-8"))["results"]
+    assert delays == [30]
+    assert sorted(checked) == sorted([
+        "good.example.com",
+        "bad.example.com",
+        "good.example.com",
+        "good.example.com",
+        "bad.example.com",
+    ])
+    groups = trusted_list.TrustedList.read(trusted_file).groups()
+    outcomes.sort(key=lambda result: result["issue"])
+    assert outcomes == [
+        {
+            "issue": 123,
+            "status": "fail",
+            "action": "propose-removal",
+            "errors": ["TLS failed"],
+            "previous_errors": ["Prior DNS failure"],
+            "fingerprint": trusted_list.fingerprint(groups[123]),
+            "first_failure_at": prior.model_dump(mode="json")["first_failure_at"],
+        },
+        {
+            "issue": 124,
+            "status": "pass",
+            "action": "none",
+            "errors": [],
+            "previous_errors": [],
+            "fingerprint": trusted_list.fingerprint(groups[124]),
+        },
+    ]
+
+
+def test_recheck_without_readable_history_starts_a_new_warning_interval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    trusted_file = tmp_path / "trusted.json"
+    trusted_file.write_bytes(SAMPLE_LIST.encode())
+    previous = tmp_path / "previous.json"
+    previous.write_text("not JSON")
+    results_file = tmp_path / "results.json"
+    monkeypatch.setattr(
+        verification, "_verify_before", lambda *_: ["Missing DNS proof"]
+    )
+    monkeypatch.setattr(verification, "RECHECK_RETRY_DELAY", 0)
+
+    verification._recheck_list(
+        trusted_file,
+        results_file,
+        previous,
+        _history_origin(13),
+        previous_run_created_at=datetime.now(tz=timezone.utc),
+    )
+
+    results = json.loads(results_file.read_bytes())["results"]
+    assert sorted((row["issue"], row["status"], row["action"]) for row in results) == [
+        (123, "fail", "warn"),
+        (124, "fail", "warn"),
+    ]
+
+
+def test_recheck_surfaces_invalid_group_without_counting_it_as_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    trusted_file = tmp_path / "trusted.json"
+    verified = [
+        SAMPLE_VERIFIED[0],
+        {**SAMPLE_VERIFIED[1], "verified_domain": "bad.example.com"},
+        SAMPLE_VERIFIED[2],
+    ]
+    trusted_file.write_bytes(
+        json.dumps({"legacy": SAMPLE_LEGACY, "verified": verified}).encode()
+    )
+    results_file = tmp_path / "results.json"
+    checked = []
+
+    def verify(request: verification.Request, _deadline: float) -> list[str]:
+        checked.append(request.issue)
+        return []
+
+    monkeypatch.setattr(verification, "_verify_before", verify)
+
+    verification._recheck_list(trusted_file, results_file)
+
+    assert checked == [124]
+    error, passing = sorted(
+        json.loads(results_file.read_bytes())["results"], key=lambda row: row["issue"]
+    )
+    assert (error["issue"], error["status"], error["action"]) == (123, "error", "none")
+    assert error["errors"] == ["Each issue must use one valid verification domain."]
+    assert error["previous_errors"] == []
+    assert passing["status"] == "pass"
+
+
+def test_recheck_keeps_same_domain_issues_independent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "trusted.json"
+    verified = [
+        {
+            "uri": f"https://host{issue}-{host}.example.com/cb",
+            "verified_domain": "example.com",
+            "issue_number": issue,
+        }
+        for issue in (11, 12, 13)
+        for host in range(4)
+    ]
+    path.write_bytes(json.dumps({"legacy": [], "verified": verified}).encode())
+    output = tmp_path / "results.json"
+    monkeypatch.setattr(
+        verification,
+        "_verify_before",
+        lambda request, _: [] if len(request.uris) == 4 else ["Wrong group"],
+    )
+    verification._recheck_list(path, output)
+    assert sorted(
+        (row["issue"], row["status"])
+        for row in json.loads(output.read_bytes())["results"]
+    ) == [(11, "pass"), (12, "pass"), (13, "pass")]
+    remaining = json.loads(trusted_list.TrustedList.read(path).without_issue(12))
+    assert remaining["verified"] == [
+        row for row in verified if row["issue_number"] != 12
+    ]
+
+
+def test_recheck_orders_unfinished_before_completed_and_rotates() -> None:
+    now = datetime(2026, 12, 21, tzinfo=timezone.utc)
+    previous = {
+        2: verification._recheck_action(2, "a" * 64, [], None, now),
+        3: verification._recheck_error(3, "b" * 64),
+    }
+    issues = [1, 2, 3, 4]
+    assert verification._ordered_issues(issues, previous, now)[-1] == 2
+    assert verification._ordered_issues(
+        issues, previous, now
+    ) != verification._ordered_issues(issues, previous, now + timedelta(weeks=1))
+
+
+def test_shared_redirect_contract_command(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.syspath_prepend(str(SCRIPT_FILE.parent))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [str(SCRIPT_FILE), "check-contract", "--fixture", str(_SHARED_CASES_PATH)],
+    )
+    verification.main()
+    bad_fixture = tmp_path / "bad.json"
+    wrong = {
+        **_SHARED_CASES,
+        "valid_grouped_lists": [_SHARED_CASES["invalid_grouped_lists"][0]],
+    }
+    bad_fixture.write_text(json.dumps(wrong))
+    sys.argv[-1] = str(bad_fixture)
+    with pytest.raises(SystemExit) as error:
+        verification.main()
+    assert error.value.code == 2
+
+
+def test_recheck_request_timeouts_advance_failure_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "trusted.json"
+    path.write_bytes(
+        json.dumps({"legacy": [], "verified": SAMPLE_VERIFIED[:1]}).encode()
+    )
+    output = tmp_path / "results.json"
+    now = datetime(2026, 12, 7, tzinfo=timezone.utc)
+    days = [0]
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> datetime:
+            return now + timedelta(days=days[0])
+
+    monkeypatch.setattr(verification, "datetime", Clock)
+    clock = [0.0]
+
+    def verify(_request: verification.Request, deadline: float) -> list[str]:
+        clock[0] = deadline
+        raise verification._DeadlineExceededError()
+
+    def sleep(delay: float) -> None:
+        clock[0] += delay
+
+    monkeypatch.setattr(verification.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(verification.time, "sleep", sleep)
+    monkeypatch.setattr(verification, "_verify_before", verify)
+    verification._recheck_list(path, output, history=_history_origin(21))
+    first = json.loads(output.read_bytes())["results"][0]
+    assert (first["status"], first["action"]) == ("fail", "warn")
+    previous = tmp_path / "previous.json"
+    output.rename(previous)
+    days[0] = 7
+    verification._recheck_list(
+        path, output, previous, _history_origin(22), previous_run_created_at=now
+    )
+    second = json.loads(output.read_bytes())["results"][0]
+    assert (second["status"], second["action"]) == ("fail", "propose-removal")
+    assert second["first_failure_at"] == first["first_failure_at"]
+    output.replace(previous)
+    days[0] = 14
+    with monkeypatch.context() as budget:
+        budget.setattr(verification, "RECHECK_TIMEOUT", 1)
+        verification._recheck_list(
+            path,
+            output,
+            previous,
+            _history_origin(23),
+            previous_run_created_at=now + timedelta(days=7),
+        )
+    exhausted = json.loads(output.read_bytes())["results"][0]
+    assert (exhausted["status"], exhausted["action"]) == ("error", "none")
+    assert exhausted["first_failure_at"] == first["first_failure_at"]
+    assert exhausted["fingerprint"] == first["fingerprint"]
+    assert exhausted["previous_errors"] == first["errors"]
+    exhausted_history = output.rename(tmp_path / "exhausted.json")
+    days[0] = 21
+    verification._recheck_list(
+        path,
+        output,
+        exhausted_history,
+        _history_origin(24),
+        previous_run_created_at=now + timedelta(days=14),
+    )
+    retried = json.loads(output.read_bytes())["results"][0]
+    assert (retried["status"], retried["action"]) == ("fail", "propose-removal")
+    assert retried["first_failure_at"] == first["first_failure_at"]
+    assert retried["previous_errors"] == first["errors"]
+
+
+@pytest.mark.parametrize(("budget", "attempts"), [(100, 1), (130, 2)])
+def test_recheck_keeps_first_failure_when_budget_prevents_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, budget: int, attempts: int
+) -> None:
+    trusted = tmp_path / "trusted.json"
+    trusted.write_text(json.dumps({"legacy": [], "verified": SAMPLE_VERIFIED[:1]}))
+    clock = 0.0
+    deadlines: list[float] = []
+    start = datetime(2026, 12, 7, tzinfo=timezone.utc)
+    now = start
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> datetime:
+            return now
+
+    def verify(_request: verification.Request, deadline: float) -> list[str]:
+        nonlocal clock
+        deadlines.append(deadline)
+        clock = deadline
+        raise verification._DeadlineExceededError
+
+    def sleep(delay: float) -> None:
+        nonlocal clock
+        clock += delay
+
+    monkeypatch.setattr(verification, "datetime", Clock)
+    monkeypatch.setattr(verification, "RECHECK_TIMEOUT", budget)
+    monkeypatch.setattr(verification, "_verify_before", verify)
+    monkeypatch.setattr(verification.time, "monotonic", lambda: clock)
+    monkeypatch.setattr(verification.time, "sleep", sleep)
+    previous = tmp_path / "previous.json"
+    verification._recheck_list(trusted, previous, history=_history_origin(1))
+    [first] = json.loads(previous.read_bytes())["results"]
+    assert (first["status"], first["action"]) == ("fail", "warn")
+    assert len(deadlines) == attempts
+
+    for age, expected in [(5, "none"), (10, "propose-removal"), (11, "warn")]:
+        now = start + timedelta(days=age)
+        output = tmp_path / "results.json"
+        verification._recheck_list(
+            trusted, output, previous, previous_run_created_at=start
+        )
+        [result] = json.loads(output.read_bytes())["results"]
+        assert (result["status"], result["action"]) == ("fail", expected)
+        assert (result["first_failure_at"] == first["first_failure_at"]) == (age <= 10)
+
+
+@pytest.mark.parametrize("changed_fingerprint", [False, True])
+def test_interrupted_recheck_checkpoints_unchecked_issue_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changed_fingerprint: bool
+) -> None:
+    trusted = tmp_path / "trusted.json"
+    trusted.write_text(json.dumps({"legacy": [], "verified": SAMPLE_VERIFIED[:1]}))
+    previous = tmp_path / "previous.json"
+    output = tmp_path / "results.json"
+    monkeypatch.setattr(verification, "RECHECK_RETRY_DELAY", 0)
+    errors = ["Missing DNS proof"]
+    monkeypatch.setattr(verification, "_verify_before", lambda *_: errors)
+    verification._recheck_list(trusted, previous, history=_history_origin(1))
+    [first] = json.loads(previous.read_bytes())["results"]
+    if changed_fingerprint:
+        trusted.write_text(json.dumps({"legacy": [], "verified": SAMPLE_VERIFIED[:2]}))
+
+    def interrupted(*_: object) -> list[str]:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(verification, "_verify_before", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        verification._recheck_list(
+            trusted,
+            output,
+            previous,
+            _history_origin(2),
+            previous_run_created_at=datetime.now(tz=timezone.utc),
+        )
+    [unfinished] = json.loads(output.read_bytes())["results"]
+    assert (unfinished["status"], unfinished["action"]) == ("error", "none")
+    if changed_fingerprint:
+        assert "first_failure_at" not in unfinished
+        assert unfinished["previous_errors"] == []
+    else:
+        assert unfinished["first_failure_at"] == first["first_failure_at"]
+        assert unfinished["previous_errors"] == errors
+
+
+@pytest.mark.parametrize(
+    ("failed_now", "days_ago", "expected_action"),
+    [
+        (False, None, "none"),
+        (True, None, "warn"),
+        (True, 6, "propose-removal"),
+        (True, 5, "none"),
+        (False, 5, "recover"),
+    ],
+)
+def test_recheck_state_matrix(
+    failed_now: bool, days_ago: int | None, expected_action: str
+) -> None:
+    now = datetime(2026, 12, 21, 14, tzinfo=timezone.utc)
+    previous = (
+        None
+        if days_ago is None
+        else verification._recheck_action(
+            123, "a" * 64, ["Prior failure"], None, now - timedelta(days=days_ago)
+        )
+    )
+    errors = ["Current failure"] if failed_now else []
+    assert (
+        verification._recheck_action(123, "a" * 64, errors, previous, now).action
+        == expected_action
+    )
+
+
+def test_weekly_rechecks_carry_artifact_state_even_with_2000_new_comments(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    start = datetime(2026, 12, 7, tzinfo=timezone.utc)
+    day = 0
+    errors = ["Missing DNS proof"]
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> datetime:
+            return start + timedelta(days=day)
+
+    trusted = tmp_path / "trusted.json"
+    trusted.write_text(json.dumps({"legacy": [], "verified": SAMPLE_VERIFIED[:1]}))
+    history: Path | None = None
+    history_day = 0
+    monkeypatch.setattr(verification, "datetime", Clock)
+    monkeypatch.setattr(verification, "_verify_before", lambda *_: errors)
+    monkeypatch.setattr(verification, "RECHECK_RETRY_DELAY", 0)
+
+    def run(expected: str) -> dict[str, str]:
+        nonlocal history, history_day
+        results = tmp_path / f"results-{day}.json"
+        verification._recheck_list(
+            trusted,
+            results,
+            history,
+            _history_origin(100 + day),
+            previous_run_created_at=start + timedelta(days=history_day),
+        )
+        history = results
+        history_day = day
+        [row] = json.loads(results.read_bytes())["results"]
+        assert row["action"] == expected
+        return row
+
+    first = run("warn")
+    (tmp_path / "123.json").write_text(
+        json.dumps({"comments": [{"body": "Unrelated"}] * 2000})
+    )
+    day = 5
+    assert run("none")["first_failure_at"] == first["first_failure_at"]
+    day = 7
+    assert run("propose-removal")["first_failure_at"] == first["first_failure_at"]
+    day = 14
+    assert history is not None
+    history.unlink()
+    restarted = run("warn")
+    assert restarted["first_failure_at"] != first["first_failure_at"]
+    day = 19
+    assert run("none")["first_failure_at"] == restarted["first_failure_at"]
+    day = 21
+    assert run("propose-removal")["first_failure_at"] == restarted["first_failure_at"]
+    errors = []
+    day = 28
+    assert "first_failure_at" not in run("recover")
+    errors = ["Missing DNS proof"]
+    day = 35
+    assert run("warn")["first_failure_at"] != restarted["first_failure_at"]
+    trusted.write_text(json.dumps({"legacy": [], "verified": SAMPLE_VERIFIED[:2]}))
+    day = 42
+    assert run("warn")["first_failure_at"] != first["first_failure_at"]
+
+
+@pytest.mark.parametrize(
+    "origin", ["valid", "dry", "wrong-run", "wrong-attempt", "legacy"]
+)
+def test_history_validation_binds_artifact_to_non_dry_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, origin: str
+) -> None:
+    artifact = tmp_path / "results.json"
+    data: dict[str, object] = {"list_sha256": "a" * 64, "results": []}
+    if origin != "legacy":
+        data["history"] = {
+            "run_id": 2 if origin == "wrong-run" else 1,
+            "run_attempt": 2 if origin == "wrong-attempt" else 1,
+            "dry_run": origin == "dry",
+        }
+    artifact.write_text(json.dumps(data))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            str(SCRIPT_FILE),
+            "validate-recheck-history",
+            "--results-file",
+            str(artifact),
+            "--run-id",
+            "1",
+            "--run-attempt",
+            "1",
+            "--run-created-at",
+            datetime.now(tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        ],
+    )
+    if origin == "valid":
+        verification.main()
+    else:
+        with pytest.raises(SystemExit) as error:
+            verification.main()
+        assert error.value.code == 2
+
+
+def test_remove_deletes_only_target_issue_lines(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    trusted_file = tmp_path / "trusted.json"
+    trusted_file.write_bytes(SAMPLE_LIST.encode())
+    assert (
+        trusted_list.TrustedList.read(trusted_file).without_issue(999)
+        == SAMPLE_LIST.encode()
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            str(SCRIPT_FILE),
+            "remove",
+            "--list-file",
+            str(trusted_file),
+            "--issue",
+            "123",
+        ],
+    )
+
+    verification.main()
+
+    expected = (
+        json.dumps(
+            {"legacy": SAMPLE_LEGACY, "verified": [SAMPLE_VERIFIED[-1]]}, indent=2
+        )
+        + "\n"
+    )
+    assert trusted_file.read_bytes() == expected.encode()
+
+
+def test_list_issues_skips_legacy_entries_and_duplicates(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    trusted_file = tmp_path / "trusted.json"
+    trusted_file.write_bytes(SAMPLE_LIST.encode())
+    monkeypatch.setattr(
+        sys, "argv", [str(SCRIPT_FILE), "list-issues", "--list-file", str(trusted_file)]
+    )
+
+    verification.main()
+
+    assert capsys.readouterr().out == "123\n124\n"
