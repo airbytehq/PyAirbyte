@@ -32,16 +32,16 @@ read_issue() {
 
 head_prs() {
   api --method GET "$repository/pulls" -f state=open -f head="$owner:$1" -F per_page=2 |
-    jq -ce --arg repo "$GITHUB_REPOSITORY" --arg branch "$1" '
+    jq -ce --arg repo "$GITHUB_REPOSITORY" --arg branch "$1" --argjson closed "${2:-null}" '
       if type != "array" or length >= 2 then error("Expected at most one listing PR")
       elif any(.[]; .head.ref != $branch or (.number | type != "number"))
         then error("Unexpected listing head lookup")
-      else map(select(.head.ref == $branch and
+      else map(select(.number != $closed and
         ((.head.repo.full_name // "") | ascii_downcase) == ($repo | ascii_downcase))) end'
 }
 
 open_pr() {
-  head_prs "$branch" | jq -c --arg base "$BASE" '
+  head_prs "$branch" "${1:-null}" | jq -c --arg base "$BASE" '
     if length == 0 then null
     elif .[0].base.ref != $base or .[0].user.login != "github-actions[bot]"
       then error("Unexpected listing PR")
@@ -143,7 +143,7 @@ GRAPHQL
 }
 
 listing_availability() {
-  local domain=$1 refs candidate candidate_ref head prs listing
+  local domain=$1 closed=$2 refs candidate candidate_ref head prs listing
   local requester issue author domains domain_key open_domains='[]' count=0 open_listings=''
   requester=$(issue_author "$ISSUE_NUMBER" < "$RUNNER_TEMP/listing-issue.json") || return 1
   refs=$(api "$repository/git/matching-refs/heads/airbyte-mcp-listing/" | jq -er '
@@ -159,12 +159,17 @@ listing_availability() {
   while IFS=$'\t' read -r candidate_ref candidate; do
     [[ -n "$candidate_ref" ]] || continue
     head=${candidate_ref#refs/heads/}
-    prs=$(head_prs "$head") || return 1
+    if [[ "$head" == "$branch" ]]; then
+      prs=$(head_prs "$head" "$closed") || return 1
+    else
+      prs=$(head_prs "$head") || return 1
+    fi
     if [[ "$prs" == '[]' ]]; then
       delete_listing_ref "$candidate_ref" "$candidate" >&2
       continue
     fi
-    listing=$(jq -c '.[0] | select(.user.login == "github-actions[bot]")' <<< "$prs") || return 1
+    listing=$(jq -c --arg base "$BASE" '.[0] |
+      select(.user.login == "github-actions[bot]" and .base.ref == $base)' <<< "$prs") || return 1
     [[ -n "$listing" ]] || continue
     count=$((count + 1))
     if ((count >= listing_limit)); then
@@ -206,7 +211,7 @@ issue_author() {
 listing_issue_author() {
   local issue=$1 response status payload repo_url
   local expected_repo="$GITHUB_API_URL/$repository"
-  local repo_pattern="^${GITHUB_API_URL}/repos/[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$"
+  local repo_pattern='^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$'
   local missing='^HTTP/[0-9.]+[[:blank:]]+(301|404|410)([[:space:]]|$)'
   if response=$(api --include "$repository/issues/$issue"); then
     payload=$(sed '1,/^[[:space:]]*$/d' <<< "$response") || return 1
@@ -215,7 +220,8 @@ listing_issue_author() {
     if [[ "${repo_url,,}" == "${expected_repo,,}" ]]; then
       issue_author "$issue" <<< "$payload"
     else
-      [[ "$repo_url" == "$GITHUB_API_URL"/repos/* && "$repo_url" =~ $repo_pattern ]]
+      [[ "$repo_url" == "$GITHUB_API_URL"/repos/* &&
+         "${repo_url#"$GITHUB_API_URL"/repos/}" =~ $repo_pattern ]]
     fi
   else
     status=$?
@@ -284,6 +290,7 @@ if ! fresh_issue || ! fresh_verification; then
   summary "The successful verification is no longer current; no listing PR was opened."
   exit 0
 fi
+superseded=null
 if [[ "$pr" != null ]]; then
   if jq -e --arg marker "$marker" --arg hash "$CHECKED_HASH" '
       .body | strings | split("\n") |
@@ -292,8 +299,9 @@ if [[ "$pr" != null ]]; then
     exit 0
   fi
   close_pr "Closing because a new successful verification superseded this draft; it will not be updated in place."
+  superseded=$(jq -er '.number' <<< "$pr")
 fi
-capacity=$(listing_availability "$domain") || capacity=unknown
+capacity=$(listing_availability "$domain" "$superseded") || capacity=unknown
 if [[ "$capacity" != available ]]; then
   report_capacity "$capacity"
   exit 0
@@ -304,7 +312,7 @@ git_rc() {
 }
 base_commit=$(git_rc rev-parse HEAD)
 latest_base=$(api "$repository/git/ref/heads/$BASE" | jq -er '.object.sha')
-pr=$(open_pr)
+pr=$(open_pr "$superseded")
 if [[ "$base_commit" != "$latest_base" || "$pr" != null ]]; then
   summary "The release candidate or open draft changed; no listing PR was opened."
   exit 0

@@ -128,10 +128,12 @@ def test_listing_domain_quota_key(
             "successful verification is no longer current",
         ),
         ("created", "replace", True, "https://github.com/owner/repo/pull/91"),
+        ("created", "stale-closed-head", True, "https://github.com/owner/repo/pull/91"),
         ("created", "domain", False, "availability is domain"),
         ("created", "global", False, "availability is global"),
         ("created", "orphan-branches", False, "https://github.com/owner/repo/pull/91"),
         ("created", "unowned-heads", False, "https://github.com/owner/repo/pull/91"),
+        ("created", "unrelated-base", False, "https://github.com/owner/repo/pull/91"),
         ("created", "incomplete", False, "availability is unknown"),
         ("created", "duplicate-ref", False, "availability is unknown"),
         ("created", "too-many-refs", False, "availability is unknown"),
@@ -193,7 +195,11 @@ elif [[ "$2" == --include && "$3" == repos/owner/repo/issues/200 ]]; then
   esac
 elif [[ "$2" == --method && "$3" == GET && "$4" == repos/owner/repo/pulls &&
         "$6" == state=open && "$8" == head=owner:airbyte-mcp-listing/issue-123 ]]; then
-  if [[ -e "$RUNNER_TEMP/closed" ]]; then echo '[]'; else printf '%s' "$PULLS"; fi
+  if [[ -e "$RUNNER_TEMP/closed" && "$SCENARIO" != stale-closed-head ]]; then
+    echo '[]'
+  else
+    printf '%s' "$PULLS"
+  fi
 elif [[ "$2" == --method && "$3" == GET && "$4" == repos/owner/repo/pulls &&
         "$6" == state=open && "$8" == head=owner:airbyte-mcp-listing/issue-* &&
         "$9" == -F && "${10}" == per_page=2 ]]; then
@@ -205,6 +211,7 @@ elif [[ "$2" == --method && "$3" == GET && "$4" == repos/owner/repo/pulls &&
   jq -cn --arg head "$head" --arg scenario "$SCENARIO" '
     [{number: 99, head:{ref:$head,repo:{full_name:(if $scenario == "unowned-heads" then "fork/repo" else "Owner/Repo" end)}},
       user:{login:"github-actions[bot]"},
+      base:{ref:(if $scenario == "unrelated-base" then "main" else "release-candidate/v1" end)},
       body:(if ($scenario == "unknown-domain" or $scenario == "deleted-global") then ""
         elif ($scenario == "domain" or $scenario == "later-domain" or $scenario == "404-requester" or
           $scenario == "410-requester" or $scenario == "301-requester" or $scenario == "moved-requester")
@@ -217,10 +224,12 @@ elif [[ "$2" == repos/owner/repo/git/matching-refs/heads/airbyte-mcp-listing/ ]]
       elif $scenario == "orphan-branches" then 11
       elif ($scenario == "duplicate-ref" or $scenario == "later-domain") then 2
       elif ($scenario == "domain" or $scenario == "unknown-domain" or $scenario == "unowned-heads" or
+        $scenario == "stale-closed-head" or $scenario == "unrelated-base" or
         ($scenario | endswith("requester"))) then 1 else 0 end) |
       {ref:("refs/heads/airbyte-mcp-listing/issue-" +
-        ((if $scenario == "duplicate-ref" then 200 elif $scenario == "later-domain" then . + 199 else . + 200 end) | tostring)),
-       object:{type:"commit",sha:("b" * 40)}}]'
+        ((if $scenario == "duplicate-ref" then 200 elif $scenario == "later-domain" then . + 199
+          elif $scenario == "stale-closed-head" then 123 else . + 200 end) | tostring)),
+       object:{type:"commit",sha:((if $scenario == "stale-closed-head" then "a" else "b" end) * 40)}}]'
 elif [[ "$2" == repos/owner/repo/issues/90/comments ]]; then
   echo '{}'
 elif [[ "$2" == --method && "$3" == PATCH && "$4" == repos/owner/repo/pulls/90 ]]; then
@@ -325,6 +334,7 @@ esac
                     "global",
                     "orphan-branches",
                     "unowned-heads",
+                    "unrelated-base",
                     "incomplete",
                     "duplicate-ref",
                     "too-many-refs",
@@ -355,9 +365,11 @@ esac
     api_log = (tmp_path / "api.log").read_text(encoding="utf-8")
     opens = scenario in {
         "replace",
+        "stale-closed-head",
         "same-ref",
         "orphan-branches",
         "unowned-heads",
+        "unrelated-base",
         "different-requester",
         "404-requester",
         "410-requester",
