@@ -132,33 +132,24 @@ GRAPHQL
 listing_availability() {
   local domain=$1 query page result after=null listing open_domains='[]'
   query=$(cat <<'GRAPHQL'
-    query($owner: String!, $repo: String!, $after: String) {
+    query($owner: String!, $repo: String!, $base: String!, $after: String) {
       repository(owner: $owner, name: $repo) {
-        refs(refPrefix: "refs/heads/", query: "airbyte-mcp-listing/", first: 50, after: $after) {
-          nodes {
-            name
-            associatedPullRequests(states: OPEN, first: 10) {
-              nodes { headRefName headRepository { nameWithOwner } author { login __typename } body }
-              pageInfo { hasNextPage }
-            }
-          }
+        pullRequests(states: OPEN, baseRefName: $base, first: 100, after: $after) {
+          nodes { headRefName headRepository { nameWithOwner } author { login __typename } body }
           pageInfo { hasNextPage endCursor }
         }
       }
     }
 GRAPHQL
   )
-  for ((page = 1; page <= 6; page++)); do
+  for ((page = 1; page <= 10; page++)); do
     result=$(api graphql -f query="$query" -f owner="$owner" -f repo="${GITHUB_REPOSITORY#*/}" \
-      -F after="$after" | jq -ce '.data.repository.refs |
+      -f base="$BASE" -F after="$after" | jq -ce '.data.repository.pullRequests |
         select((.nodes | type) == "array" and (.pageInfo.hasNextPage | type) == "boolean")') ||
       return 1
     listing=$(jq -ce --arg repo "$GITHUB_REPOSITORY" '
-      [.nodes[] | .name as $head | select($head | startswith("airbyte-mcp-listing/")) |
-        .associatedPullRequests |
-        if (.nodes | type) != "array" or .pageInfo.hasNextPage != false
-          then error("Incomplete listing PR lookup") else .nodes[] end |
-        select(.headRefName == $head and .headRepository != null and
+      [.nodes[] | select((.headRefName | startswith("airbyte-mcp-listing/")) and
+          .headRepository != null and
           (.headRepository.nameWithOwner | ascii_downcase) == ($repo | ascii_downcase) and
           .author.__typename == "Bot" and
           (.author.login == "github-actions" or .author.login == "github-actions[bot]")) |
@@ -177,7 +168,7 @@ GRAPHQL
     after=$(jq -er '.pageInfo.endCursor | strings | select(length > 0)' <<< "$result") ||
       return 1
   done
-  ((page <= 6)) || return 1
+  ((page <= 10)) || return 1
   env -u GH_TOKEN source/scripts/airbyte_mcp_listing_domain.uv "$domain" "$open_domains"
 }
 

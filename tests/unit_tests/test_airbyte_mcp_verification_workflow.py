@@ -168,31 +168,27 @@ elif [[ "$2" == --method && "$3" == PATCH && "$4" == repos/owner/repo/pulls/90 ]
 elif [[ "$2" == repos/owner/repo/issues/comments/5 ]]; then
   printf '%s' '{"created_at":"2026-01-01T00:00:00Z","issue_url":"https://api.github.com/repos/owner/repo/issues/123","body":"/verify","user":{"login":"requester"}}'
 elif [[ "$2" == graphql ]]; then
-  if [[ "$4" == *associatedPullRequests* ]]; then
+  if [[ "$4" == *pullRequests* ]]; then
+    [[ "$4" == *'states: OPEN, baseRefName: $base'* && "${10}" == base=release-candidate/v1 ]] || exit 2
     jq -cn --arg scenario "$SCENARIO" '{
-      data:{repository:{refs:{
+      data:{repository:{pullRequests:{
         nodes: ([
-          range(0; if $scenario == "orphan-branches" or $scenario == "same-ref" then 11 else 0 end) |
-          {name:(if . == 0 then "airbyte-mcp-listing/issue-123" else "airbyte-mcp-listing/issue-"+(.+300|tostring) end),
-           associatedPullRequests:{nodes:[],pageInfo:{hasNextPage:false}}}
-        ] + [
           select($scenario == "unowned-heads") |
-          {name:"airbyte-mcp-listing/issue-2",associatedPullRequests:{pageInfo:{hasNextPage:false},
-            nodes:[{headRefName:"airbyte-mcp-listing/issue-2",headRepository:null,author:{login:"github-actions",__typename:"Bot"}},
-                   {headRefName:"airbyte-mcp-listing/issue-2",headRepository:{nameWithOwner:"fork/repo"},author:{login:"github-actions",__typename:"Bot"}},
-                   {headRefName:"airbyte-mcp-listing/issue-2",headRepository:{nameWithOwner:"Owner/Repo"},author:{login:"maintainer",__typename:"User"}}]}}
+          ({headRefName:"airbyte-mcp-listing/issue-2",headRepository:null,author:{login:"github-actions",__typename:"Bot"}},
+           {headRefName:"airbyte-mcp-listing/issue-2",headRepository:{nameWithOwner:"fork/repo"},author:{login:"github-actions",__typename:"Bot"}},
+           {headRefName:"airbyte-mcp-listing/issue-2",headRepository:{nameWithOwner:"Owner/Repo"},author:{login:"maintainer",__typename:"User"}},
+           {headRefName:"unrelated/issue-2",headRepository:{nameWithOwner:"Owner/Repo"},author:{login:"github-actions",__typename:"Bot"}})
         ] + [
           range(0; if $scenario == "global" then 10 elif ($scenario == "domain" or $scenario == "unknown-domain") then 1 else 0 end) |
-          ("airbyte-mcp-listing/issue-" + (.+200|tostring)) as $head |
-          {name:$head,associatedPullRequests:{pageInfo:{hasNextPage:false},nodes:[
-            {headRefName:$head,headRepository:{nameWithOwner:"Owner/Repo"},author:{login:"github-actions",__typename:"Bot"},
-             body:(if $scenario == "unknown-domain" then "" elif $scenario == "domain" then "Verified domain: \u0060example.com\u0060" else "Verified domain: \u0060other.example.com\u0060" end)}
-          ]}}
+          {headRefName:("airbyte-mcp-listing/issue-" + (.+200|tostring)),
+           headRepository:{nameWithOwner:"Owner/Repo"},author:{login:"github-actions",__typename:"Bot"},
+           body:(if $scenario == "unknown-domain" then "" elif $scenario == "domain" then "Verified domain: \u0060example.com\u0060" else "Verified domain: \u0060other.example.com\u0060" end)}
         ]),
         pageInfo:{hasNextPage:($scenario == "incomplete"),endCursor:"cursor"}
       }}}}'
     exit 0
   fi
+  [[ "$4" != *refPrefix* ]] || exit 2
   id=6
   [[ "$SCENARIO" != stale-result ]] || id=8
   jq -cn --argjson id "$id" '{data:{repository:{issue:{timelineItems:{nodes:[]},comments:{nodes:[{fullDatabaseId:$id,body:"### Domain verified\\n",createdAt:"2026-01-01T00:01:00Z",author:{__typename:"Bot",login:"github-actions"}}],pageInfo:{hasPreviousPage:false}}}}}}'
