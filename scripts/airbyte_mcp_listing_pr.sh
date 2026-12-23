@@ -30,14 +30,22 @@ read_issue() {
   current_hash=$(sha256sum < "$body_file" | cut -d' ' -f1)
 }
 
+head_prs() {
+  api --method GET "$repository/pulls" -f state=open -f head="$owner:$1" -F per_page=2 |
+    jq -ce --arg repo "$GITHUB_REPOSITORY" --arg branch "$1" '
+      if type != "array" or length >= 2 then error("Expected at most one listing PR")
+      elif any(.[]; .head.ref != $branch or (.number | type != "number"))
+        then error("Unexpected listing head lookup")
+      else map(select(.head.ref == $branch and
+        ((.head.repo.full_name // "") | ascii_downcase) == ($repo | ascii_downcase))) end'
+}
+
 open_pr() {
-  api --method GET "$repository/pulls" -f state=open -f head="$owner:$branch" -F per_page=2 |
-    jq -c --arg base "$BASE" '
-      if type != "array" or length > 1 then error("Expected at most one listing PR")
-      elif length == 0 then null
-      elif .[0].base.ref != $base or .[0].user.login != "github-actions[bot]"
-        then error("Unexpected listing PR")
-      else .[0] end'
+  head_prs "$branch" | jq -c --arg base "$BASE" '
+    if length == 0 then null
+    elif .[0].base.ref != $base or .[0].user.login != "github-actions[bot]"
+      then error("Unexpected listing PR")
+    else .[0] end'
 }
 
 close_pr() {
@@ -57,10 +65,15 @@ close_pr() {
 remove_unused_branch() {
   local sha=$1 current
   if [[ "$sha" =~ ^[a-f0-9]{40}$ ]] && current=$(open_pr) && [[ "$current" == null ]]; then
-    git -C "$checkout" -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
-      push --force-with-lease="$ref:$sha" origin ":$ref" ||
-      summary "The unused listing branch could not be deleted safely."
+    delete_listing_ref "$ref" "$sha"
   fi
+}
+
+delete_listing_ref() {
+  local unused_ref=$1 sha=$2
+  git -C "$checkout" -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
+    push --force-with-lease="$unused_ref:$sha" origin ":$unused_ref" ||
+    summary "The unused listing branch could not be deleted safely."
 }
 
 eligible_issue() {
@@ -130,86 +143,56 @@ GRAPHQL
 }
 
 listing_availability() {
-  local domain=$1 query page result after=null listing open_listings='[]'
-  local total='' page_total numbers seen='[]'
-  local requester issues issue author domain_key open_domains='[]'
+  local domain=$1 refs candidate candidate_ref head prs listing
+  local requester issue author domain_key open_domains='[]' count=0 open_listings=''
   requester=$(issue_author "$ISSUE_NUMBER" < "$RUNNER_TEMP/listing-issue.json") || return 1
-  query=$(cat <<'GRAPHQL'
-    query($owner: String!, $repo: String!, $base: String!, $after: String) {
-      repository(owner: $owner, name: $repo) {
-        pullRequests(states: OPEN, baseRefName: $base, first: 100, after: $after) {
-          totalCount
-          nodes { number headRefName headRepository { nameWithOwner } author { login __typename } body }
-          pageInfo { hasNextPage endCursor }
-        }
-      }
-    }
-GRAPHQL
-  )
-  for ((page = 1; page <= 10; page++)); do
-    result=$(api graphql -f query="$query" -f owner="$owner" -f repo="${GITHUB_REPOSITORY#*/}" \
-      -f base="$BASE" -F after="$after" | jq -ce '
-        select((.errors // []) == []) | .data.repository.pullRequests |
-        select((.totalCount | type == "number" and . >= 0 and floor == .) and
-          (.nodes | type) == "array" and (.pageInfo.hasNextPage | type) == "boolean" and
-          all(.nodes[]; (.number | type == "number" and . > 0 and floor == .) and
-            (.headRefName | type) == "string"))') ||
-      return 1
-    page_total=$(jq -r '.totalCount' <<< "$result")
-    [[ -z "$total" || "$total" == "$page_total" ]] || return 1
-    total=$page_total
-    numbers=$(jq -c '[.nodes[].number]' <<< "$result")
-    seen=$(jq -ce --argjson numbers "$numbers" --argjson total "$total" '
-      . + $numbers | select(length == (unique | length) and length <= $total)
-    ' <<< "$seen") || return 1
-    if [[ $(jq -r '.pageInfo.hasNextPage' <<< "$result") == false ]]; then
-      [[ $(jq 'length' <<< "$seen") == "$total" ]] || return 1
+  refs=$(api "$repository/git/matching-refs/heads/airbyte-mcp-listing/" | jq -er '
+    if type != "array" or length > 100 or length != (unique_by(.ref) | length) then
+      error("Incomplete listing ref lookup")
+    elif any(.[]; (.ref | startswith("refs/heads/airbyte-mcp-listing/") | not)) then
+      error("Unexpected listing ref")
     else
-      jq -e --argjson total "$total" 'length < $total' <<< "$seen" > /dev/null || return 1
-      [[ "$numbers" != '[]' ]] || return 1
+      [.[] | select(.ref | test("^refs/heads/airbyte-mcp-listing/issue-[1-9][0-9]{0,6}$")) |
+        if .object.type == "commit" and (.object.sha | test("^[a-f0-9]{40}$"))
+        then [.ref, .object.sha] | @tsv else error("Unexpected listing commit") end] | join("\n")
+    end') || return 1
+  while IFS=$'\t' read -r candidate_ref candidate; do
+    [[ -n "$candidate_ref" ]] || continue
+    head=${candidate_ref#refs/heads/}
+    prs=$(head_prs "$head") || return 1
+    if [[ "$prs" == '[]' ]]; then
+      delete_listing_ref "$candidate_ref" "$candidate" >&2
+      continue
     fi
-    listing=$(jq -ce --arg repo "$GITHUB_REPOSITORY" '
-      [.nodes[] | select((.headRefName | startswith("airbyte-mcp-listing/")) and
-          .headRepository != null and
-          (.headRepository.nameWithOwner | ascii_downcase) == ($repo | ascii_downcase) and
-          .author.__typename == "Bot" and
-          (.author.login == "github-actions" or .author.login == "github-actions[bot]")) |
-        [.headRefName | capture("^airbyte-mcp-listing/issue-(?<issue>[1-9][0-9]{0,6})$").issue] as $issues |
-        [.body | strings | split("\n")[] |
-          capture("^Verified domain: \u0060(?<domain>[a-z0-9.-]{1,253})\u0060$").domain] as $domains |
-        if ($issues | length) == 1
-        then {issue: $issues[0], domains: $domains}
-        else error("Unknown listing PR issue") end]' <<< "$result") || return 1
-    open_listings=$(jq -c --argjson listing "$listing" '. + $listing' <<< "$open_listings") ||
-      return 1
-    if (($(jq 'length' <<< "$open_listings") >= listing_limit)); then
+    listing=$(jq -c '.[0] | select(.user.login == "github-actions[bot]")' <<< "$prs") || return 1
+    [[ -n "$listing" ]] || continue
+    count=$((count + 1))
+    if ((count >= listing_limit)); then
       echo global
       return 0
     fi
-    if [[ $(jq -r '.pageInfo.hasNextPage' <<< "$result") == false ]]; then
-      break
-    fi
-    after=$(jq -er '.pageInfo.endCursor | strings | select(length > 0)' <<< "$result") ||
-      return 1
-  done
-  ((page <= 10)) || return 1
-  issues=$(jq -r '.[].issue' <<< "$open_listings") || return 1
-  for issue in $issues; do
+    open_listings+="$listing"$'\n'
+  done <<< "$refs"
+  while IFS= read -r listing; do
+    [[ -n "$listing" ]] || continue
+    head=$(jq -er '.head.ref' <<< "$listing") || return 1
+    issue=${head##*-}
     if ! author=$(listing_issue_author "$issue"); then
       return 1
     fi
     [[ -n "$author" ]] || continue
-    domain_key=$(jq -er --arg issue "$issue" '
-      first(.[] | select(.issue == $issue)) | .domains |
+    domain_key=$(jq -er '
+      [.body | strings | split("\n")[] |
+        capture("^Verified domain: \u0060(?<domain>[a-z0-9.-]{1,253})\u0060$").domain] |
       if length == 1 then .[0] else error("Unknown listing PR domain") end
-    ' <<< "$open_listings") || return 1
+    ' <<< "$listing") || return 1
     open_domains=$(jq -c --arg domain "$domain_key" '. + [$domain]' <<< "$open_domains") ||
       return 1
     if [[ "$author" == "$requester" ]]; then
       echo requester
       return 0
     fi
-  done
+  done <<< "$open_listings"
   env -u GH_TOKEN source/scripts/airbyte_mcp_listing_domain.uv "$domain" "$open_domains"
 }
 
