@@ -4,6 +4,7 @@ set -euo pipefail
 
 [[ "$ISSUE_NUMBER" =~ ^[1-9][0-9]{0,6}$ ]]
 branch="airbyte-mcp-listing/issue-$ISSUE_NUMBER"
+listing_limit=10
 owner=${GITHUB_REPOSITORY%%/*}
 repository="repos/$GITHUB_REPOSITORY"
 body_file="$RUNNER_TEMP/listing-request.md"
@@ -19,13 +20,13 @@ summary() {
 }
 
 read_issue() {
-  api "$repository/issues/$ISSUE_NUMBER" > "$RUNNER_TEMP/listing-issue.json"
-  jq -jer '(.body // "") | strings' "$RUNNER_TEMP/listing-issue.json" > "$body_file"
+  api "$repository/issues/$ISSUE_NUMBER" > "$RUNNER_TEMP/listing-issue.json" || return 1
+  jq -jer '(.body // "") | strings' "$RUNNER_TEMP/listing-issue.json" > "$body_file" || return 1
   current_hash=$(sha256sum < "$body_file" | cut -d' ' -f1)
 }
 
 open_pr() {
-  api --method GET "$repository/pulls" -f state=open -f head="$owner:$branch" |
+  api --method GET "$repository/pulls" -f state=open -f head="$owner:$branch" -F per_page=2 |
     jq -c --arg base "$BASE" '
       if type != "array" or length > 1 then error("Expected at most one listing PR")
       elif length == 0 then null
@@ -37,16 +38,19 @@ open_pr() {
 close_pr() {
   local number
   number=$(jq -er '.number | select(type == "number" and . > 0 and floor == .)' <<< "$pr")
+  api --method PATCH "$repository/pulls/$number" -f state=closed > /dev/null || return 1
   api "$repository/issues/$number/comments" -f body="$1" > /dev/null
-  api --method PATCH "$repository/pulls/$number" -f state=closed > /dev/null
 }
 
-fresh_issue() {
-  [[ "$current_hash" == "$CHECKED_HASH" ]] &&
-    jq -e --arg request "$REQUEST_LABEL" --arg verified "$VERIFIED_LABEL" \
+eligible_issue() {
+  jq -e --arg request "$REQUEST_LABEL" --arg verified "$VERIFIED_LABEL" \
       '.state == "open" and (has("pull_request") | not) and
        any(.labels[]; .name == $request) and any(.labels[]; .name == $verified)' \
       "$RUNNER_TEMP/listing-issue.json" > /dev/null
+}
+
+fresh_issue() {
+  read_issue && [[ "$current_hash" == "$CHECKED_HASH" ]] && eligible_issue
 }
 
 fresh_verification() {
@@ -104,16 +108,102 @@ GRAPHQL
   return 1
 }
 
-read_issue
-pr=$(open_pr)
-if [[ "$EVENT_ACTION" == edited ]]; then
-  if [[ "$pr" != null ]] && ! jq -e --arg hash "$current_hash" \
-    '.body | strings | split("\n") | any(. == ("Checked issue body SHA-256: `" + $hash + "`"))' \
-    <<< "$pr" > /dev/null; then
-    close_pr "Closing because the request changed. A passing requester verification can open a new draft."
+listing_availability() {
+  local domain=$1 query page result before=null listing total=0 same_domain=0
+  query=$(cat <<'GRAPHQL'
+    query($owner: String!, $repo: String!, $before: String) {
+      repository(owner: $owner, name: $repo) {
+        pullRequests(states: OPEN, first: 100, after: $before) {
+          nodes { headRefName headRepository { nameWithOwner } body }
+          pageInfo { hasNextPage endCursor }
+        }
+      }
+    }
+GRAPHQL
+  )
+  for ((page = 1; page <= 3; page++)); do
+    result=$(api graphql -f query="$query" -f owner="$owner" -f repo="${GITHUB_REPOSITORY#*/}" \
+      -F before="$before" | jq -ce '.data.repository.pullRequests |
+        select((.nodes | type) == "array" and (.pageInfo.hasNextPage | type) == "boolean")') ||
+      return 1
+    listing=$(jq -ce --arg repo "$GITHUB_REPOSITORY" --arg branch "$branch" '
+      [.nodes[] | select(.headRefName | startswith("airbyte-mcp-listing/")) |
+        select(.headRepository == null or
+          (.headRepository.nameWithOwner | ascii_downcase) == ($repo | ascii_downcase)) |
+        select(.headRefName != $branch or .headRepository == null) |
+        if .headRepository == null then error("Unknown listing PR head repository") else
+          [.body | split("\n")[] |
+            capture("^Verified domain: \u0060(?<domain>[a-z0-9.-]{1,253})\u0060$").domain] |
+          if length == 1 then .[0] else error("Unknown listing PR domain") end
+        end]' <<< "$result") || return 1
+    total=$((total + $(jq 'length' <<< "$listing")))
+    same_domain=$((same_domain + $(jq --arg domain "$domain" '[.[] | select(. == $domain)] | length' <<< "$listing")))
+    if [[ $(jq -r '.pageInfo.hasNextPage' <<< "$result") == false ]]; then
+      break
+    fi
+    before=$(jq -er '.pageInfo.endCursor | strings | select(length > 0)' <<< "$result") ||
+      return 1
+  done
+  ((page <= 3)) || return 1
+  if ((same_domain > 0)); then
+    echo domain
+    return 0
   fi
+  if ((total >= listing_limit)); then
+    echo global
+    return 0
+  fi
+  query=$(cat <<'GRAPHQL'
+    query($owner: String!, $repo: String!, $limit: Int!) {
+      repository(owner: $owner, name: $repo) {
+        refs(refPrefix: "refs/heads/airbyte-mcp-listing/", first: $limit) {
+          nodes { name }
+          pageInfo { hasNextPage }
+        }
+      }
+    }
+GRAPHQL
+  )
+  api graphql -f query="$query" -f owner="$owner" -f repo="${GITHUB_REPOSITORY#*/}" \
+    -F limit="$((listing_limit + 1))" |
+    jq -er --arg branch "${branch#*/}" --argjson limit "$listing_limit" '
+      .data.repository.refs |
+      select((.nodes | type) == "array" and all(.nodes[]; (.name | type) == "string") and
+        (.pageInfo.hasNextPage | type) == "boolean") |
+      if .pageInfo.hasNextPage or (.nodes | length) > $limit or
+        ((.nodes | length) == $limit and (any(.nodes[]; .name == $branch) | not))
+      then "branches" else "available" end'
+}
+
+report_capacity() {
+  summary "No listing PR was opened: listing availability is $1."
+  printf 'capacity=%s\n' "$1" >> "$GITHUB_OUTPUT"
+}
+
+pr=$(open_pr)
+if [[ "$1" == invalidate ]]; then
+  if [[ "$pr" == null ]]; then
+    exit 0
+  fi
+  case "$EVENT_ACTION" in
+    edited|reopened)
+      if [[ "$PRESERVE_LISTING" == true ]] && read_issue && eligible_issue &&
+        jq -e --arg hash "$current_hash" \
+          '.body | strings | split("\n") | any(. == ("Checked issue body SHA-256: `" + $hash + "`"))' \
+          <<< "$pr" > /dev/null; then
+        exit 0
+      fi
+      reason="the edit or reopening did not preserve current verification"
+      ;;
+    closed) reason="the request issue was closed" ;;
+    unlabeled) reason="a required request or verification label was removed" ;;
+    created) reason="a later authorized verification did not pass" ;;
+    *) exit 1 ;;
+  esac
+  close_pr "Closing because $reason. A passing requester verification can open a new draft."
   exit 0
 fi
+[[ "$1" == publish ]]
 
 [[ "$CHECKED_HASH" =~ ^[a-f0-9]{64}$ && "$VERIFIED_COMMENT_ID" =~ ^[1-9][0-9]*$ &&
    "$VERIFY_COMMAND_ID" =~ ^[1-9][0-9]*$ ]]
@@ -137,9 +227,9 @@ if [[ ! -f "$entries_file" || $(wc -c < "$entries_file") -gt 25000 ]] ||
   exit 0
 fi
 
+domain=$(jq -er '.[0].verified_domain | strings' "$entries_file")
 digest=$(sha256sum < "$entries_file" | cut -d' ' -f1)
 marker="Verified entries SHA-256: \`$digest\`"
-read_issue
 if ! fresh_issue || ! fresh_verification; then
   summary "The successful verification is no longer current; no listing PR was opened."
   exit 0
@@ -152,6 +242,11 @@ if [[ "$pr" != null ]]; then
     exit 0
   fi
   close_pr "Closing because a new successful verification superseded this draft; it will not be updated in place."
+fi
+capacity=$(listing_availability "$domain") || capacity=unknown
+if [[ "$capacity" != available ]]; then
+  report_capacity "$capacity"
+  exit 0
 fi
 
 git_rc() {
@@ -177,14 +272,12 @@ commit=$(git_rc -c user.name='github-actions[bot]' \
   -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
   commit-tree "$tree" "${parents[@]}" -m "Add verified MCP redirects for issue #$ISSUE_NUMBER")
 
-read_issue
 if ! fresh_issue || ! fresh_verification; then
   summary "The successful verification is no longer current; no listing PR was opened."
   exit 0
 fi
 git_rc push origin "$commit:refs/heads/$branch"
 
-read_issue
 if ! fresh_issue || ! fresh_verification; then
   summary "The successful verification is no longer current; no listing PR was opened."
   exit 0
@@ -192,10 +285,16 @@ fi
 
 {
   printf 'Proposes listing verified redirects from #%s.\n\n' "$ISSUE_NUMBER"
+  printf "Verified domain: \`%s\`\n" "$domain"
   printf "Checked issue body SHA-256: \`%s\`\n%s\n\n" "$CHECKED_HASH" "$marker"
   jq -r '.[] | "- `" + .uri + "`"' "$entries_file"
   printf '\nBefore approving, a maintainer must confirm this is a legitimate MCP client, match each callback against official vendor documentation, and confirm that the successful Domain verified comment still matches the current request. The label alone is not approval.\n'
 } > "$RUNNER_TEMP/listing-pr.md"
-api "$repository/pulls" -f base="$BASE" -f head="$owner:$branch" -F draft=true \
+pr=$(api "$repository/pulls" -f base="$BASE" -f head="$owner:$branch" -F draft=true \
   -f title="chore: add trusted MCP redirects for issue #$ISSUE_NUMBER" \
-  -F body=@"$RUNNER_TEMP/listing-pr.md" --jq '.html_url'
+  -F body=@"$RUNNER_TEMP/listing-pr.md")
+if ! fresh_issue || ! fresh_verification; then
+  close_pr "Closing because verification was no longer current when this draft opened."
+  exit 0
+fi
+jq -er '.html_url' <<< "$pr"
