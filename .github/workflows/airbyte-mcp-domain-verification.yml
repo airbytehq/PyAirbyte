@@ -2,7 +2,7 @@ name: Airbyte MCP domain verification
 
 on:
   issues:
-    types: [opened, edited, closed, deleted, reopened, unlabeled]
+    types: [opened, edited, closed, deleted, reopened, transferred, unlabeled]
   issue_comment:
     types: [created]
 
@@ -429,7 +429,7 @@ jobs:
     if: >-
       !cancelled() && !github.event.issue.pull_request &&
       ((github.event_name == 'issues' &&
-      (github.event.action == 'deleted' ||
+      (github.event.action == 'deleted' || github.event.action == 'transferred' ||
       (contains(github.event.issue.labels.*.name, 'airbyte-mcp-domain-verification') &&
       (github.event.action == 'closed' || github.event.action == 'reopened' ||
       (github.event.action == 'edited' && github.event.changes.body))) ||

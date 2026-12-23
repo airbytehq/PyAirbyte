@@ -40,7 +40,7 @@ def test_listing_and_invalidation_permissions_and_event_gates() -> None:
         "pull-requests": "write",
     }
     invalidate = jobs["invalidate-listing"]["if"]
-    for action in ("closed", "deleted", "unlabeled", "reopened"):
+    for action in ("closed", "deleted", "transferred", "unlabeled", "reopened"):
         assert (
             action
             in yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))[True]["issues"][
@@ -116,6 +116,7 @@ def test_listing_domain_quota_key(
         ("reopened", "matching", False, ""),
         ("closed", "matching", True, ""),
         ("deleted", "matching", True, ""),
+        ("transferred", "matching", True, ""),
         ("unlabeled", "matching", True, ""),
         ("created", "failed-verify", True, ""),
         ("created", "duplicate", False, "Expected at most one listing PR"),
@@ -141,6 +142,8 @@ def test_listing_domain_quota_key(
         ("created", "timeout-requester", False, "availability is unknown"),
         ("created", "404-requester", False, "https://github.com/owner/repo/pull/91"),
         ("created", "410-requester", False, "https://github.com/owner/repo/pull/91"),
+        ("created", "301-requester", False, "https://github.com/owner/repo/pull/91"),
+        ("created", "moved-requester", False, "https://github.com/owner/repo/pull/91"),
         ("created", "deleted-global", False, "availability is global"),
         (
             "created",
@@ -148,7 +151,7 @@ def test_listing_domain_quota_key(
             False,
             "https://github.com/owner/repo/pull/91",
         ),
-        ("created", "unknown-domain", False, "availability is unknown"),
+        ("created", "unknown-domain", False, "https://github.com/owner/repo/pull/91"),
         ("created", "same-ref", True, "https://github.com/owner/repo/pull/91"),
     ],
 )
@@ -183,8 +186,10 @@ elif [[ "$2" == --include && "$3" == repos/owner/repo/issues/200 ]]; then
     timeout-requester) printf 'HTTP/2.0 404 Not Found\r\n'; exit 124 ;;
     404-requester|deleted-global) printf 'HTTP/2.0 404 Not Found\r\n\r\n{}\n'; exit 1 ;;
     410-requester) printf 'HTTP/2.0 410 Gone\r\n\r\n{}\n'; exit 1 ;;
-    requester) printf 'HTTP/2.0 200 OK\r\n\r\n%s\n' '{"number":200,"user":{"login":"Requester"}}' ;;
-    *) printf 'HTTP/2.0 200 OK\r\n\r\n%s\n' '{"number":200,"user":{"login":"different-author"}}' ;;
+    301-requester) printf 'HTTP/2.0 301 Moved Permanently\r\n\r\n{}\n'; exit 1 ;;
+    moved-requester) printf 'HTTP/2.0 200 OK\r\n\r\n%s\n' '{"number":201,"repository_url":"https://api.github.com/repos/owner/destination","user":{"login":"Requester"}}' ;;
+    requester) printf 'HTTP/2.0 200 OK\r\n\r\n%s\n' '{"number":200,"repository_url":"https://api.github.com/repos/owner/repo","user":{"login":"Requester"}}' ;;
+    *) printf 'HTTP/2.0 200 OK\r\n\r\n%s\n' '{"number":200,"repository_url":"https://api.github.com/repos/owner/repo","user":{"login":"different-author"}}' ;;
   esac
 elif [[ "$2" == --method && "$3" == GET && "$4" == repos/owner/repo/pulls &&
         "$6" == state=open && "$8" == head=owner:airbyte-mcp-listing/issue-123 ]]; then
@@ -201,7 +206,8 @@ elif [[ "$2" == --method && "$3" == GET && "$4" == repos/owner/repo/pulls &&
     [{number: 99, head:{ref:$head,repo:{full_name:(if $scenario == "unowned-heads" then "fork/repo" else "Owner/Repo" end)}},
       user:{login:"github-actions[bot]"},
       body:(if ($scenario == "unknown-domain" or $scenario == "deleted-global") then ""
-        elif ($scenario == "domain" or $scenario == "later-domain" or $scenario == "404-requester" or $scenario == "410-requester")
+        elif ($scenario == "domain" or $scenario == "later-domain" or $scenario == "404-requester" or
+          $scenario == "410-requester" or $scenario == "301-requester" or $scenario == "moved-requester")
         then "Verified domain: \u0060example.com\u0060" else "Verified domain: \u0060other.example.com\u0060" end)}]'
 elif [[ "$2" == repos/owner/repo/git/matching-refs/heads/airbyte-mcp-listing/ ]]; then
   [[ "$SCENARIO" != incomplete ]] || exit 1
@@ -329,6 +335,8 @@ esac
                     "timeout-requester",
                     "404-requester",
                     "410-requester",
+                    "301-requester",
+                    "moved-requester",
                     "deleted-global",
                     "different-requester",
                     "unknown-domain",
@@ -353,10 +361,15 @@ esac
         "different-requester",
         "404-requester",
         "410-requester",
+        "301-requester",
+        "moved-requester",
+        "unknown-domain",
     }
-    if event == "deleted":
-        assert "the request issue was deleted" in api_log
+    if event in {"deleted", "transferred"}:
+        assert f"the request issue was {event}" in api_log
         assert "repos/owner/repo/issues/123" not in api_log
+    if scenario == "unknown-domain":
+        assert "repos/owner/repo/issues/200" not in api_log
     assert ("draft=true" in api_log) == opens
     git_log = tmp_path / "git.log"
     deletion = f"--force-with-lease=refs/heads/airbyte-mcp-listing/issue-123:{'a' * 40}"

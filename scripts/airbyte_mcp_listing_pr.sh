@@ -144,7 +144,7 @@ GRAPHQL
 
 listing_availability() {
   local domain=$1 refs candidate candidate_ref head prs listing
-  local requester issue author domain_key open_domains='[]' count=0 open_listings=''
+  local requester issue author domains domain_key open_domains='[]' count=0 open_listings=''
   requester=$(issue_author "$ISSUE_NUMBER" < "$RUNNER_TEMP/listing-issue.json") || return 1
   refs=$(api "$repository/git/matching-refs/heads/airbyte-mcp-listing/" | jq -er '
     if type != "array" or length > 100 or length != (unique_by(.ref) | length) then
@@ -177,15 +177,16 @@ listing_availability() {
     [[ -n "$listing" ]] || continue
     head=$(jq -er '.head.ref' <<< "$listing") || return 1
     issue=${head##*-}
+    domains=$(jq -c '[.body | strings | split("\n")[] |
+      capture("^Verified domain: \u0060(?<domain>[a-z0-9.-]{1,253})\u0060$").domain]
+    ' <<< "$listing") || return 1
+    [[ "$domains" != '[]' ]] || continue
     if ! author=$(listing_issue_author "$issue"); then
       return 1
     fi
     [[ -n "$author" ]] || continue
-    domain_key=$(jq -er '
-      [.body | strings | split("\n")[] |
-        capture("^Verified domain: \u0060(?<domain>[a-z0-9.-]{1,253})\u0060$").domain] |
-      if length == 1 then .[0] else error("Unknown listing PR domain") end
-    ' <<< "$listing") || return 1
+    domain_key=$(jq -er 'if length == 1 then .[0] else error("Ambiguous listing PR domain") end' <<< "$domains") ||
+      return 1
     open_domains=$(jq -c --arg domain "$domain_key" '. + [$domain]' <<< "$open_domains") ||
       return 1
     if [[ "$author" == "$requester" ]]; then
@@ -203,10 +204,19 @@ issue_author() {
 }
 
 listing_issue_author() {
-  local issue=$1 response status
-  local missing='^HTTP/[0-9.]+[[:blank:]]+(404|410)([[:space:]]|$)'
+  local issue=$1 response status payload repo_url
+  local expected_repo="$GITHUB_API_URL/$repository"
+  local repo_pattern="^${GITHUB_API_URL}/repos/[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$"
+  local missing='^HTTP/[0-9.]+[[:blank:]]+(301|404|410)([[:space:]]|$)'
   if response=$(api --include "$repository/issues/$issue"); then
-    printf '%s\n' "$response" | sed '1,/^[[:space:]]*$/d' | issue_author "$issue"
+    payload=$(sed '1,/^[[:space:]]*$/d' <<< "$response") || return 1
+    repo_url=$(jq -er '.repository_url | strings | select(length > 0)' <<< "$payload") ||
+      return 1
+    if [[ "${repo_url,,}" == "${expected_repo,,}" ]]; then
+      issue_author "$issue" <<< "$payload"
+    else
+      [[ "$repo_url" == "$GITHUB_API_URL"/repos/* && "$repo_url" =~ $repo_pattern ]]
+    fi
   else
     status=$?
     [[ "$status" == 1 && "${response%%$'\n'*}" =~ $missing ]]
@@ -235,6 +245,7 @@ if [[ "$1" == invalidate ]]; then
       ;;
     closed) reason="the request issue was closed" ;;
     deleted) reason="the request issue was deleted" ;;
+    transferred) reason="the request issue was transferred" ;;
     unlabeled) reason="a required request or verification label was removed" ;;
     created) reason="a later authorized verification did not pass" ;;
     *) exit 1 ;;
