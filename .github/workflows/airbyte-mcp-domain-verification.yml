@@ -441,7 +441,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
-      contents: read
+      contents: write
       pull-requests: write
     env:
       BASE: release-candidate/v1
@@ -544,8 +544,7 @@ jobs:
           case "$CAPACITY" in
             domain) reason="There is already an open listing pull request for this verified domain." ;;
             global) reason="The repository has reached its limit of open listing pull requests." ;;
-            branches) reason="The repository has reached its limit of listing branches. A maintainer can remove unused listing branches." ;;
-            unknown) reason="The workflow could not confirm how many listing pull requests or branches are open." ;;
+            unknown) reason="The workflow could not confirm how many listing pull requests are open." ;;
             *) exit 1 ;;
           esac
           timeout --kill-after=1s 15s gh api "repos/$GITHUB_REPOSITORY/issues/$ISSUE_NUMBER/comments" \

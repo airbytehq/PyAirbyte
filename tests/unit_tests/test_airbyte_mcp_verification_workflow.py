@@ -36,7 +36,7 @@ def test_listing_and_invalidation_permissions_and_event_gates() -> None:
     assert jobs["listing"]["concurrency"]["group"] == "airbyte-mcp-listing-publish"
     assert jobs["listing"]["concurrency"]["cancel-in-progress"] is False
     assert jobs["invalidate-listing"]["permissions"] == {
-        "contents": "read",
+        "contents": "write",
         "pull-requests": "write",
     }
     invalidate = jobs["invalidate-listing"]["if"]
@@ -54,7 +54,7 @@ def test_listing_and_invalidation_permissions_and_event_gates() -> None:
         name
         for name, job in jobs.items()
         if job["permissions"].get("contents") == "write"
-    ] == ["listing"]
+    ] == ["invalidate-listing", "listing"]
 
 
 def test_listing_notice_runs_after_a_canceled_publish() -> None:
@@ -100,7 +100,8 @@ def test_listing_notice_runs_after_a_canceled_publish() -> None:
         ("created", "replace", True, "https://github.com/owner/repo/pull/91"),
         ("created", "domain", False, "availability is domain"),
         ("created", "global", False, "availability is global"),
-        ("created", "branches", False, "availability is branches"),
+        ("created", "orphan-branches", False, "https://github.com/owner/repo/pull/91"),
+        ("created", "unowned-heads", False, "https://github.com/owner/repo/pull/91"),
         ("created", "incomplete", False, "availability is unknown"),
         ("created", "unknown-domain", False, "availability is unknown"),
         ("created", "same-ref", True, "https://github.com/owner/repo/pull/91"),
@@ -117,6 +118,11 @@ def test_listing_job_guardrails(
         else "",
         "user": {"login": "github-actions[bot]"},
         "base": {"ref": "release-candidate/v1"},
+        "head": {
+            "ref": "airbyte-mcp-listing/issue-123",
+            "repo": {"full_name": "owner/repo"},
+            "sha": "a" * 40,
+        },
     }
     gh = tmp_path / "gh"
     gh.write_text(
@@ -135,27 +141,29 @@ elif [[ "$2" == --method && "$3" == PATCH && "$4" == repos/owner/repo/pulls/90 ]
 elif [[ "$2" == repos/owner/repo/issues/comments/5 ]]; then
   printf '%s' '{"created_at":"2026-01-01T00:00:00Z","issue_url":"https://api.github.com/repos/owner/repo/issues/123","body":"/verify","user":{"login":"requester"}}'
 elif [[ "$2" == graphql ]]; then
-  if [[ "$4" == *pullRequests* ]]; then
+  if [[ "$4" == *associatedPullRequests* ]]; then
     jq -cn --arg scenario "$SCENARIO" '{
-      data:{repository:{pullRequests:{
+      data:{repository:{refs:{
         nodes: ([
-          {headRefName:"airbyte-mcp-listing/issue-2",headRepository:{nameWithOwner:"fork/repo"},body:""}
+          range(0; if $scenario == "orphan-branches" or $scenario == "same-ref" then 11 else 0 end) |
+          {name:(if . == 0 then "airbyte-mcp-listing/issue-123" else "airbyte-mcp-listing/issue-"+(.+300|tostring) end),
+           associatedPullRequests:{nodes:[],pageInfo:{hasNextPage:false}}}
+        ] + [
+          select($scenario == "unowned-heads") |
+          {name:"airbyte-mcp-listing/issue-2",associatedPullRequests:{pageInfo:{hasNextPage:false},
+            nodes:[{headRefName:"airbyte-mcp-listing/issue-2",headRepository:null,author:{login:"github-actions",__typename:"Bot"}},
+                   {headRefName:"airbyte-mcp-listing/issue-2",headRepository:{nameWithOwner:"fork/repo"},author:{login:"github-actions",__typename:"Bot"}},
+                   {headRefName:"airbyte-mcp-listing/issue-2",headRepository:{nameWithOwner:"Owner/Repo"},author:{login:"maintainer",__typename:"User"}}]}}
         ] + [
           range(0; if $scenario == "global" then 10 elif ($scenario == "domain" or $scenario == "unknown-domain") then 1 else 0 end) |
-          {headRefName:("airbyte-mcp-listing/issue-" + (.+200|tostring)),
-           headRepository:{nameWithOwner:"Owner/Repo"},
-           body:(if $scenario == "unknown-domain" then "" elif $scenario == "domain" then "Verified domain: \u0060example.com\u0060" else "Verified domain: \u0060other.example.com\u0060" end)}
+          ("airbyte-mcp-listing/issue-" + (.+200|tostring)) as $head |
+          {name:$head,associatedPullRequests:{pageInfo:{hasNextPage:false},nodes:[
+            {headRefName:$head,headRepository:{nameWithOwner:"Owner/Repo"},author:{login:"github-actions",__typename:"Bot"},
+             body:(if $scenario == "unknown-domain" then "" elif $scenario == "domain" then "Verified domain: \u0060example.com\u0060" else "Verified domain: \u0060other.example.com\u0060" end)}
+          ]}}
         ]),
         pageInfo:{hasNextPage:($scenario == "incomplete"),endCursor:"cursor"}
       }}}}'
-    exit 0
-  fi
-  if [[ "$4" == *refPrefix* ]]; then
-    jq -cn --arg scenario "$SCENARIO" '{data:{repository:{refs:{
-      nodes:[range(0; if $scenario == "branches" or $scenario == "same-ref" then 10 else 0 end) |
-        {name:(if $scenario == "same-ref" and . == 0 then "issue-123" else ("issue-"+(.+200|tostring)) end)}],
-      pageInfo:{hasNextPage:false}
-    }}}}'
     exit 0
   fi
   id=6
@@ -240,7 +248,14 @@ esac
                 if scenario == "duplicate"
                 else []
                 if scenario
-                in {"domain", "global", "branches", "incomplete", "unknown-domain"}
+                in {
+                    "domain",
+                    "global",
+                    "orphan-branches",
+                    "unowned-heads",
+                    "incomplete",
+                    "unknown-domain",
+                }
                 else [pr]
             ),
             "SCENARIO": scenario,
@@ -253,9 +268,14 @@ esac
     assert (tmp_path / "closed").exists() == closed
     assert message in result.stdout + result.stderr
     api_log = (tmp_path / "api.log").read_text(encoding="utf-8")
-    assert ("draft=true" in api_log) == (scenario in {"replace", "same-ref"})
-    if scenario in {"replace", "same-ref"}:
-        assert api_log.index(" PATCH ") < api_log.index("draft=true")
+    opens = scenario in {"replace", "same-ref", "orphan-branches", "unowned-heads"}
+    assert ("draft=true" in api_log) == opens
+    git_log = tmp_path / "git.log"
+    deletion = f"--force-with-lease=refs/heads/airbyte-mcp-listing/issue-123:{'a' * 40}"
+    assert (git_log.exists() and deletion in git_log.read_text()) == closed
+    if opens:
+        if closed:
+            assert api_log.index(" PATCH ") < api_log.index("draft=true")
         pr_body = (tmp_path / "listing-pr.md").read_text(encoding="utf-8")
         assert "from #123" in pr_body
         assert "- `https://example.com/callback`" in pr_body

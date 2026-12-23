@@ -4,12 +4,17 @@ set -euo pipefail
 
 [[ "$ISSUE_NUMBER" =~ ^[1-9][0-9]{0,6}$ ]]
 branch="airbyte-mcp-listing/issue-$ISSUE_NUMBER"
+ref="refs/heads/$branch"
 listing_limit=10
 owner=${GITHUB_REPOSITORY%%/*}
 repository="repos/$GITHUB_REPOSITORY"
 body_file="$RUNNER_TEMP/listing-request.md"
 entries_file="$RUNNER_TEMP/verified-entries.json"
 comment_file="$RUNNER_TEMP/expected-verification.md"
+checkout=.
+if [[ "$1" == publish ]]; then
+  checkout=rc
+fi
 
 api() {
   timeout --kill-after=1s 15s gh api "$@"
@@ -36,10 +41,26 @@ open_pr() {
 }
 
 close_pr() {
-  local number
+  local number head_sha comment_status=0
   number=$(jq -er '.number | select(type == "number" and . > 0 and floor == .)' <<< "$pr")
   api --method PATCH "$repository/pulls/$number" -f state=closed > /dev/null || return 1
-  api "$repository/issues/$number/comments" -f body="$1" > /dev/null
+  api "$repository/issues/$number/comments" -f body="$1" > /dev/null || comment_status=$?
+  if head_sha=$(jq -er --arg repo "$GITHUB_REPOSITORY" --arg branch "$branch" '
+      .head | select(.ref == $branch and
+        (.repo.full_name | ascii_downcase) == ($repo | ascii_downcase)) |
+      .sha' <<< "$pr"); then
+    remove_unused_branch "$head_sha"
+  fi
+  return "$comment_status"
+}
+
+remove_unused_branch() {
+  local sha=$1 current
+  if [[ "$sha" =~ ^[a-f0-9]{40}$ ]] && current=$(open_pr) && [[ "$current" == null ]]; then
+    git -C "$checkout" -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
+      push --force-with-lease="$ref:$sha" origin ":$ref" ||
+      summary "The unused listing branch could not be deleted safely."
+  fi
 }
 
 eligible_issue() {
@@ -109,42 +130,50 @@ GRAPHQL
 }
 
 listing_availability() {
-  local domain=$1 query page result before=null listing total=0 same_domain=0
+  local domain=$1 query page result after=null listing total=0 same_domain=0
   query=$(cat <<'GRAPHQL'
-    query($owner: String!, $repo: String!, $before: String) {
+    query($owner: String!, $repo: String!, $after: String) {
       repository(owner: $owner, name: $repo) {
-        pullRequests(states: OPEN, first: 100, after: $before) {
-          nodes { headRefName headRepository { nameWithOwner } body }
+        refs(refPrefix: "refs/heads/", query: "airbyte-mcp-listing/", first: 50, after: $after) {
+          nodes {
+            name
+            associatedPullRequests(states: OPEN, first: 10) {
+              nodes { headRefName headRepository { nameWithOwner } author { login __typename } body }
+              pageInfo { hasNextPage }
+            }
+          }
           pageInfo { hasNextPage endCursor }
         }
       }
     }
 GRAPHQL
   )
-  for ((page = 1; page <= 3; page++)); do
+  for ((page = 1; page <= 6; page++)); do
     result=$(api graphql -f query="$query" -f owner="$owner" -f repo="${GITHUB_REPOSITORY#*/}" \
-      -F before="$before" | jq -ce '.data.repository.pullRequests |
+      -F after="$after" | jq -ce '.data.repository.refs |
         select((.nodes | type) == "array" and (.pageInfo.hasNextPage | type) == "boolean")') ||
       return 1
-    listing=$(jq -ce --arg repo "$GITHUB_REPOSITORY" --arg branch "$branch" '
-      [.nodes[] | select(.headRefName | startswith("airbyte-mcp-listing/")) |
-        select(.headRepository == null or
-          (.headRepository.nameWithOwner | ascii_downcase) == ($repo | ascii_downcase)) |
-        select(.headRefName != $branch or .headRepository == null) |
-        if .headRepository == null then error("Unknown listing PR head repository") else
+    listing=$(jq -ce --arg repo "$GITHUB_REPOSITORY" '
+      [.nodes[] | .name as $head | select($head | startswith("airbyte-mcp-listing/")) |
+        .associatedPullRequests |
+        if (.nodes | type) != "array" or .pageInfo.hasNextPage != false
+          then error("Incomplete listing PR lookup") else .nodes[] end |
+        select(.headRefName == $head and .headRepository != null and
+          (.headRepository.nameWithOwner | ascii_downcase) == ($repo | ascii_downcase) and
+          .author.__typename == "Bot" and
+          (.author.login == "github-actions" or .author.login == "github-actions[bot]")) |
           [.body | split("\n")[] |
             capture("^Verified domain: \u0060(?<domain>[a-z0-9.-]{1,253})\u0060$").domain] |
-          if length == 1 then .[0] else error("Unknown listing PR domain") end
-        end]' <<< "$result") || return 1
+          if length == 1 then .[0] else error("Unknown listing PR domain") end]' <<< "$result") || return 1
     total=$((total + $(jq 'length' <<< "$listing")))
     same_domain=$((same_domain + $(jq --arg domain "$domain" '[.[] | select(. == $domain)] | length' <<< "$listing")))
     if [[ $(jq -r '.pageInfo.hasNextPage' <<< "$result") == false ]]; then
       break
     fi
-    before=$(jq -er '.pageInfo.endCursor | strings | select(length > 0)' <<< "$result") ||
+    after=$(jq -er '.pageInfo.endCursor | strings | select(length > 0)' <<< "$result") ||
       return 1
   done
-  ((page <= 3)) || return 1
+  ((page <= 6)) || return 1
   if ((same_domain > 0)); then
     echo domain
     return 0
@@ -153,26 +182,7 @@ GRAPHQL
     echo global
     return 0
   fi
-  query=$(cat <<'GRAPHQL'
-    query($owner: String!, $repo: String!, $limit: Int!) {
-      repository(owner: $owner, name: $repo) {
-        refs(refPrefix: "refs/heads/airbyte-mcp-listing/", first: $limit) {
-          nodes { name }
-          pageInfo { hasNextPage }
-        }
-      }
-    }
-GRAPHQL
-  )
-  api graphql -f query="$query" -f owner="$owner" -f repo="${GITHUB_REPOSITORY#*/}" \
-    -F limit="$((listing_limit + 1))" |
-    jq -er --arg branch "${branch#*/}" --argjson limit "$listing_limit" '
-      .data.repository.refs |
-      select((.nodes | type) == "array" and all(.nodes[]; (.name | type) == "string") and
-        (.pageInfo.hasNextPage | type) == "boolean") |
-      if .pageInfo.hasNextPage or (.nodes | length) > $limit or
-        ((.nodes | length) == $limit and (any(.nodes[]; .name == $branch) | not))
-      then "branches" else "available" end'
+  echo available
 }
 
 report_capacity() {
@@ -279,6 +289,7 @@ fi
 git_rc push origin "$commit:refs/heads/$branch"
 
 if ! fresh_issue || ! fresh_verification; then
+  remove_unused_branch "$commit"
   summary "The successful verification is no longer current; no listing PR was opened."
   exit 0
 fi
@@ -290,9 +301,12 @@ fi
   jq -r '.[] | "- `" + .uri + "`"' "$entries_file"
   printf '\nBefore approving, a maintainer must confirm this is a legitimate MCP client, match each callback against official vendor documentation, and confirm that the successful Domain verified comment still matches the current request. The label alone is not approval.\n'
 } > "$RUNNER_TEMP/listing-pr.md"
-pr=$(api "$repository/pulls" -f base="$BASE" -f head="$owner:$branch" -F draft=true \
+if ! pr=$(api "$repository/pulls" -f base="$BASE" -f head="$owner:$branch" -F draft=true \
   -f title="chore: add trusted MCP redirects for issue #$ISSUE_NUMBER" \
-  -F body=@"$RUNNER_TEMP/listing-pr.md")
+  -F body=@"$RUNNER_TEMP/listing-pr.md"); then
+  remove_unused_branch "$commit"
+  exit 1
+fi
 if ! fresh_issue || ! fresh_verification; then
   close_pr "Closing because verification was no longer current when this draft opened."
   exit 0
