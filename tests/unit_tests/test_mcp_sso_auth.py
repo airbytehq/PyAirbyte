@@ -1929,6 +1929,7 @@ def test_sso_rs256_rejected_refresh_preserves_previous_token_and_realm(
         "missing_principal",
         "invalid",
         "different",
+        "same_owner_different_subject",
         "bad_uuid",
         "offline",
         "upstream_5xx",
@@ -1998,6 +1999,7 @@ def test_rs256_transparent_refresh_requires_same_identity(
             monkeypatch.setattr(proxy._upstream_token_store, "get", read_snapshot)  # noqa: SLF001
         subject = {
             "different": "different-user",
+            "same_owner_different_subject": "linked-subject",
             "missing_principal": None,
             "bad_uuid": "bad-owner",
         }.get(identity, "upstream-user")
