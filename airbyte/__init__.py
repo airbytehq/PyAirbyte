@@ -22,7 +22,7 @@ source = get_source(
 )
 read_result = source.read()
 
-for record in read_result["users"].records:
+for record in read_result["users"]:
     print(record)
 ```
 
