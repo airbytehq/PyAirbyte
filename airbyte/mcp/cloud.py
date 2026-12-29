@@ -39,7 +39,11 @@ from airbyte.cloud._connection_settings import (
     _set_connection_schedule,
     _validate_update_connection_args,
 )
-from airbyte.cloud.client import _MAX_WORKSPACES_TO_VALIDATE, CloudClient
+from airbyte.cloud.client import (
+    _DEFAULT_WORKSPACE_SETTING_HINT,
+    _MAX_WORKSPACES_TO_VALIDATE,
+    CloudClient,
+)
 from airbyte.cloud.connections import CloudConnection
 from airbyte.cloud.connector_builder import CloudConnectorBuilderProject
 from airbyte.cloud.connectors import (
@@ -520,6 +524,10 @@ class CloudWorkspaceListResult(BaseModel):
 
     workspaces: list[CloudWorkspaceResult]
     """Workspaces visible to the authenticated credentials."""
+    default_workspace_id: str | None = None
+    """The profile's saved default workspace ID, if included in this list."""
+    discovery_hints: list[str] = Field(default_factory=lambda: [_DEFAULT_WORKSPACE_SETTING_HINT])
+    """Guidance for setting or changing the profile's default workspace."""
 
     message: str | None = None
     """Additional guidance when discovery returns no results."""
@@ -3167,8 +3175,12 @@ def list_workspaces(
                     else resolved_organization_id
                 )
                 message = f"Resolved organization {resolved_organization} for these credentials."
+    default_workspace_id = client.get_user_default_workspace_id() if results else None
+    if not any(result.workspace_id == default_workspace_id for result in results):
+        default_workspace_id = None
     return CloudWorkspaceListResult(
         workspaces=results,
+        default_workspace_id=default_workspace_id,
         message=message,
     )
 

@@ -1239,7 +1239,7 @@ def test_get_default_context_for_user_degrades_without_token_identity() -> None:
         context = CloudClient(bearer_token="token").get_default_context_for_user()
 
     assert context.user_id is None
-    assert context.discovery_hints == []
+    assert any("set_default_workspace" in hint for hint in context.discovery_hints)
 
 
 def test_get_default_context_for_user_hints_setter_when_stored_default_missing() -> (
@@ -1330,7 +1330,7 @@ def test_get_default_context_for_user_configured_default_hint() -> None:
     ]
 
 
-def test_get_default_context_for_user_omits_setter_hint_when_default_stored() -> None:
+def test_get_default_context_for_user_hints_setter_when_default_stored() -> None:
     patches = _api_patches(
         user={"userId": "user-id", "defaultWorkspaceId": "workspace-1"},
         permissions=[
@@ -1356,7 +1356,10 @@ def test_get_default_context_for_user_omits_setter_hint_when_default_stored() ->
         context = CloudClient(bearer_token="token").get_default_context_for_user()
 
     assert context.default_workspace_id == "workspace-1"
-    assert context.discovery_hints == []
+    assert any(
+        "set_default_workspace" in hint and "change" in hint
+        for hint in context.discovery_hints
+    )
 
 
 def _set_default_workspace_patches(
