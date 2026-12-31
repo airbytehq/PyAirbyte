@@ -1,0 +1,260 @@
+#!/usr/bin/env -S uv run --locked --script --python 3.13
+# /// script
+# requires-python = ">=3.11,<3.14"
+# dependencies = ["pydantic>=2.0,<3.0"]
+# ///
+# Copyright (c) 2026 Airbyte, Inc., all rights reserved.
+"""Validate recheck results and report approved recheck actions."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from airbyte_mcp_recheck_results import RecheckResult as _Result
+from airbyte_mcp_recheck_results import RecheckResults as _Results
+from airbyte_mcp_trusted_list import TrustedList, fingerprint
+
+
+def _load_results(path: Path, trusted: TrustedList) -> _Results:
+    results = _Results.model_validate_json(path.read_bytes())
+    if results.list_sha256 != trusted.digest:
+        raise ValueError("The trusted list changed during recheck; no actions were taken.")
+    groups = trusted.groups()
+    seen: set[int] = set()
+    for row in results.results:
+        if (
+            row.issue in seen
+            or row.issue not in groups
+            or row.fingerprint != fingerprint(groups[row.issue])
+        ):
+            raise ValueError("Recheck result does not match a unique issue in the checked list.")
+        seen.add(row.issue)
+    return results
+
+
+def _prepare(
+    results: _Results, trusted: TrustedList, directory: Path, relative_path: str, base: str
+) -> None:
+    directory.mkdir(exist_ok=True)
+    failed = False
+    for row in results.results:
+        if row.action != "propose-removal":
+            continue
+        try:
+            _prepare_removal(row.issue, trusted, directory, relative_path, base)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            print(f"::error::Could not prepare a removal for issue #{row.issue}.")
+            failed = True
+    if failed:
+        raise SystemExit(1)
+
+
+def _prepare_removal(
+    issue: int, trusted: TrustedList, directory: Path, relative_path: str, base: str
+) -> None:
+    replacement = trusted.without_issue(issue)
+    path = directory / f"{issue}.json"
+    path.write_bytes(replacement)
+    remaining = TrustedList.read(path).document
+    expected = [entry for entry in trusted.document.verified if entry.issue_number != issue]
+    if (
+        remaining.legacy != trusted.document.legacy
+        or remaining.verified != expected
+        or replacement == trusted.snapshot
+    ):
+        raise ValueError("The removal would change entries outside the proposed issue.")
+
+    base_ref = f"refs/remotes/origin/{base}"
+    remote_ref = f"refs/remotes/origin/airbyte-mcp-domain-removal/{issue}"
+    parents = ["-p", base_ref]
+    if _git("for-each-ref", "--format=%(refname)", remote_ref) == remote_ref:
+        parents.extend(("-p", remote_ref))
+    with TemporaryDirectory() as temporary:
+        env = {**os.environ, "GIT_INDEX_FILE": str(Path(temporary) / "index")}
+        _git("read-tree", base_ref, env=env)
+        mode, _, _ = _git("ls-tree", base_ref, "--", relative_path).split(maxsplit=2)
+        blob = _git("hash-object", "-w", "--", str(path.resolve()))
+        _git("update-index", "--cacheinfo", f"{mode},{blob},{relative_path}", env=env)
+        tree = _git("write-tree", env=env)
+    commit = _git(
+        "commit-tree", tree, *parents, "-m", f"Remove trusted redirects for issue #{issue}"
+    )
+    if _git("diff", "--name-only", base_ref, commit) != relative_path:
+        raise ValueError("The removal commit must change only the trusted list.")
+    path.with_suffix(".commit").write_text(commit, encoding="utf-8")
+
+
+def _run(*command: str, body: str | None = None, env: dict[str, str] | None = None) -> str:
+    return subprocess.run(
+        command, input=body, text=True, capture_output=True, check=True, env=env, timeout=30
+    ).stdout.strip()
+
+
+def _gh(*args: str, body: str | None = None) -> str:
+    return _run("gh", *args, "--repo", os.environ["GITHUB_REPOSITORY"], body=body)
+
+
+def _git(*args: str, env: dict[str, str] | None = None) -> str:
+    return _run("git", "-C", "rc", *args, env=env)
+
+
+def _bullets(errors: list[str]) -> str:
+    lines = (" ".join(re.sub(r"[^A-Za-z0-9 .:'-]", " ", error[:400]).split()) for error in errors)
+    return "\n".join(f"- `{line}`" for line in lines if line)
+
+
+def _open_removal_pr(base: str, branch: str) -> tuple[str, str] | None:
+    repo = os.environ["GITHUB_REPOSITORY"]
+    owner = repo.split("/", 1)[0]
+    limit = 30
+    pulls = json.loads(
+        _run(
+            "gh",
+            "api",
+            "--method",
+            "GET",
+            f"repos/{repo}/pulls",
+            "-f",
+            "state=open",
+            "-f",
+            f"base={base}",
+            "-f",
+            f"head={owner}:{branch}",
+            "-F",
+            f"per_page={limit}",
+        )
+    )
+    for pull in pulls:
+        if (pull["head"]["repo"] or {}).get("full_name") == repo:
+            return pull["html_url"], pull["body"] or ""
+    if len(pulls) >= limit:
+        raise ValueError("Could not confirm whether a removal pull request is already open.")
+    return None
+
+
+def _fingerprint_marker(value: str) -> str:
+    return f"Checked entries fingerprint: `{value}`"
+
+
+def _report(row: _Result, stages: Path, base: str, *, hold_removals: bool = False) -> None:
+    if hold_removals and row.action not in {"warn", "recover"}:
+        return
+    issue = str(row.issue)
+    branch = f"airbyte-mcp-domain-removal/{issue}"
+    existing = None if hold_removals else _open_removal_pr(base, branch)
+    if existing and _fingerprint_marker(row.fingerprint) not in existing[1].splitlines():
+        _gh(
+            "pr",
+            "close",
+            existing[0],
+            "--comment",
+            "Closing this draft because its trusted redirect entries no longer match "
+            "the current list, or the draft did not record their fingerprint.",
+        )
+        if row.action == "propose-removal":
+            return
+        existing = None
+    if row.action == "none":
+        return
+    if row.action == "warn":
+        message = (
+            f"### Weekly domain verification failed\n\n{_bullets(row.errors)}\n\n"
+            "If verification fails again next week, Airbyte will propose removing these URLs."
+        )
+    elif row.action == "recover":
+        message = "The weekly domain verification check passes again."
+        if existing:
+            _gh(
+                "pr",
+                "comment",
+                existing[0],
+                "--body",
+                f"{message} Review whether this removal pull request is still needed.",
+            )
+    elif existing:
+        return
+    else:
+        pr = _propose(row, stages / f"{issue}.commit", base, branch)
+        message = (
+            f"Weekly domain verification still fails. Proposed removal: {pr}\n\n"
+            f"{_bullets(row.errors)}"
+        )
+    _gh(
+        "issue",
+        "comment",
+        issue,
+        "--body-file",
+        "-",
+        body=message,
+    )
+
+
+def _propose(row: _Result, staged: Path, base: str, branch: str) -> str:
+    commit = staged.read_text(encoding="utf-8")
+    _git(
+        "-c",
+        "credential.helper=",
+        "-c",
+        "credential.helper=!gh auth git-credential",
+        "push",
+        "origin",
+        f"{commit}:refs/heads/{branch}",
+    )
+    description = (
+        f"Proposes removing the Airbyte MCP redirect URLs from #{row.issue}.\n\n"
+        f"{_fingerprint_marker(row.fingerprint)}\n\n"
+        f"### Previous failure\n{_bullets(row.previous_errors)}\n\n"
+        f"### Current failure\n{_bullets(row.errors)}"
+    )
+    return _gh(
+        "pr",
+        "create",
+        "--base",
+        base,
+        "--head",
+        branch,
+        "--draft",
+        "--title",
+        f"chore: remove trusted MCP redirects for issue #{row.issue}",
+        "--body-file",
+        "-",
+        body=description,
+    )
+
+
+def main() -> None:
+    """Run tokenless preparation or apply validated actions."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=("prepare", "report"))
+    parser.add_argument("--list-file", required=True, type=Path)
+    parser.add_argument("--results", required=True, type=Path)
+    parser.add_argument("--stage-dir", required=True, type=Path)
+    parser.add_argument("--hold-removals", action="store_true")
+    args = parser.parse_args()
+    trusted = TrustedList.read(args.list_file)
+    results = _load_results(args.results, trusted)
+    base = os.environ["RELEASE_BRANCH"]
+    if args.command == "prepare":
+        _prepare(
+            results, trusted, args.stage_dir, args.list_file.relative_to("rc").as_posix(), base
+        )
+        return
+    failed = False
+    for row in results.results:
+        try:
+            _report(row, args.stage_dir, base, hold_removals=args.hold_removals)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            failed = True
+            print(f"::error::Could not report recheck results for issue #{row.issue}.")
+    if failed:
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()

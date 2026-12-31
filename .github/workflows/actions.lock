@@ -6,6 +6,11 @@ workflows:
     '.github/workflows/actionlint.yml':
         - 'actions/checkout@v6.0.1'
         - 'reviewdog/action-actionlint@v1.67.0'
+    '.github/workflows/airbyte-mcp-domain-recheck.yml':
+        - 'actions/checkout@v6.0.1'
+        - 'actions/download-artifact@v6.0.0'
+        - 'actions/upload-artifact@v6.0.0'
+        - 'astral-sh/setup-uv@v7.2.0'
     '.github/workflows/airbyte-mcp-domain-verification.yml':
         - 'actions/checkout@v6.0.1'
         - 'actions/download-artifact@v6.0.0'
