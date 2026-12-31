@@ -191,6 +191,38 @@ def test_event_stream_get_content_negotiation(
     assert messages[1]["body"] == expected_body
 
 
+@pytest.mark.parametrize(
+    "env_vars",
+    [
+        {"AIRBYTE_CLOUD_BEARER_TOKEN": "test-credential-value"},
+        {"AIRBYTE_CLOUD_CLIENT_ID": "test-credential-value"},
+        {"AIRBYTE_CLOUD_CLIENT_SECRET": "test-credential-value"},
+        {"AIRBYTE_BEARER_TOKEN": "test-credential-value"},
+        {"AIRBYTE_CLIENT_ID": "test-credential-value"},
+        {"AIRBYTE_CLIENT_SECRET": "test-credential-value"},
+        {
+            "AIRBYTE_CLOUD_BEARER_TOKEN": "",
+            "AIRBYTE_CLIENT_ID": "test-credential-value",
+        },
+    ],
+)
+def test_main_rejects_cloud_credential_env_vars(
+    monkeypatch: pytest.MonkeyPatch, env_vars: dict[str, str]
+) -> None:
+    for name, value in env_vars.items():
+        monkeypatch.setenv(name, value)
+
+    with pytest.raises(ValueError, match="Hosted Cloud MCP cannot start") as error:
+        http_main.main()
+
+    message = str(error.value)
+    for name, value in env_vars.items():
+        assert name in message
+        if value:
+            assert value not in message
+    assert "Unset these variables and restart." in message
+
+
 def test_main_sets_hosted_instructions(monkeypatch: pytest.MonkeyPatch) -> None:
     """`main()` swaps in hosted instructions even though `app` was built in stdio mode."""
     from airbyte.mcp import server
