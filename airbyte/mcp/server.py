@@ -51,12 +51,18 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import json
 import logging
 import os
 import pkgutil
+import re
 import sys
+from collections import defaultdict
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING, ParamSpec, Protocol
+from importlib.resources import files
+from ipaddress import ip_address
+from typing import TYPE_CHECKING, Annotated, ParamSpec, Protocol, Self
+from urllib.parse import urlsplit
 
 from fastmcp_extensions import (
     JWTAuthConfig,
@@ -67,11 +73,21 @@ from fastmcp_extensions import (
     build_mcp_auth,
     mcp_server,
 )
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictInt,
+    StrictStr,
+    model_validator,
+)
 from starlette.responses import JSONResponse, PlainTextResponse
 
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
+    from importlib.resources.abc import Traversable
 
     from fastmcp import FastMCP
     from fastmcp.server.auth import AuthProvider
@@ -96,6 +112,7 @@ from airbyte.mcp._scope import CallScopeMiddleware, call_scope_properties
 from airbyte.mcp._sso_auth import (
     AirbyteOIDCProxy,
     SsoRealmConfig,
+    _redirect_uri_error,
     make_sso_proxy_factory,
 )
 from airbyte.mcp._telemetry import ServerConnectedTelemetryMiddleware, request_properties
@@ -242,28 +259,150 @@ OIDC_RSA_PRIVATE_KEY_ENV = "AIRBYTE_MCP_OIDC_RSA_PRIVATE_KEY"
 ALLOWED_CLIENT_REDIRECT_URIS_ENV = "AIRBYTE_MCP_ALLOWED_CLIENT_REDIRECT_URIS"
 """Redirect URI patterns treated as trusted on the interactive MCP login page."""
 
-DEFAULT_ALLOWED_CLIENT_REDIRECT_URIS = [
-    "https://claude.ai/api/mcp/auth_callback",
-    "https://chatgpt.com/connector_platform_oauth_redirect",
-    "https://chatgpt.com/connector/oauth/*",
-    "cursor://anysphere.cursor-mcp/oauth/callback",
-    "https://www.cursor.com/agents/mcp/oauth/callback",
-    "https://www.cursor.com/bot/mcp/oauth/callback",
-    "https://vscode.dev/redirect",
-    "https://insiders.vscode.dev/redirect",
-    "https://api.devin.ai/mcp/oauth/callback",
-    "https://www.perplexity.ai/rest/connections/oauth_callback",
-    "https://enterprise.perplexity.ai/rest/connections/oauth_callback",
-    "https://www.perplexity.com/rest/connections/oauth_callback",
-    "https://enterprise.perplexity.com/rest/connections/oauth_callback",
-    "https://callback.mistral.ai/v1/integrations_auth/oauth2_callback",
-    "https://antigravity.google/oauth-callback",
-    "https://antigravity.google.com/oauth/callback",
-    "https://vertexaisearch.cloud.google.com/oauth-redirect",
-    "http://localhost",
-    "http://127.0.0.1",
-    "http://[::1]",
-]
+
+_MAX_VERIFIED_REDIRECT_URI_LENGTH = 2048
+_MAX_VERIFIED_REDIRECT_HOSTS_PER_ISSUE = 5
+_MAX_VERIFIED_REDIRECT_URIS_PER_ISSUE = 10
+_MAX_DNS_HOST_LENGTH = 253
+_MIN_DNS_LABELS = 2
+_DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+_NUMERIC_OR_HEX_LABEL = re.compile(r"(?:[0-9]+|0x[0-9a-f]*)")
+_VERIFIED_REDIRECT_PATH = re.compile(r"/[a-zA-Z0-9/._~-]+")
+_URI_CONTROL_CHARACTERS = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def _is_verified_redirect_hostname(value: str) -> bool:
+    labels = value.split(".")
+    if len(value) > _MAX_DNS_HOST_LENGTH or len(labels) < _MIN_DNS_LABELS:
+        return False
+    if not all(_DNS_LABEL.fullmatch(label) for label in labels):
+        return False
+    if _NUMERIC_OR_HEX_LABEL.fullmatch(labels[-1]):
+        return False
+    try:
+        ip_address(value)
+    except ValueError:
+        return True
+    return False
+
+
+def _validate_trusted_redirect_uri(uri: str) -> str:
+    if not uri or any(char.isspace() for char in uri):
+        raise ValueError("Redirect URI must be non-empty and contain no whitespace.")
+    if error := _redirect_uri_error(uri):
+        raise ValueError(error)
+    return uri
+
+
+_TrustedRedirectUri = Annotated[StrictStr, AfterValidator(_validate_trusted_redirect_uri)]
+
+
+class _VerifiedTrustedRedirectUriEntry(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    uri: _TrustedRedirectUri
+    verified_domain: StrictStr
+    issue_number: StrictInt = Field(gt=0, lt=10_000_000)
+
+    @model_validator(mode="after")
+    def _validate_exact_https_callback(self) -> Self:
+        if not self.uri.startswith("https://"):
+            raise ValueError("Verified redirect URI must start with https://.")
+        if len(self.uri) > _MAX_VERIFIED_REDIRECT_URI_LENGTH:
+            raise ValueError("Verified redirect URI must not exceed 2048 characters.")
+        if _URI_CONTROL_CHARACTERS.search(self.uri):
+            raise ValueError("Verified redirect URI must not contain control characters.")
+        if "?" in self.uri:
+            raise ValueError("Verified redirect URI must not contain a query string.")
+
+        parsed = urlsplit(self.uri)
+        if ":" in parsed.netloc or parsed.port is not None:
+            raise ValueError("Verified redirect URI must not specify a port.")
+        if not _is_verified_redirect_hostname(parsed.netloc):
+            raise ValueError("Verified redirect URI must use a lowercase DNS hostname.")
+        if not _VERIFIED_REDIRECT_PATH.fullmatch(parsed.path):
+            raise ValueError("Verified redirect URI must have a non-root, literal callback path.")
+        if any(not segment or set(segment) == {"."} for segment in parsed.path[1:].split("/")):
+            raise ValueError("Verified redirect URI path must not have empty or dot-only segments.")
+
+        if not _is_verified_redirect_hostname(self.verified_domain):
+            raise ValueError("Verified domain must be a lowercase DNS domain.")
+        domain_labels = self.verified_domain.split(".")
+        host_labels = parsed.netloc.split(".")
+        if host_labels[-len(domain_labels) :] != domain_labels:
+            raise ValueError("Verified domain must match the URL host or a parent domain.")
+        return self
+
+
+class _TrustedRedirectUriList(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    legacy: list[_TrustedRedirectUri]
+    verified: list[_VerifiedTrustedRedirectUriEntry]
+
+    def patterns(self) -> list[str]:
+        return [*self.legacy, *(entry.uri for entry in self.verified)]
+
+    @model_validator(mode="after")
+    def _validate_patterns(self) -> Self:
+        patterns = self.patterns()
+        if not patterns:
+            raise ValueError("The trusted redirect list must contain at least one URI.")
+        if len(set(patterns)) != len(patterns):
+            raise ValueError("Duplicate redirect URI pattern.")
+        return self
+
+    @model_validator(mode="after")
+    def _validate_verified_issues(self) -> Self:
+        entries_by_issue: dict[int, list[_VerifiedTrustedRedirectUriEntry]] = defaultdict(list)
+        for entry in self.verified:
+            entries_by_issue[entry.issue_number].append(entry)
+
+        for issue_number, entries in entries_by_issue.items():
+            if len({entry.verified_domain for entry in entries}) > 1:
+                raise ValueError(f"Issue #{issue_number} must have exactly one verified domain.")
+            if len(entries) > _MAX_VERIFIED_REDIRECT_URIS_PER_ISSUE:
+                raise ValueError(
+                    f"Issue #{issue_number} must have at most "
+                    f"{_MAX_VERIFIED_REDIRECT_URIS_PER_ISSUE} verified redirect URIs."
+                )
+            if (
+                len({urlsplit(entry.uri).netloc for entry in entries})
+                > _MAX_VERIFIED_REDIRECT_HOSTS_PER_ISSUE
+            ):
+                raise ValueError(
+                    f"Issue #{issue_number} must have at most "
+                    f"{_MAX_VERIFIED_REDIRECT_HOSTS_PER_ISSUE} distinct redirect hosts."
+                )
+        return self
+
+
+def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate JSON object key: {key[:80]!r}.")
+        result[key] = value
+    return result
+
+
+def _load_trusted_client_redirect_uris(resource: Traversable) -> list[str]:
+    """Load the trusted patterns from a strict JSON document in file order.
+
+    The `legacy` list is frozen. Add new entries only to `verified`.
+    """
+    try:
+        data = _TrustedRedirectUriList.model_validate(
+            json.loads(resource.read_text(encoding="utf-8"), object_pairs_hook=_unique_json_object)
+        )
+    except ValueError as exc:
+        raise ValueError(f"{resource.name}: {exc}") from exc
+    return data.patterns()
+
+
+DEFAULT_ALLOWED_CLIENT_REDIRECT_URIS: list[str] = _load_trusted_client_redirect_uris(
+    files("airbyte.mcp").joinpath("_data", "trusted_client_redirect_uris.json"),
+)
 
 # Upstream authorize scopes requested for the interactive OIDC flow, also
 # advertised to clients via DCR/`.well-known` and enforced on the verified
