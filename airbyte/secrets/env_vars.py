@@ -6,7 +6,7 @@ from __future__ import annotations
 import os
 from typing import TYPE_CHECKING
 
-from dotenv import dotenv_values
+from dotenv import dotenv_values, find_dotenv
 
 from airbyte.secrets.base import SecretManager, SecretSourceEnum, SecretString
 
@@ -50,9 +50,7 @@ class DotenvSecretManager(SecretManager):
     def get_secret(self, secret_name: str) -> SecretString | None:
         """Get a named secret from the `.env` file."""
         try:
-            dotenv_vars: dict[str, str | None] = dotenv_values(
-                dotenv_path=self.dotenv_path,
-            )
+            dotenv_vars = self._read_dotenv()
         except Exception:
             # Can't locate or parse a .env file
             return None
@@ -65,7 +63,12 @@ class DotenvSecretManager(SecretManager):
 
     def list_secrets_names(self) -> list[str]:
         """List all secrets available in the .env file."""
-        dotenv_vars: dict[str, str | None] = dotenv_values(
-            dotenv_path=self.dotenv_path,
+        return list(self._read_dotenv().keys())
+
+    def _read_dotenv(self) -> dict[str, str | None]:
+        """Read the configured `.env` file, or the one nearest to the working directory."""
+        # On its own, `dotenv_values()` searches upwards from the calling file, which is this
+        # installed module, so it only finds a script's `.env` in interactive sessions.
+        return dotenv_values(
+            dotenv_path=self.dotenv_path or find_dotenv(usecwd=True) or None,
         )
-        return list(dotenv_vars.keys())
