@@ -282,6 +282,10 @@ def rsa_issuer() -> tuple[Rs256AccessTokenIssuer, OidcAccessTokenSigningConfig]:
         ("exp", 1),
         ("jti", ""),
         ("user_id_hash", "not-a-digest"),
+        ("auth_user_id", None),
+        ("auth_user_id", 42),
+        ("auth_user_id", ""),
+        ("auth_user_id", " \t"),
         ("token_use", "refresh"),
     ],
 )
@@ -307,6 +311,22 @@ def test_rs256_verifier_rejects_invalid_claims(
         issuer.verify_token(
             jwt.encode(header, claims, config.signing_key, algorithms=["RS256"])
         )
+
+
+def test_rs256_verifier_accepts_legacy_access_without_login_claim(
+    rsa_issuer: tuple[Rs256AccessTokenIssuer, OidcAccessTokenSigningConfig],
+) -> None:
+    issuer, _ = rsa_issuer
+    owner_hash = "v1:" + "a" * 64
+    token = issuer.issue_access_token(
+        "client", [], "legacy-jti", upstream_claims={"user_id_hash": owner_hash}
+    )
+
+    claims = issuer.verify_token(token)
+
+    assert claims["jti"] == "legacy-jti"
+    assert claims["user_id_hash"] == owner_hash
+    assert "auth_user_id" not in claims
 
 
 def test_rs256_verifier_does_not_accept_hs256_access(
