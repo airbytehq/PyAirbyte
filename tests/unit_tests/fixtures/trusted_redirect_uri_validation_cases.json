@@ -1,0 +1,351 @@
+{
+  "valid_verified_entries": [
+    {
+      "id": "exact-domain",
+      "verified": [
+        {"uri": "https://example.com/callback", "verified_domain": "example.com", "issue_number": 1234}
+      ]
+    },
+    {
+      "id": "two-letter-tld",
+      "verified": [
+        {"uri": "https://app.example.io/cb", "verified_domain": "example.io", "issue_number": 1234}
+      ]
+    },
+    {
+      "id": "punycode-tld",
+      "verified": [
+        {"uri": "https://app.example.xn--p1ai/cb", "verified_domain": "example.xn--p1ai", "issue_number": 1234}
+      ]
+    },
+    {
+      "id": "parent-domain",
+      "verified": [
+        {"uri": "https://app.eu.example.com/oauth/Callback-1._~", "verified_domain": "example.com", "issue_number": 1}
+      ]
+    },
+    {
+      "id": "largest-issue-number",
+      "verified": [
+        {"uri": "https://app.example.com/cb", "verified_domain": "example.com", "issue_number": 9999999}
+      ]
+    },
+    {
+      "id": "max-uri-length",
+      "verified": [
+        {"uri": "https://app.example.com/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "verified_domain": "example.com", "issue_number": 1234}
+      ]
+    }
+  ],
+  "invalid_verified_entries": [
+    {
+      "id": "http",
+      "verified": [
+        {"uri": "http://app.example.com/cb", "verified_domain": "example.com", "issue_number": 1234}
+      ]
+    },
+    {
+      "id": "explicit-port",
+      "verified": [
+        {"uri": "https://app.example.com:443/cb", "verified_domain": "example.com", "issue_number": 1234}
+      ]
+    },
+    {
+      "id": "empty-port",
+      "verified": [
+        {"uri": "https://app.example.com:/cb", "verified_domain": "example.com", "issue_number": 1234}
+      ]
+    },
+    {
+      "id": "query",
+      "verified": [
+        {"uri": "https://app.example.com/cb?client=1", "verified_domain": "example.com", "issue_number": 1234}
+      ]
+    },
+    {
+      "id": "empty-query",
+      "verified": [
+        {"uri": "https://app.example.com/cb?", "verified_domain": "example.com", "issue_number": 1234}
+      ]
+    },
+    {
+      "id": "fragment",
+      "verified": [
+        {"uri": "https://app.example.com/cb#client", "verified_domain": "example.com", "issue_number": 1234}
+      ]
+    },
+    {
+      "id": "userinfo",
+      "verified": [
+        {"uri": "https://client@app.example.com/cb", "verified_domain": "example.com", "issue_number": 1234}
+      ]
+    },
+    {
+      "id": "no-path",
+      "verified": [
+        {"uri": "https://app.example.com", "verified_domain": "example.com", "issue_number": 1234}
+      ]
+    },
+    {
+      "id": "root-path",
+      "verified": [
+        {"uri": "https://app.example.com/", "verified_domain": "example.com", "issue_number": 1234}
+      ]
+    },
+    {
+      "id": "leading-empty-path-segment",
+      "verified": [
+        {"uri": "https://app.example.com//cb", "verified_domain": "example.com", "issue_number": 1234}
+      ]
+    },
+    {
+      "id": "internal-empty-path-segment",
+      "verified": [
+        {"uri": "https://app.example.com/a//cb", "verified_domain": "example.com", "issue_number": 1234}
+      ]
+    },
+    {
+      "id": "trailing-empty-path-segment",
+      "verified": [
+        {"uri": "https://app.example.com/cb/", "verified_domain": "example.com", "issue_number": 1234}
+      ]
+    },
+    {
+      "id": "single-dot-segment",
+      "verified": [
+        {"uri": "https://app.example.com/a/./cb", "verified_domain": "example.com", "issue_number": 1234}
+      ]
+    },
+    {
+      "id": "double-dot-segment",
+      "verified": [
+        {"uri": "https://app.example.com/..", "verified_domain": "example.com", "issue_number": 1234}
+      ]
+    },
+    {
+      "id": "triple-dot-segment",
+      "verified": [
+        {"uri": "https://app.example.com/...", "verified_domain": "example.com", "issue_number": 1234}
+      ]
+    },
+    {
+      "id": "wildcard-host",
+      "verified": [
+        {"uri": "https://*.example.com/cb", "verified_domain": "example.com", "issue_number": 1234}
+      ]
+    },
+    {
+      "id": "wildcard-path",
+      "verified": [
+        {"uri": "https://app.example.com/cb/*", "verified_domain": "example.com", "issue_number": 1234}
+      ]
+    },
+    {
+      "id": "bracket-path",
+      "verified": [
+        {"uri": "https://app.example.com/c[ab]", "verified_domain": "example.com", "issue_number": 1234}
+      ]
+    },
+    {
+      "id": "encoded-path",
+      "verified": [
+        {"uri": "https://app.example.com/c%62", "verified_domain": "example.com", "issue_number": 1234}
+      ]
+    },
+    {
+      "id": "ip-host",
+      "verified": [
+        {"uri": "https://192.0.2.1/cb", "verified_domain": "example.com", "issue_number": 1234}
+      ]
+    },
+    {
+      "id": "abbreviated-ipv4-host",
+      "verified": [
+        {"uri": "https://127.1/cb", "verified_domain": "127.1", "issue_number": 1234}
+      ]
+    },
+    {
+      "id": "abbreviated-hex-ipv4-host",
+      "verified": [
+        {"uri": "https://0x7f.1/cb", "verified_domain": "0x7f.1", "issue_number": 1234}
+      ]
+    },
+    {
+      "id": "octal-ipv4-host",
+      "verified": [
+        {"uri": "https://0177.0.0.1/cb", "verified_domain": "0177.0.0.1", "issue_number": 1234}
+      ]
+    },
+    {
+      "id": "hex-ipv4-final-label",
+      "verified": [
+        {"uri": "https://127.0.0.0x1/cb", "verified_domain": "127.0.0.0x1", "issue_number": 1234}
+      ]
+    },
+    {
+      "id": "bare-hex-ipv4-final-label",
+      "verified": [
+        {"uri": "https://127.0x/cb", "verified_domain": "127.0x", "issue_number": 1234}
+      ]
+    },
+    {
+      "id": "ip-domain",
+      "verified": [
+        {"uri": "https://app.example.com/cb", "verified_domain": "192.0.2.1", "issue_number": 1234}
+      ]
+    },
+    {
+      "id": "uppercase-host",
+      "verified": [
+        {"uri": "https://App.Example.com/cb", "verified_domain": "example.com", "issue_number": 1234}
+      ]
+    },
+    {
+      "id": "uppercase-domain",
+      "verified": [
+        {"uri": "https://app.example.com/cb", "verified_domain": "Example.com", "issue_number": 1234}
+      ]
+    },
+    {
+      "id": "invalid-host-label",
+      "verified": [
+        {"uri": "https://-app.example.com/cb", "verified_domain": "example.com", "issue_number": 1234}
+      ]
+    },
+    {
+      "id": "invalid-domain-label",
+      "verified": [
+        {"uri": "https://app.example.com/cb", "verified_domain": "exam_ple.com", "issue_number": 1234}
+      ]
+    },
+    {
+      "id": "bare-tld-domain",
+      "verified": [
+        {"uri": "https://app.example.com/cb", "verified_domain": "com", "issue_number": 1234}
+      ]
+    },
+    {
+      "id": "mismatched-domain",
+      "verified": [
+        {"uri": "https://notexample.com/cb", "verified_domain": "example.com", "issue_number": 1234}
+      ]
+    },
+    {
+      "id": "whitespace",
+      "verified": [
+        {"uri": "https://app.example.com/c b", "verified_domain": "example.com", "issue_number": 1234}
+      ]
+    },
+    {
+      "id": "control-character",
+      "verified": [
+        {"uri": "https://app.example.com/c\u0000b", "verified_domain": "example.com", "issue_number": 1234}
+      ]
+    },
+    {
+      "id": "overlong-uri",
+      "verified": [
+        {"uri": "https://app.example.com/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "verified_domain": "example.com", "issue_number": 1234}
+      ]
+    },
+    {
+      "id": "zero-issue-number",
+      "verified": [
+        {"uri": "https://app.example.com/cb", "verified_domain": "example.com", "issue_number": 0}
+      ]
+    },
+    {
+      "id": "negative-issue-number",
+      "verified": [
+        {"uri": "https://app.example.com/cb", "verified_domain": "example.com", "issue_number": -1}
+      ]
+    },
+    {
+      "id": "over-limit-issue-number",
+      "verified": [
+        {"uri": "https://app.example.com/cb", "verified_domain": "example.com", "issue_number": 10000000}
+      ]
+    },
+    {
+      "id": "string-issue-number",
+      "verified": [
+        {"uri": "https://app.example.com/cb", "verified_domain": "example.com", "issue_number": "1234"}
+      ]
+    },
+    {
+      "id": "boolean-issue-number",
+      "verified": [
+        {"uri": "https://app.example.com/cb", "verified_domain": "example.com", "issue_number": true}
+      ]
+    }
+  ],
+  "valid_grouped_lists": [
+    {
+      "id": "five-hosts-ten-uris",
+      "verified": [
+        {"uri": "https://app1.example.com/cb1", "verified_domain": "example.com", "issue_number": 1234},
+        {"uri": "https://app1.example.com/cb2", "verified_domain": "example.com", "issue_number": 1234},
+        {"uri": "https://app2.example.com/cb1", "verified_domain": "example.com", "issue_number": 1234},
+        {"uri": "https://app2.example.com/cb2", "verified_domain": "example.com", "issue_number": 1234},
+        {"uri": "https://app3.example.com/cb1", "verified_domain": "example.com", "issue_number": 1234},
+        {"uri": "https://app3.example.com/cb2", "verified_domain": "example.com", "issue_number": 1234},
+        {"uri": "https://app4.example.com/cb1", "verified_domain": "example.com", "issue_number": 1234},
+        {"uri": "https://app4.example.com/cb2", "verified_domain": "example.com", "issue_number": 1234},
+        {"uri": "https://app5.example.com/cb1", "verified_domain": "example.com", "issue_number": 1234},
+        {"uri": "https://app5.example.com/cb2", "verified_domain": "example.com", "issue_number": 1234}
+      ]
+    },
+    {
+      "id": "issues-have-independent-limits",
+      "verified": [
+        {"uri": "https://app1.example.com/cb1", "verified_domain": "example.com", "issue_number": 1234},
+        {"uri": "https://app1.example.com/cb2", "verified_domain": "example.com", "issue_number": 1234},
+        {"uri": "https://app2.example.com/cb1", "verified_domain": "example.com", "issue_number": 1234},
+        {"uri": "https://app2.example.com/cb2", "verified_domain": "example.com", "issue_number": 1234},
+        {"uri": "https://app3.example.com/cb1", "verified_domain": "example.com", "issue_number": 1234},
+        {"uri": "https://app3.example.com/cb2", "verified_domain": "example.com", "issue_number": 1234},
+        {"uri": "https://app4.example.com/cb1", "verified_domain": "example.com", "issue_number": 1234},
+        {"uri": "https://app4.example.com/cb2", "verified_domain": "example.com", "issue_number": 1234},
+        {"uri": "https://app5.example.com/cb1", "verified_domain": "example.com", "issue_number": 1234},
+        {"uri": "https://app5.example.com/cb2", "verified_domain": "example.com", "issue_number": 1234},
+        {"uri": "https://app.example.org/cb", "verified_domain": "example.org", "issue_number": 1235}
+      ]
+    }
+  ],
+  "invalid_grouped_lists": [
+    {
+      "id": "multiple-verified-domains",
+      "verified": [
+        {"uri": "https://app.example.com/cb1", "verified_domain": "example.com", "issue_number": 1234},
+        {"uri": "https://app.example.com/cb2", "verified_domain": "app.example.com", "issue_number": 1234}
+      ]
+    },
+    {
+      "id": "six-distinct-hosts",
+      "verified": [
+        {"uri": "https://app1.example.com/cb", "verified_domain": "example.com", "issue_number": 1234},
+        {"uri": "https://app2.example.com/cb", "verified_domain": "example.com", "issue_number": 1234},
+        {"uri": "https://app3.example.com/cb", "verified_domain": "example.com", "issue_number": 1234},
+        {"uri": "https://app4.example.com/cb", "verified_domain": "example.com", "issue_number": 1234},
+        {"uri": "https://app5.example.com/cb", "verified_domain": "example.com", "issue_number": 1234},
+        {"uri": "https://app6.example.com/cb", "verified_domain": "example.com", "issue_number": 1234}
+      ]
+    },
+    {
+      "id": "eleven-uris",
+      "verified": [
+        {"uri": "https://app.example.com/cb1", "verified_domain": "example.com", "issue_number": 1234},
+        {"uri": "https://app.example.com/cb2", "verified_domain": "example.com", "issue_number": 1234},
+        {"uri": "https://app.example.com/cb3", "verified_domain": "example.com", "issue_number": 1234},
+        {"uri": "https://app.example.com/cb4", "verified_domain": "example.com", "issue_number": 1234},
+        {"uri": "https://app.example.com/cb5", "verified_domain": "example.com", "issue_number": 1234},
+        {"uri": "https://app.example.com/cb6", "verified_domain": "example.com", "issue_number": 1234},
+        {"uri": "https://app.example.com/cb7", "verified_domain": "example.com", "issue_number": 1234},
+        {"uri": "https://app.example.com/cb8", "verified_domain": "example.com", "issue_number": 1234},
+        {"uri": "https://app.example.com/cb9", "verified_domain": "example.com", "issue_number": 1234},
+        {"uri": "https://app.example.com/cb10", "verified_domain": "example.com", "issue_number": 1234},
+        {"uri": "https://app.example.com/cb11", "verified_domain": "example.com", "issue_number": 1234}
+      ]
+    }
+  ]
+}

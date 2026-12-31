@@ -1,0 +1,59 @@
+name: Airbyte MCP domain verification
+description: "For MCP client developers: verify your domain to have your redirect URLs marked as trusted."
+title: "[Airbyte MCP domain verification]: "
+labels: [airbyte-mcp-domain-verification]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Listed redirect URLs no longer show the unverified destination warning on the Airbyte MCP login page.
+        Being unlisted never blocks login.
+
+        This issue is public. After submitting, you'll receive
+        instructions to add a DNS TXT record and request verification. The record proves control
+        of the domain for this request; it is not bound to the redirect URL list.
+        When your `/verify` passes, the workflow opens a draft pull request to list the redirects.
+        Human review and approval are required before it can merge.
+        There can be one open listing draft per requester and per registrable domain (including its subdomains),
+        and ten across the repository.
+        If the workflow cannot open a draft because a limit is reached, it will comment on your issue.
+        If your listing job was canceled while waiting and no draft opened, comment `/verify` again.
+        A draft closes if the request no longer has current verification.
+        An Airbyte maintainer must confirm each callback in the vendor's official documentation.
+        The domain-verified label is a hint, not approval: a successful Domain verified comment
+        must match the current request.
+
+        On issues with more than 1,000 comments, the workflow may refuse the author's `/verify`
+        if it cannot confirm the attempt count, and a body edit clears the verification label if
+        the latest successful result is outside the scan window. An Airbyte maintainer can still run `/verify`.
+  - type: input
+    id: app-name
+    attributes:
+      label: Company or app name
+    validations:
+      required: true
+  - type: input
+    id: domain
+    attributes:
+      label: Domain to verify
+      description: Enter the domain you control and can add a DNS TXT record to. Use lowercase letters and omit the protocol, port and path.
+      placeholder: example.com
+    validations:
+      required: true
+  - type: textarea
+    id: redirect-uris
+    attributes:
+      label: Redirect URIs
+      description: Enter one exact HTTPS callback URL per line. Do not separate URLs with commas. Each URL must include a callback path. Wildcards, query strings, fragments and explicit ports are unsupported.
+      placeholder: |
+        https://app.example.com/oauth/callback
+        https://api.example.com/mcp/oauth/callback
+    validations:
+      required: true
+  - type: input
+    id: docs-link
+    attributes:
+      label: Public documentation link
+      description: Use an HTTPS link on a public DNS hostname, without credentials or a port.
+    validations:
+      required: true
