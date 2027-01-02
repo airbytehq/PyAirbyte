@@ -15,6 +15,7 @@ from collections.abc import Callable
 from datetime import datetime
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, TypeVar, cast
+from uuid import UUID
 
 import requests
 from fastmcp import Context, FastMCP
@@ -38,6 +39,15 @@ from airbyte._util import api_util
 from airbyte.cloud._connection_settings import (
     _set_connection_schedule,
     _validate_update_connection_args,
+)
+from airbyte.cloud._watch import (
+    WatchClient,
+    WatchDetail,
+    WatchName,
+    WatchSnapshot,
+    WatchSummary,
+    WatchThreshold,
+    WatchTriggerSettings,
 )
 from airbyte.cloud.client import (
     _DEFAULT_WORKSPACE_SETTING_HINT,
@@ -71,6 +81,7 @@ from airbyte.cloud.models import (
 )
 from airbyte.cloud.workspaces import CloudWorkspace
 from airbyte.constants import (
+    CLOUD_API_ROOT,
     MCP_CONFIG_API_URL,
     MCP_CONFIG_BEARER_TOKEN,
     MCP_CONFIG_CLIENT_ID,
@@ -820,6 +831,97 @@ def _get_cloud_client(
         workspace_id=workspace_id,
         organization_id=organization_id or get_mcp_config(ctx, MCP_CONFIG_ORGANIZATION_ID),
     )
+
+
+_WatchWorkspaceArg = Annotated[
+    str | None,
+    Field(description="Workspace UUID; defaults to AIRBYTE_CLOUD_WORKSPACE_ID.", default=None),
+    TraceArg.OMIT,
+]
+_WatchIdArg = Annotated[UUID, Field(description="The Watch UUID.")]
+
+
+def _get_watch_client(ctx: Context, workspace_id: str | None) -> WatchClient:
+    if workspace_id is None:
+        workspace_id = get_mcp_config(ctx, MCP_CONFIG_WORKSPACE_ID)
+    try:
+        resolved_workspace_id = UUID(workspace_id or "")
+    except ValueError:
+        raise AirbyteLibInputError(
+            message="Watch tools require a valid workspace_id UUID.",
+            guidance="Supply workspace_id or set AIRBYTE_CLOUD_WORKSPACE_ID to a workspace UUID.",
+        ) from None
+
+    bearer_token, client_id, client_secret = _resolve_cloud_credentials(ctx)
+    return WatchClient(
+        transport=ctx.transport,
+        api_root=get_mcp_config(ctx, MCP_CONFIG_API_URL) or CLOUD_API_ROOT,
+        config_api_root=get_mcp_config(ctx, MCP_CONFIG_CONFIG_API_URL),
+        workspace_id=resolved_workspace_id,
+        bearer_token=bearer_token,
+        client_id=client_id,
+        client_secret=client_secret,
+    )
+
+
+@mcp_tool(read_only=False, idempotent=False, pipeline_change=True)
+def draft_watch(
+    ctx: Context,
+    name: Annotated[WatchName, Field(description="Name of the Watch.")],
+    threshold_days: Annotated[WatchThreshold, Field(description="Delay threshold in days.")],
+    *,
+    triggers: Annotated[
+        WatchTriggerSettings | None,
+        Field(description="Optional schedule and post-sync settings.", default=None),
+    ],
+    workspace_id: _WatchWorkspaceArg,
+) -> WatchSummary:
+    """Create a local draft Watch in silent trial without evaluating it or sending webhooks."""
+    return _get_watch_client(ctx, workspace_id).create(
+        name=name, threshold_days=threshold_days, triggers=triggers
+    )
+
+
+@mcp_tool(read_only=True, idempotent=False, open_world=False, external_access=True)
+def preview_watch(
+    ctx: Context,
+    *,
+    watch_id: Annotated[
+        UUID | None,
+        Field(description="Preview an existing Watch by UUID.", default=None),
+    ],
+    threshold_days: Annotated[
+        WatchThreshold | None,
+        Field(description="Inline threshold or an override for a saved Watch.", default=None),
+    ],
+    workspace_id: _WatchWorkspaceArg,
+) -> WatchSnapshot:
+    """Evaluate current matches without saving state, recording events, or sending webhooks."""
+    return _get_watch_client(ctx, workspace_id).preview(
+        watch_id=watch_id, threshold_days=threshold_days
+    )
+
+
+@mcp_tool(read_only=False, idempotent=True, pipeline_change=True)
+def activate_watch(
+    ctx: Context,
+    watch_id: _WatchIdArg,
+    *,
+    workspace_id: _WatchWorkspaceArg,
+) -> WatchDetail:
+    """Activate a local Watch and capture its baseline without sending webhooks."""
+    return _get_watch_client(ctx, workspace_id).activate(watch_id=watch_id)
+
+
+@mcp_tool(read_only=True, idempotent=True)
+def inspect_watch(
+    ctx: Context,
+    watch_id: _WatchIdArg,
+    *,
+    workspace_id: _WatchWorkspaceArg,
+) -> WatchDetail:
+    """Read a local Watch's configuration, latest snapshot, and recent events without evaluation."""
+    return _get_watch_client(ctx, workspace_id).get(watch_id=watch_id)
 
 
 @mcp_tool()

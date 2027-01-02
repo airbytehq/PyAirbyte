@@ -15,6 +15,7 @@ from unittest.mock import MagicMock
 
 import pytest
 import requests
+import responses
 from airbyte import Destination, Source
 from airbyte import logs as ab_logs
 from airbyte._direct_connectors import connector_docs
@@ -32,6 +33,7 @@ from airbyte._direct_connectors.models import (
     _SQL_PASSTHROUGH_DESTINATION_DIALECTS,
 )
 from airbyte.cloud.connectors import CheckResult, ConnectorFeature, ConnectorType
+from airbyte.cloud import _watch
 from airbyte.cloud.models import (
     CloudDefaultContextInfo,
     CloudOrganizationInfo,
@@ -55,6 +57,11 @@ from airbyte.mcp import cloud as cloud_mcp
 from airbyte.mcp import connector_builder as connector_builder_mcp
 from airbyte.mcp import guidance as guidance_mcp
 from airbyte.mcp._arg_resolvers import resolve_list_of_dicts
+from airbyte.mcp._error_handling import (
+    MCP_TOOL_USER_FACING_ERRORS,
+    format_user_facing_error,
+)
+from airbyte.mcp._policy_middleware import PolicyGuardMiddleware
 from airbyte.mcp._tool_utils import _TOOL_POLICIES  # noqa: PLC2701
 from airbyte.mcp.cloud import (
     CloudConnectionResult,
@@ -74,7 +81,9 @@ from airbyte.exceptions import (
 )
 from fastmcp import Client, Context, FastMCP
 from fastmcp.exceptions import ToolError
+from fastmcp_extensions import mcp_server
 from fastmcp_extensions.decorators import _REGISTERED_TOOLS  # noqa: PLC2701
+from responses import matchers
 
 
 @dataclass
@@ -4422,3 +4431,271 @@ def test_deploy_noop_destination_to_cloud_params_have_descriptions() -> None:
         assert field_infos, param_name
         assert field_infos[0].description, param_name
     assert "name" not in signature.parameters
+
+
+_WATCH_WORKSPACE_ID = "cee98abd-db05-4abf-97ac-d3c3c18b848d"
+_MCP_WATCH_ID = "a9e99a2b-29be-41cb-8b8d-3ec69674385e"
+_WATCH_TOOL_CALLS = [
+    ("draft_watch", {"name": "Late orders", "threshold_days": 4}),
+    ("preview_watch", {"watch_id": _MCP_WATCH_ID, "threshold_days": 4}),
+    ("activate_watch", {"watch_id": _MCP_WATCH_ID}),
+    ("inspect_watch", {"watch_id": _MCP_WATCH_ID}),
+]
+
+
+@pytest.fixture
+def watch_mcp_server(monkeypatch: pytest.MonkeyPatch) -> FastMCP:
+    monkeypatch.setenv("AIRBYTE_WATCH_MCP_ENABLED", "1")
+    monkeypatch.setenv("AIRBYTE_CLOUD_API_URL", "http://localhost:8000/api/public/v1")
+    monkeypatch.setenv("AIRBYTE_CLOUD_CONFIG_API_URL", "http://localhost:8000/api/v1")
+    monkeypatch.setenv("AIRBYTE_CLOUD_BEARER_TOKEN", "local-dev-token")
+    for name in (
+        "AIRBYTE_CLOUD_CLIENT_ID",
+        "AIRBYTE_CLOUD_CLIENT_SECRET",
+        "AIRBYTE_CLOUD_WORKSPACE_ID",
+        "AIRBYTE_CLOUD_MCP_SAFE_MODE",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(MCP_READONLY_MODE_ENV_VAR, "0")
+    monkeypatch.setenv(MCP_ALLOW_PIPELINE_CHANGES_ENV_VAR, "1")
+    monkeypatch.setenv(MCP_ALLOW_EXTERNAL_ACCESS_ENV_VAR, "1")
+    monkeypatch.setattr(cloud_mcp, "is_hosted_mcp_mode", lambda: False)
+    monkeypatch.setattr(Context, "transport", property(lambda _: "stdio"))
+    server = mcp_server(
+        "watch-tests",
+        telemetry=False,
+        user_facing_errors=MCP_TOOL_USER_FACING_ERRORS,
+        user_facing_error_formatter=format_user_facing_error,
+        server_config_args=[
+            _tool_utils.WORKSPACE_ID_CONFIG_ARG,
+            _tool_utils.API_URL_CONFIG_ARG,
+            _tool_utils.CONFIG_API_URL_CONFIG_ARG,
+            _tool_utils.BEARER_TOKEN_CONFIG_ARG,
+            _tool_utils.CLIENT_ID_CONFIG_ARG,
+            _tool_utils.CLIENT_SECRET_CONFIG_ARG,
+            _tool_utils.ALLOW_PIPELINE_CHANGES_CONFIG_ARG,
+            _tool_utils.ALLOW_EXTERNAL_ACCESS_CONFIG_ARG,
+        ],
+    )
+    server.add_middleware(PolicyGuardMiddleware())
+    monkeypatch.setattr(cloud_mcp, "AIRBYTE_CLOUD_WORKSPACE_ID_IS_SET", False)
+    cloud_mcp.register_cloud_tools(server)
+    return server
+
+
+@pytest.mark.parametrize(("tool_name", "arguments"), _WATCH_TOOL_CALLS)
+@pytest.mark.parametrize(
+    ("workspace_id", "configured_id"),
+    [(None, None), (None, "bad"), ("bad", _WATCH_WORKSPACE_ID)],
+)
+def test_watch_tools_require_workspace_uuid_before_cloud_client(
+    watch_mcp_server: FastMCP,
+    monkeypatch: pytest.MonkeyPatch,
+    tool_name: str,
+    arguments: dict[str, Any],
+    workspace_id: str | None,
+    configured_id: str | None,
+) -> None:
+    if configured_id is not None:
+        monkeypatch.setenv("AIRBYTE_CLOUD_WORKSPACE_ID", configured_id)
+    cloud_client = MagicMock()
+    monkeypatch.setattr(_watch, "CloudClient", cloud_client)
+    with pytest.raises(ToolError, match="valid workspace_id UUID"):
+        asyncio.run(
+            _call_cloud_tool(
+                watch_mcp_server, tool_name, {**arguments, "workspace_id": workspace_id}
+            )
+        )
+    cloud_client.assert_not_called()
+
+
+@pytest.mark.parametrize(("tool_name", "arguments"), _WATCH_TOOL_CALLS)
+@pytest.mark.parametrize(
+    ("flag", "transport", "config_api_url"),
+    [
+        ("0", "stdio", "http://localhost:8000/api/v1"),
+        ("1", "http", "http://localhost:8000/api/v1"),
+        ("1", "stdio", "https://example.com/api/v1"),
+    ],
+)
+def test_watch_tools_require_local_opt_in_in_tool_body(  # noqa: PLR0913, PLR0917
+    watch_mcp_server: FastMCP,
+    monkeypatch: pytest.MonkeyPatch,
+    tool_name: str,
+    arguments: dict[str, Any],
+    flag: str,
+    transport: str,
+    config_api_url: str,
+) -> None:
+    monkeypatch.setenv("AIRBYTE_WATCH_MCP_ENABLED", flag)
+    monkeypatch.setenv("AIRBYTE_CLOUD_CONFIG_API_URL", config_api_url)
+    monkeypatch.setattr(Context, "transport", property(lambda _: transport))
+    cloud_client = MagicMock()
+    monkeypatch.setattr(_watch, "CloudClient", cloud_client)
+    with pytest.raises(ToolError, match="Watch tools require"):
+        asyncio.run(
+            _call_cloud_tool(
+                watch_mcp_server,
+                tool_name,
+                {**arguments, "workspace_id": _WATCH_WORKSPACE_ID},
+            )
+        )
+    cloud_client.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "arguments", "verb"),
+    [
+        (*call, verb)
+        for call, verb in zip(
+            _WATCH_TOOL_CALLS, ["create", "preview", "activate", "get"], strict=True
+        )
+    ],
+)
+@responses.activate
+def test_watch_mcp_tools_use_scoped_adapter(
+    watch_mcp_server: FastMCP,
+    monkeypatch: pytest.MonkeyPatch,
+    tool_name: str,
+    arguments: dict[str, Any],
+    verb: str,
+) -> None:
+    timestamp = "2026-12-01T10:00:00Z"
+    summary = {
+        "watchId": _MCP_WATCH_ID,
+        "workspaceId": _WATCH_WORKSPACE_ID,
+        "name": "Late orders",
+        "thresholdDays": 4,
+        "status": "DRAFT",
+        "silentTrial": True,
+        "createdAt": timestamp,
+        "triggers": {
+            "scheduleEnabled": False,
+            "scheduleIntervalSeconds": 30,
+            "inboundWebhookEnabled": False,
+        },
+    }
+    body: dict[str, object] = {"workspaceId": _WATCH_WORKSPACE_ID}
+    if verb == "create":
+        monkeypatch.setenv("AIRBYTE_CLOUD_WORKSPACE_ID", "ignored")
+        arguments = {
+            **arguments,
+            "workspace_id": _WATCH_WORKSPACE_ID,
+            "triggers": {"post_sync_connection_id": _MCP_WATCH_ID},
+        }
+        body.update(
+            name="Late orders",
+            thresholdDays=4,
+            triggers={"postSyncConnectionId": _MCP_WATCH_ID},
+        )
+        payload = summary
+    else:
+        monkeypatch.setenv("AIRBYTE_CLOUD_WORKSPACE_ID", _WATCH_WORKSPACE_ID)
+        body["watchId"] = _MCP_WATCH_ID
+        if verb == "preview":
+            body["thresholdDays"] = 4
+            payload = {"evaluatedAt": timestamp, "matches": []}
+        else:
+            payload = {**summary, "events": []}
+            if verb == "activate":
+                payload["status"] = "ACTIVE"
+    request = responses.post(
+        f"http://localhost:8000/api/v1/watches/{verb}",
+        status=201 if verb == "create" else 200,
+        json=payload,
+        match=[
+            matchers.json_params_matcher(body),
+            matchers.header_matcher({"Authorization": "Bearer local-dev-token"}),
+        ],
+    )
+
+    async def call_tool() -> None:
+        async with Client(watch_mcp_server) as client:
+            result = await client.call_tool(tool_name, arguments)
+        assert result.structured_content is not None
+        if verb == "preview":
+            assert result.structured_content["matches"] == []
+        else:
+            assert result.structured_content["watch_id"] == _MCP_WATCH_ID
+
+    asyncio.run(call_tool())
+    assert request.call_count == 1
+
+
+@responses.activate
+def test_watch_upstream_error_is_sanitized_for_the_mcp_client(
+    watch_mcp_server: FastMCP,
+) -> None:
+    responses.post(
+        "http://localhost:8000/api/v1/watches/preview",
+        status=503,
+        json={"message": "private-body"},
+        headers={"X-Private": "private-header"},
+    )
+    with pytest.raises(ToolError, match="The Watch evaluation is unavailable") as error:
+        asyncio.run(
+            _call_cloud_tool(
+                watch_mcp_server,
+                "preview_watch",
+                {"workspace_id": _WATCH_WORKSPACE_ID, "threshold_days": 4},
+            )
+        )
+    assert "private-" not in str(error.value)
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "arguments", "policy_env_var", "policy_value", "error_message"),
+    [
+        (
+            *_WATCH_TOOL_CALLS[0],
+            MCP_READONLY_MODE_ENV_VAR,
+            "1",
+            "Read-only mode is enabled",
+        ),
+        (
+            *_WATCH_TOOL_CALLS[2],
+            MCP_READONLY_MODE_ENV_VAR,
+            "1",
+            "Read-only mode is enabled",
+        ),
+        (
+            *_WATCH_TOOL_CALLS[0],
+            MCP_ALLOW_PIPELINE_CHANGES_ENV_VAR,
+            "0",
+            "Pipeline-changing tools",
+        ),
+        (
+            *_WATCH_TOOL_CALLS[2],
+            MCP_ALLOW_PIPELINE_CHANGES_ENV_VAR,
+            "0",
+            "Pipeline-changing tools",
+        ),
+        (
+            *_WATCH_TOOL_CALLS[1],
+            MCP_ALLOW_EXTERNAL_ACCESS_ENV_VAR,
+            "0",
+            "External-access tools",
+        ),
+    ],
+)
+def test_watch_tool_calls_are_subject_to_mcp_policy(  # noqa: PLR0913, PLR0917
+    watch_mcp_server: FastMCP,
+    monkeypatch: pytest.MonkeyPatch,
+    tool_name: str,
+    arguments: dict[str, Any],
+    policy_env_var: str,
+    policy_value: str,
+    error_message: str,
+) -> None:
+    monkeypatch.setenv(policy_env_var, policy_value)
+    adapter = MagicMock()
+    monkeypatch.setattr(cloud_mcp, "WatchClient", adapter)
+    with pytest.raises(ToolError, match=error_message):
+        asyncio.run(
+            _call_cloud_tool(
+                watch_mcp_server,
+                tool_name,
+                {**arguments, "workspace_id": _WATCH_WORKSPACE_ID},
+            )
+        )
+    adapter.assert_not_called()
