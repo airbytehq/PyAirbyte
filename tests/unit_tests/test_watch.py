@@ -163,6 +163,7 @@ def test_watch_posts_all_four_contracts(watch_client: _watch.WatchClient) -> Non
         ),
     )
     assert draft.status == "DRAFT" and draft.silent_trial
+    assert draft.action is None
     assert not watch_client.preview(watch_id=None, threshold_days=3).matches
     assert (
         watch_client.preview(watch_id=_WATCH_ID, threshold_days=3).matches[0].delay_days
@@ -180,6 +181,79 @@ def test_watch_posts_all_four_contracts(watch_client: _watch.WatchClient) -> Non
     assert "unexpected-private-field" not in active.model_dump_json()
     inspected = watch_client.get(watch_id=_WATCH_ID)
     assert inspected.snapshot is None and not inspected.events
+    assert inspected.action is None
+
+
+@pytest.mark.parametrize(
+    ("action_type", "agent_endpoint_url", "agent_prompt_template", "expected_action"),
+    [
+        ("WEBHOOK", None, None, {"actionType": "WEBHOOK"}),
+        (
+            "A2A_AGENT",
+            "https://agent.example.invalid/a2a",
+            "Summarize the change.",
+            {
+                "actionType": "A2A_AGENT",
+                "agentEndpointUrl": "https://agent.example.invalid/a2a",
+                "agentPromptTemplate": "Summarize the change.",
+            },
+        ),
+        (
+            None,
+            None,
+            "Summarize the change.",
+            {"actionType": "WEBHOOK", "agentPromptTemplate": "Summarize the change."},
+        ),
+    ],
+)
+@responses.activate
+def test_watch_create_action_round_trips(
+    watch_client: _watch.WatchClient,
+    action_type: _watch.WatchActionType | None,
+    agent_endpoint_url: str | None,
+    agent_prompt_template: str | None,
+    expected_action: dict[str, str],
+) -> None:
+    response = {**_SUMMARY, "action": expected_action}
+    responses.post(
+        f"{_CONFIG_ROOT}/watches/create",
+        json=response,
+        status=201,
+        match=[
+            matchers.json_params_matcher({
+                "workspaceId": str(_WORKSPACE_ID),
+                "name": "Late orders",
+                "thresholdDays": 3,
+                "action": expected_action,
+            })
+        ],
+    )
+    responses.post(f"{_CONFIG_ROOT}/watches/get", json={**response, "events": []})
+    draft = watch_client.create(
+        name="Late orders",
+        threshold_days=3,
+        triggers=None,
+        action_type=action_type,
+        agent_endpoint_url=agent_endpoint_url,
+        agent_prompt_template=agent_prompt_template,
+    )
+    assert draft.action is not None
+    assert draft.action.model_dump(by_alias=True, exclude_none=True) == expected_action
+    assert watch_client.get(watch_id=_WATCH_ID).action == draft.action
+
+
+@responses.activate
+def test_watch_rejects_an_invalid_action_in_the_response(
+    watch_client: _watch.WatchClient,
+) -> None:
+    responses.post(
+        f"{_CONFIG_ROOT}/watches/get",
+        json={**_SUMMARY, "action": {"actionType": "unexpected-action"}, "events": []},
+    )
+    with pytest.raises(_watch.WatchError) as error:
+        watch_client.get(watch_id=_WATCH_ID)
+    assert error.value.category == _watch.WatchErrorCategory.INVALID_RESPONSE
+    assert "unexpected-action" not in format_user_facing_error(error.value)
 
 
 def test_preview_requires_a_saved_watch_or_threshold(

@@ -4623,6 +4623,87 @@ def test_watch_mcp_tools_use_scoped_adapter(
 
 
 @responses.activate
+@pytest.mark.parametrize(
+    ("action_arguments", "expected_action"),
+    [
+        ({"action_type": "WEBHOOK"}, {"actionType": "WEBHOOK"}),
+        (
+            {
+                "action_type": "A2A_AGENT",
+                "agent_endpoint_url": "https://agent.example.invalid/a2a",
+                "agent_prompt_template": "Summarize the change.",
+            },
+            {
+                "actionType": "A2A_AGENT",
+                "agentEndpointUrl": "https://agent.example.invalid/a2a",
+                "agentPromptTemplate": "Summarize the change.",
+            },
+        ),
+    ],
+)
+def test_draft_watch_mcp_sends_action_config(
+    watch_mcp_server: FastMCP,
+    action_arguments: dict[str, str],
+    expected_action: dict[str, str],
+) -> None:
+    body = {
+        "workspaceId": _WATCH_WORKSPACE_ID,
+        "name": "Late orders",
+        "thresholdDays": 4,
+        "action": expected_action,
+    }
+    request = responses.post(
+        "http://localhost:8000/api/v1/watches/create",
+        status=201,
+        json={
+            **body,
+            "watchId": _MCP_WATCH_ID,
+            "status": "DRAFT",
+            "silentTrial": True,
+            "createdAt": "2026-12-01T10:00:00Z",
+            "triggers": {
+                "scheduleEnabled": False,
+                "scheduleIntervalSeconds": 30,
+                "inboundWebhookEnabled": False,
+            },
+        },
+        match=[matchers.json_params_matcher(body)],
+    )
+    asyncio.run(
+        _call_cloud_tool(
+            watch_mcp_server,
+            "draft_watch",
+            {
+                **_WATCH_TOOL_CALLS[0][1],
+                "workspace_id": _WATCH_WORKSPACE_ID,
+                **action_arguments,
+            },
+        )
+    )
+    assert request.call_count == 1
+
+
+def test_draft_watch_mcp_rejects_unknown_action_type(
+    watch_mcp_server: FastMCP, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    adapter = MagicMock()
+    monkeypatch.setattr(cloud_mcp, "WatchClient", adapter)
+    with pytest.raises(ToolError, match="action_type"):
+        asyncio.run(
+            _call_cloud_tool(
+                watch_mcp_server,
+                "draft_watch",
+                {
+                    **_WATCH_TOOL_CALLS[0][1],
+                    "workspace_id": _WATCH_WORKSPACE_ID,
+                    "action_type": "unknown",
+                },
+            )
+        )
+    adapter.assert_not_called()
+
+
+@responses.activate
 def test_watch_upstream_error_is_sanitized_for_the_mcp_client(
     watch_mcp_server: FastMCP,
 ) -> None:

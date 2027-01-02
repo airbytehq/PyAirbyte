@@ -41,6 +41,7 @@ from airbyte.cloud._connection_settings import (
     _validate_update_connection_args,
 )
 from airbyte.cloud._watch import (
+    WatchActionType,
     WatchClient,
     WatchDetail,
     WatchName,
@@ -875,10 +876,29 @@ def draft_watch(
         Field(description="Optional schedule and post-sync settings.", default=None),
     ],
     workspace_id: _WatchWorkspaceArg,
+    action_type: Annotated[
+        WatchActionType | None,
+        Field(description="Delivery action: WEBHOOK (default) or A2A_AGENT.", default=None),
+    ],
+    agent_endpoint_url: Annotated[
+        str | None,
+        Field(description="Endpoint URL for the A2A agent action.", default=None),
+        TraceArg.OMIT,
+    ],
+    agent_prompt_template: Annotated[
+        str | None,
+        Field(description="Prompt template for the A2A agent action.", default=None),
+        TraceArg.OMIT,
+    ],
 ) -> WatchSummary:
     """Create a local draft Watch in silent trial without evaluating it or sending webhooks."""
     return _get_watch_client(ctx, workspace_id).create(
-        name=name, threshold_days=threshold_days, triggers=triggers
+        name=name,
+        threshold_days=threshold_days,
+        triggers=triggers,
+        action_type=action_type,
+        agent_endpoint_url=agent_endpoint_url,
+        agent_prompt_template=agent_prompt_template,
     )
 
 
