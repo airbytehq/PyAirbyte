@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime  # noqa: TC003
 from enum import StrEnum
 from http import HTTPStatus
-from typing import Annotated, Literal, TypeVar
+from typing import TYPE_CHECKING, Annotated, Literal, TypeVar
 from urllib.parse import urlsplit
 from uuid import UUID  # noqa: TC003
 
@@ -18,9 +18,12 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, Validation
 from pydantic.alias_generators import to_camel
 
 from airbyte._util import api_util
-from airbyte.cloud.client import CloudClient
 from airbyte.exceptions import AirbyteLibInputError, AirbyteMCPError
 from airbyte.secrets.base import SecretString
+
+
+if TYPE_CHECKING:
+    from airbyte.cloud.client import CloudClient
 
 
 _WATCH_TIMEOUT = (3.0, 15.0)
@@ -278,24 +281,15 @@ class WatchClient:
         self,
         *,
         transport: str | None,
-        api_root: str,
-        config_api_root: str | None,
         workspace_id: UUID,
-        bearer_token: str | None,
-        client_id: str | None,
-        client_secret: str | None,
+        cloud_client: CloudClient,
     ) -> None:
         self._config_root = _local_config_root(
-            transport=transport, api_root=api_root, config_api_root=config_api_root
+            transport=transport,
+            api_root=cloud_client.public_api_root,
+            config_api_root=cloud_client.config_api_root,
         )
-        self._cloud = CloudClient(
-            public_api_root=api_root,
-            config_api_root=self._config_root,
-            workspace_id=str(workspace_id),
-            bearer_token=bearer_token,
-            client_id=client_id,
-            client_secret=client_secret,
-        )
+        self._cloud = cloud_client
         self._workspace_id = workspace_id
 
     def _bearer_token(self, session: requests.Session) -> SecretString:

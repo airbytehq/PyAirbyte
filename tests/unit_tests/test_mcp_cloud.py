@@ -33,7 +33,6 @@ from airbyte._direct_connectors.models import (
     _SQL_PASSTHROUGH_DESTINATION_DIALECTS,
 )
 from airbyte.cloud.connectors import CheckResult, ConnectorFeature, ConnectorType
-from airbyte.cloud import _watch
 from airbyte.cloud.models import (
     CloudDefaultContextInfo,
     CloudOrganizationInfo,
@@ -4453,6 +4452,7 @@ def watch_mcp_server(monkeypatch: pytest.MonkeyPatch) -> FastMCP:
         "AIRBYTE_CLOUD_CLIENT_ID",
         "AIRBYTE_CLOUD_CLIENT_SECRET",
         "AIRBYTE_CLOUD_WORKSPACE_ID",
+        "AIRBYTE_CLOUD_ORGANIZATION_ID",
         "AIRBYTE_CLOUD_MCP_SAFE_MODE",
     ):
         monkeypatch.delenv(name, raising=False)
@@ -4468,6 +4468,7 @@ def watch_mcp_server(monkeypatch: pytest.MonkeyPatch) -> FastMCP:
         user_facing_error_formatter=format_user_facing_error,
         server_config_args=[
             _tool_utils.WORKSPACE_ID_CONFIG_ARG,
+            _tool_utils.ORGANIZATION_ID_CONFIG_ARG,
             _tool_utils.API_URL_CONFIG_ARG,
             _tool_utils.CONFIG_API_URL_CONFIG_ARG,
             _tool_utils.BEARER_TOKEN_CONFIG_ARG,
@@ -4499,7 +4500,7 @@ def test_watch_tools_require_workspace_uuid_before_cloud_client(
     if configured_id is not None:
         monkeypatch.setenv("AIRBYTE_CLOUD_WORKSPACE_ID", configured_id)
     cloud_client = MagicMock()
-    monkeypatch.setattr(_watch, "CloudClient", cloud_client)
+    monkeypatch.setattr(cloud_mcp, "CloudClient", cloud_client)
     with pytest.raises(ToolError, match="valid workspace_id UUID"):
         asyncio.run(
             _call_cloud_tool(
@@ -4530,8 +4531,8 @@ def test_watch_tools_require_local_opt_in_in_tool_body(  # noqa: PLR0913, PLR091
     monkeypatch.setenv("AIRBYTE_WATCH_MCP_ENABLED", flag)
     monkeypatch.setenv("AIRBYTE_CLOUD_CONFIG_API_URL", config_api_url)
     monkeypatch.setattr(Context, "transport", property(lambda _: transport))
-    cloud_client = MagicMock()
-    monkeypatch.setattr(_watch, "CloudClient", cloud_client)
+    session = MagicMock()
+    monkeypatch.setattr(requests, "Session", session)
     with pytest.raises(ToolError, match="Watch tools require"):
         asyncio.run(
             _call_cloud_tool(
@@ -4540,7 +4541,7 @@ def test_watch_tools_require_local_opt_in_in_tool_body(  # noqa: PLR0913, PLR091
                 {**arguments, "workspace_id": _WATCH_WORKSPACE_ID},
             )
         )
-    cloud_client.assert_not_called()
+    session.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -4560,6 +4561,8 @@ def test_watch_mcp_tools_use_scoped_adapter(
     arguments: dict[str, Any],
     verb: str,
 ) -> None:
+    get_cloud_client = MagicMock(wraps=cloud_mcp._get_cloud_client)
+    monkeypatch.setattr(cloud_mcp, "_get_cloud_client", get_cloud_client)
     timestamp = "2026-12-01T10:00:00Z"
     summary = {
         "watchId": _MCP_WATCH_ID,
@@ -4620,6 +4623,8 @@ def test_watch_mcp_tools_use_scoped_adapter(
 
     asyncio.run(call_tool())
     assert request.call_count == 1
+    assert get_cloud_client.call_count == 1
+    assert get_cloud_client.call_args.kwargs["workspace_id"] == _WATCH_WORKSPACE_ID
 
 
 @responses.activate
@@ -4660,6 +4665,10 @@ def test_watch_mcp_tools_use_scoped_adapter(
                 "agentId": "openai-test-agent",
                 "agentEnvironmentId": "openai-test-environment",
             },
+        ),
+        (
+            {"action_type": "OPENAI_AGENT", "agent_id": "openai-test-agent"},
+            {"actionType": "OPENAI_AGENT", "agentId": "openai-test-agent"},
         ),
         (
             {
@@ -4715,6 +4724,49 @@ def test_draft_watch_mcp_sends_action_config(
         )
     )
     assert request.call_count == 1
+
+
+@pytest.mark.parametrize(
+    ("action_arguments", "required_field"),
+    [
+        ({"action_type": "OPENAI_AGENT"}, "agent_id"),
+        ({"action_type": "OPENAI_AGENT", "agent_id": ""}, "agent_id"),
+        ({"action_type": "ANTHROPIC_AGENT", "agent_environment_id": "env"}, "agent_id"),
+        (
+            {"action_type": "ANTHROPIC_AGENT", "agent_id": "agent"},
+            "agent_environment_id",
+        ),
+        (
+            {
+                "action_type": "ANTHROPIC_AGENT",
+                "agent_id": "agent",
+                "agent_environment_id": " ",
+            },
+            "agent_environment_id",
+        ),
+    ],
+)
+def test_draft_watch_mcp_rejects_incomplete_hosted_actions(
+    watch_mcp_server: FastMCP,
+    monkeypatch: pytest.MonkeyPatch,
+    action_arguments: dict[str, str],
+    required_field: str,
+) -> None:
+    get_cloud_client = MagicMock()
+    monkeypatch.setattr(cloud_mcp, "_get_cloud_client", get_cloud_client)
+    with pytest.raises(ToolError, match=rf"requires a non-blank {required_field}\b"):
+        asyncio.run(
+            _call_cloud_tool(
+                watch_mcp_server,
+                "draft_watch",
+                {
+                    **_WATCH_TOOL_CALLS[0][1],
+                    "workspace_id": _WATCH_WORKSPACE_ID,
+                    **action_arguments,
+                },
+            )
+        )
+    get_cloud_client.assert_not_called()
 
 
 def test_draft_watch_mcp_rejects_unknown_action_type(

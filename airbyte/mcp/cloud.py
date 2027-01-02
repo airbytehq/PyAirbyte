@@ -82,7 +82,6 @@ from airbyte.cloud.models import (
 )
 from airbyte.cloud.workspaces import CloudWorkspace
 from airbyte.constants import (
-    CLOUD_API_ROOT,
     MCP_CONFIG_API_URL,
     MCP_CONFIG_BEARER_TOKEN,
     MCP_CONFIG_CLIENT_ID,
@@ -816,12 +815,14 @@ def _get_cloud_client(
     ctx: Context,
     *,
     organization_id: str | None = None,
+    workspace_id: str | None = None,
 ) -> CloudClient:
     """Get a `CloudClient` using transport-appropriate credentials and MCP config."""
     bearer_token, client_id, client_secret = _resolve_cloud_credentials(ctx)
     api_url = get_mcp_config(ctx, MCP_CONFIG_API_URL)
     config_api_url = get_mcp_config(ctx, MCP_CONFIG_CONFIG_API_URL)
-    workspace_id = get_mcp_config(ctx, MCP_CONFIG_WORKSPACE_ID)
+    if workspace_id is None:
+        workspace_id = get_mcp_config(ctx, MCP_CONFIG_WORKSPACE_ID)
 
     return CloudClient(
         client_id=client_id,
@@ -853,15 +854,10 @@ def _get_watch_client(ctx: Context, workspace_id: str | None) -> WatchClient:
             guidance="Supply workspace_id or set AIRBYTE_CLOUD_WORKSPACE_ID to a workspace UUID.",
         ) from None
 
-    bearer_token, client_id, client_secret = _resolve_cloud_credentials(ctx)
     return WatchClient(
         transport=ctx.transport,
-        api_root=get_mcp_config(ctx, MCP_CONFIG_API_URL) or CLOUD_API_ROOT,
-        config_api_root=get_mcp_config(ctx, MCP_CONFIG_CONFIG_API_URL),
         workspace_id=resolved_workspace_id,
-        bearer_token=bearer_token,
-        client_id=client_id,
-        client_secret=client_secret,
+        cloud_client=_get_cloud_client(ctx, workspace_id=str(resolved_workspace_id)),
     )
 
 
@@ -906,13 +902,20 @@ def draft_watch(  # noqa: PLR0913  # Explicit arguments mirror the MCP tool sche
     agent_environment_id: Annotated[
         str | None,
         Field(
-            description="Agent environment ID for an OPENAI_AGENT or ANTHROPIC_AGENT action.",
+            description="Agent environment ID; required for ANTHROPIC_AGENT.",
             default=None,
         ),
         TraceArg.OMIT,
     ],
 ) -> WatchSummary:
     """Create a local draft Watch in silent trial without evaluating it or sending webhooks."""
+    if action_type in {"OPENAI_AGENT", "ANTHROPIC_AGENT"} and not (agent_id or "").strip():
+        raise AirbyteLibInputError(message=f"{action_type} requires a non-blank agent_id.")
+    if action_type == "ANTHROPIC_AGENT" and not (agent_environment_id or "").strip():
+        raise AirbyteLibInputError(
+            message="ANTHROPIC_AGENT requires a non-blank agent_environment_id.",
+        )
+
     return _get_watch_client(ctx, workspace_id).create(
         name=name,
         threshold_days=threshold_days,

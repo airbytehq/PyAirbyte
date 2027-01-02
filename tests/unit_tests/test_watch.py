@@ -8,6 +8,7 @@ import pytest
 import requests
 import responses
 from airbyte.cloud import _watch
+from airbyte.cloud.client import CloudClient
 from airbyte.exceptions import AirbyteLibInputError
 from airbyte.mcp._error_handling import format_user_facing_error
 from responses import matchers
@@ -41,12 +42,12 @@ def _client(
 ) -> _watch.WatchClient:
     return _watch.WatchClient(
         transport=transport,
-        api_root=api_root,
-        config_api_root=config_api_root,
         workspace_id=_WORKSPACE_ID,
-        bearer_token="test-token",
-        client_id=None,
-        client_secret=None,
+        cloud_client=CloudClient(
+            public_api_root=api_root,
+            config_api_root=config_api_root,
+            bearer_token="test-token",
+        ),
     )
 
 
@@ -472,11 +473,12 @@ def test_watch_authenticates_application_credentials_on_the_same_local_path(
     )
     client = _watch.WatchClient(
         transport="stdio",
-        api_root=_PUBLIC_ROOT,
-        config_api_root=_CONFIG_ROOT,
         workspace_id=_WORKSPACE_ID,
-        bearer_token=None,
-        client_id="test-client-id",
-        client_secret="test-client-secret",
+        cloud_client=CloudClient(
+            public_api_root=_PUBLIC_ROOT,
+            config_api_root=_CONFIG_ROOT,
+            client_id="test-client-id",
+            client_secret="test-client-secret",
+        ),
     )
     assert client.get(watch_id=_WATCH_ID).watch_id == _WATCH_ID
