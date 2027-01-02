@@ -26,7 +26,7 @@ from airbyte.secrets.base import SecretString
 _WATCH_TIMEOUT = (3.0, 15.0)
 _LOOPBACK_AUTHORITY = re.compile(r"(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]+)?", re.IGNORECASE)
 
-WatchActionType = Literal["WEBHOOK", "A2A_AGENT", "SLACK"]
+WatchActionType = Literal["WEBHOOK", "A2A_AGENT", "SLACK", "OPENAI_AGENT", "ANTHROPIC_AGENT"]
 WatchName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
 WatchThreshold = Annotated[int, Field(strict=True, ge=1, le=365)]
 _ScheduleInterval = Annotated[int, Field(strict=True, ge=30, le=86400)]
@@ -64,6 +64,8 @@ class WatchActionConfig(_WatchModel):
     agent_endpoint_url: str | None = None
     agent_prompt_template: str | None = None
     slack_webhook_url: str | None = None
+    agent_id: str | None = None
+    agent_environment_id: str | None = None
 
 
 class WatchSummary(_WatchModel):
@@ -335,7 +337,7 @@ class WatchClient:
                 expected_status=HTTPStatus.CREATED if verb == "create" else HTTPStatus.OK,
             )
 
-    def create(
+    def create(  # noqa: PLR0913  # Explicit arguments mirror the MCP tool schema.
         self,
         *,
         name: WatchName,
@@ -345,6 +347,8 @@ class WatchClient:
         agent_endpoint_url: str | None = None,
         agent_prompt_template: str | None = None,
         slack_webhook_url: str | None = None,
+        agent_id: str | None = None,
+        agent_environment_id: str | None = None,
     ) -> WatchSummary:
         """Create a silent draft Watch without evaluating it."""
         body: dict[str, object] = {"name": name, "thresholdDays": threshold_days}
@@ -352,13 +356,22 @@ class WatchClient:
             body["triggers"] = triggers.model_dump(mode="json", by_alias=True, exclude_none=True)
         if any(
             value is not None
-            for value in (action_type, agent_endpoint_url, agent_prompt_template, slack_webhook_url)
+            for value in (
+                action_type,
+                agent_endpoint_url,
+                agent_prompt_template,
+                slack_webhook_url,
+                agent_id,
+                agent_environment_id,
+            )
         ):
             action = WatchActionConfig(
                 action_type=action_type if action_type is not None else "WEBHOOK",
                 agent_endpoint_url=agent_endpoint_url,
                 agent_prompt_template=agent_prompt_template,
                 slack_webhook_url=slack_webhook_url,
+                agent_id=agent_id,
+                agent_environment_id=agent_environment_id,
             )
             body["action"] = action.model_dump(mode="json", by_alias=True, exclude_none=True)
         return self._request("create", body, WatchSummary)

@@ -190,14 +190,18 @@ def test_watch_posts_all_four_contracts(watch_client: _watch.WatchClient) -> Non
         "agent_endpoint_url",
         "agent_prompt_template",
         "slack_webhook_url",
+        "agent_id",
+        "agent_environment_id",
         "expected_action",
     ),
     [
-        ("WEBHOOK", None, None, None, {"actionType": "WEBHOOK"}),
+        ("WEBHOOK", None, None, None, None, None, {"actionType": "WEBHOOK"}),
         (
             "A2A_AGENT",
             "https://agent.example.invalid/a2a",
             "Summarize the change.",
+            None,
+            None,
             None,
             {
                 "actionType": "A2A_AGENT",
@@ -210,6 +214,8 @@ def test_watch_posts_all_four_contracts(watch_client: _watch.WatchClient) -> Non
             None,
             "Summarize the change.",
             None,
+            None,
+            None,
             {"actionType": "WEBHOOK", "agentPromptTemplate": "Summarize the change."},
         ),
         (
@@ -217,12 +223,40 @@ def test_watch_posts_all_four_contracts(watch_client: _watch.WatchClient) -> Non
             None,
             None,
             "https://slack.example.invalid/incoming",
+            None,
+            None,
             {
                 "actionType": "SLACK",
                 "slackWebhookUrl": "https://slack.example.invalid/incoming",
             },
         ),
-        ("SLACK", None, None, None, {"actionType": "SLACK"}),
+        ("SLACK", None, None, None, None, None, {"actionType": "SLACK"}),
+        (
+            "OPENAI_AGENT",
+            None,
+            None,
+            None,
+            "openai-test-agent",
+            "openai-test-environment",
+            {
+                "actionType": "OPENAI_AGENT",
+                "agentId": "openai-test-agent",
+                "agentEnvironmentId": "openai-test-environment",
+            },
+        ),
+        (
+            "ANTHROPIC_AGENT",
+            None,
+            None,
+            None,
+            "anthropic-test-agent",
+            "anthropic-test-environment",
+            {
+                "actionType": "ANTHROPIC_AGENT",
+                "agentId": "anthropic-test-agent",
+                "agentEnvironmentId": "anthropic-test-environment",
+            },
+        ),
     ],
 )
 @responses.activate
@@ -232,6 +266,8 @@ def test_watch_create_action_round_trips(
     agent_endpoint_url: str | None,
     agent_prompt_template: str | None,
     slack_webhook_url: str | None,
+    agent_id: str | None,
+    agent_environment_id: str | None,
     expected_action: dict[str, str],
 ) -> None:
     response = {**_SUMMARY, "action": expected_action}
@@ -257,6 +293,8 @@ def test_watch_create_action_round_trips(
         agent_endpoint_url=agent_endpoint_url,
         agent_prompt_template=agent_prompt_template,
         slack_webhook_url=slack_webhook_url,
+        agent_id=agent_id,
+        agent_environment_id=agent_environment_id,
     )
     assert draft.action is not None
     assert draft.action.model_dump(by_alias=True, exclude_none=True) == expected_action

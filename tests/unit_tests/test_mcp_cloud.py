@@ -4649,6 +4649,30 @@ def test_watch_mcp_tools_use_scoped_adapter(
                 "slackWebhookUrl": "https://slack.example.invalid/incoming",
             },
         ),
+        (
+            {
+                "action_type": "OPENAI_AGENT",
+                "agent_id": "openai-test-agent",
+                "agent_environment_id": "openai-test-environment",
+            },
+            {
+                "actionType": "OPENAI_AGENT",
+                "agentId": "openai-test-agent",
+                "agentEnvironmentId": "openai-test-environment",
+            },
+        ),
+        (
+            {
+                "action_type": "ANTHROPIC_AGENT",
+                "agent_id": "anthropic-test-agent",
+                "agent_environment_id": "anthropic-test-environment",
+            },
+            {
+                "actionType": "ANTHROPIC_AGENT",
+                "agentId": "anthropic-test-agent",
+                "agentEnvironmentId": "anthropic-test-environment",
+            },
+        ),
     ],
 )
 def test_draft_watch_mcp_sends_action_config(

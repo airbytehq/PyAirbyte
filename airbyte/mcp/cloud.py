@@ -878,7 +878,10 @@ def draft_watch(  # noqa: PLR0913  # Explicit arguments mirror the MCP tool sche
     workspace_id: _WatchWorkspaceArg,
     action_type: Annotated[
         WatchActionType | None,
-        Field(description="Delivery action: WEBHOOK (default), A2A_AGENT, or SLACK.", default=None),
+        Field(
+            description="Delivery action type (defaults to WEBHOOK).",
+            default=None,
+        ),
     ],
     agent_endpoint_url: Annotated[
         str | None,
@@ -895,6 +898,19 @@ def draft_watch(  # noqa: PLR0913  # Explicit arguments mirror the MCP tool sche
         Field(description="Incoming Slack webhook URL for the SLACK action.", default=None),
         TraceArg.OMIT,
     ],
+    agent_id: Annotated[
+        str | None,
+        Field(description="Agent ID for an OPENAI_AGENT or ANTHROPIC_AGENT action.", default=None),
+        TraceArg.OMIT,
+    ],
+    agent_environment_id: Annotated[
+        str | None,
+        Field(
+            description="Agent environment ID for an OPENAI_AGENT or ANTHROPIC_AGENT action.",
+            default=None,
+        ),
+        TraceArg.OMIT,
+    ],
 ) -> WatchSummary:
     """Create a local draft Watch in silent trial without evaluating it or sending webhooks."""
     return _get_watch_client(ctx, workspace_id).create(
@@ -905,6 +921,8 @@ def draft_watch(  # noqa: PLR0913  # Explicit arguments mirror the MCP tool sche
         agent_endpoint_url=agent_endpoint_url,
         agent_prompt_template=agent_prompt_template,
         slack_webhook_url=slack_webhook_url,
+        agent_id=agent_id,
+        agent_environment_id=agent_environment_id,
     )
 
 
