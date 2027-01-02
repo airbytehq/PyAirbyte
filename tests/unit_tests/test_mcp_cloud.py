@@ -4639,6 +4639,16 @@ def test_watch_mcp_tools_use_scoped_adapter(
                 "agentPromptTemplate": "Summarize the change.",
             },
         ),
+        (
+            {
+                "action_type": "SLACK",
+                "slack_webhook_url": "https://slack.example.invalid/incoming",
+            },
+            {
+                "actionType": "SLACK",
+                "slackWebhookUrl": "https://slack.example.invalid/incoming",
+            },
+        ),
     ],
 )
 def test_draft_watch_mcp_sends_action_config(

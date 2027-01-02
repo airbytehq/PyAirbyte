@@ -866,7 +866,7 @@ def _get_watch_client(ctx: Context, workspace_id: str | None) -> WatchClient:
 
 
 @mcp_tool(read_only=False, idempotent=False, pipeline_change=True)
-def draft_watch(
+def draft_watch(  # noqa: PLR0913  # Explicit arguments mirror the MCP tool schema.
     ctx: Context,
     name: Annotated[WatchName, Field(description="Name of the Watch.")],
     threshold_days: Annotated[WatchThreshold, Field(description="Delay threshold in days.")],
@@ -878,7 +878,7 @@ def draft_watch(
     workspace_id: _WatchWorkspaceArg,
     action_type: Annotated[
         WatchActionType | None,
-        Field(description="Delivery action: WEBHOOK (default) or A2A_AGENT.", default=None),
+        Field(description="Delivery action: WEBHOOK (default), A2A_AGENT, or SLACK.", default=None),
     ],
     agent_endpoint_url: Annotated[
         str | None,
@@ -890,6 +890,11 @@ def draft_watch(
         Field(description="Prompt template for the A2A agent action.", default=None),
         TraceArg.OMIT,
     ],
+    slack_webhook_url: Annotated[
+        str | None,
+        Field(description="Incoming Slack webhook URL for the SLACK action.", default=None),
+        TraceArg.OMIT,
+    ],
 ) -> WatchSummary:
     """Create a local draft Watch in silent trial without evaluating it or sending webhooks."""
     return _get_watch_client(ctx, workspace_id).create(
@@ -899,6 +904,7 @@ def draft_watch(
         action_type=action_type,
         agent_endpoint_url=agent_endpoint_url,
         agent_prompt_template=agent_prompt_template,
+        slack_webhook_url=slack_webhook_url,
     )
 
 
